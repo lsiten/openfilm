@@ -11,52 +11,48 @@
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import { api, listen, studioConnection } from './api';
 import { useT } from './i18n';
-import { ProjectView } from './components/ProjectView';
+import { ProjectPage } from './components/ProjectPage';
 import { BrandLoadingScreen } from './components/BrandLoadingScreen';
 import { ProjectsPopover } from './components/ProjectsLibrary';
-import { Launcher } from './components/Launcher';
+import { DesktopHome } from './shell/desktop-home';
 import { studioHost } from './lib/host';
+import { go } from './lib/navigate';
 import { WhatsNew } from './components/WhatsNew';
 import { sourcesApi } from './lib/project-sources';
-import { LIST_WAIT_MS, within } from './lib/projects-page';
+import { LIST_WAIT_MS, notifyProjectCoverChanged, within } from './lib/projects-page';
+import { useLibraries } from './lib/plugins';
+import { activatePlugin } from './components/surfaces';
 
-/**
- * A pinned page (an embedded preview, Easel's panel): it keeps the project in its address and ignores `openfilm open`
- * broadcasts, so one shared Studio can show a different project per session — the pages do not flip to each other
- * (the isolation the panel needs is at the app layer, not by one Studio per session).
- */
+/* An embedded Studio stays on the project in its address. */
 const pinned = new URLSearchParams(location.search).get('pin') === '1';
-/**
- * `to` with this page's key in its address (the server puts it there): the address bar is what a person copies, and
- * with the key a copied address opens Studio in any browser on this machine, or in an agent's preview.
- */
-const keepKey = (to: string) => {
-  const key = new URLSearchParams(location.search).get('key');
-  if (!key) return to;
-  const at = new URL(to, location.origin);
-  at.searchParams.set('key', key);
-  return at.pathname + at.search;
-};
 
 const projectIn = (path: string) => /^\/projects\/([\w-]+)/.exec(path)?.[1] ?? null;
-/** the app's tabs, when Studio is a tab of an app's window */
-const tabs = studioHost?.tabs ?? null;
 
 export function App() {
+  /* the app's tabs, when Studio is a tab of an app's window */
+  const tabs = studioHost?.tabs ?? null;
+  /* the address is told by `popstate`, the browser's own and lib/navigate's `go` */
   const [path, setPath] = useState(location.pathname);
-  const go = (to: string, replace = false) => {
-    if (to !== location.pathname) (replace ? history.replaceState : history.pushState).call(history, null, '', keepKey(to));
-    setPath(to);
-  };
 
   /* the examples and skills, read as Studio opens: a gallery opened later shows them at once */
   useEffect(() => { sourcesApi.preload(); }, []);
+  /* the libraries on (what plugins build on: the film's): each one's page module activated as the page opens, so what
+     it fills of the editor (studio/parts: a film's version played in the history, the player's settings…) is there */
+  const libraries = useLibraries();
+  const librariesOn = JSON.stringify(libraries.flatMap((p) => (p.on && p.element ? [[p.id, p.element]] : [])));
+  useEffect(() => {
+    for (const [plugin, url] of JSON.parse(librariesOn) as [string, string][]) {
+      void activatePlugin(plugin, url).catch((e: unknown) => { console.warn(`The ${plugin} library's page module did not load: ${url}`, e); });
+    }
+  }, [librariesOn]);
+  const id = projectIn(path);
 
   useEffect(() => {
     const onPop = () => setPath(location.pathname);
     window.addEventListener('popstate', onPop);
     /* `openfilm open` while this page is open: show the project it opened (with tabs, the app says which tab does) */
     const stop = listen('events', (event) => {
+      if (event.type === 'project-cover') { notifyProjectCoverChanged(event.projectId); return; }
       if (event.type !== 'open') return;
       /* pinned: stay on this page's project (Easel isolates per session here, so another session's `open` does not
          flip it); the panel reloads this page when its own project changes */
@@ -66,12 +62,6 @@ export function App() {
     return () => { window.removeEventListener('popstate', onPop); stop(); };
   }, []);
 
-  /** Show a project: here, or (with tabs) in its own tab. */
-  const open = (projectId: string) => { if (tabs) tabs.open(projectId); else go(`/projects/${projectId}`); };
-  /** The project shown was deleted: its tab closes (with tabs), or back to the last project. */
-  const leave = () => { if (tabs) tabs.report({ gone: true }); else go('/', true); };
-
-  const id = projectIn(path);
   /* no project in the address: the one opened last that is still there, else the Projects window (`none`); with
      tabs, the projects (no tab is open) */
   const [none, setNone] = useState(false);
@@ -88,8 +78,8 @@ export function App() {
     return () => { alive = false; setNone(false); };
   }, [id]);
 
-  const page = id ? <ProjectView key={id} projectId={id} onProject={open} onLeave={leave} />
-    : tabs ? <Launcher onOpen={open} />
+  const page = id ? <ProjectPage key={id} projectId={id} />
+    : tabs ? <DesktopHome />
     : !none ? <BrandLoadingScreen labelKey="projects.opening" />
       : (
         <div className="workspace-shell bg-[var(--bg-app)]">
@@ -131,18 +121,17 @@ function LockedNotice() {
 }
 
 /**
- * Studio stopped (an update, a crash, the computer slept): a bar across the top while it is away, so nothing seems to
- * hang for no reason. Reconnecting is tried all along; once it has been away a while the page is covered (an export or
- * an edit made now would go nowhere) and the bar says how to start it again: this page reconnects by itself.
+ * The event connection is still down. The page keeps reconnecting and the desktop can copy local diagnostics.
  */
 function ConnectionNotice() {
   const t = useT();
   const state = useSyncExternalStore(studioConnection.subscribe, studioConnection.get);
-  const [copied, setCopied] = useState(false);
-  useEffect(() => { if (state === 'up') setCopied(false); }, [state]);
+  const [copyState, setCopyState] = useState<'idle' | 'copying' | 'copied' | 'failed'>('idle');
+  useEffect(() => { if (state === 'up') setCopyState('idle'); }, [state]);
   if (state === 'up') return null;
   if (state === 'locked') return <LockedNotice />;
   const gone = state === 'gone';
+  const copyReport = studioHost?.agents?.copyReport;
   const COMMAND = 'openfilm open';
   return (
     <>
@@ -150,15 +139,28 @@ function ConnectionNotice() {
       <div role="alert" className={`fixed inset-x-0 top-0 z-[10050] flex flex-wrap items-center justify-center gap-x-3 gap-y-1.5 px-4 py-2.5 text-[13px] font-medium text-white shadow-lg ${gone ? 'bg-[#b42318]' : 'bg-[#b54708]'}`}>
         <span aria-hidden className={`h-2 w-2 shrink-0 rounded-full bg-white ${gone ? '' : 'animate-pulse'}`} />
         <span>{t(gone ? (studioHost ? 'connection.goneApp' : 'connection.gone') : 'connection.lost')}</span>
-        {gone && !studioHost ? (
+        {copyReport ? (
           <button
             type="button"
-            onClick={() => { void navigator.clipboard?.writeText(COMMAND).then(() => setCopied(true), () => {}); }}
+            disabled={copyState === 'copying'}
+            onClick={() => {
+              setCopyState('copying');
+              void copyReport({ offline: true }).then(({ ok }) => setCopyState(ok ? 'copied' : 'failed'), () => setCopyState('failed'));
+            }}
+            className="rounded-md bg-white/15 px-2 py-0.5 text-[12.5px] ring-1 ring-inset ring-white/30 hover:bg-white/25"
+          >
+            {t(copyState === 'copied' ? 'settings.report.copied' : copyState === 'copying' ? 'settings.report.making' : 'settings.report.copy')}
+          </button>
+        ) : gone && !studioHost ? (
+          <button
+            type="button"
+            onClick={() => { void navigator.clipboard?.writeText(COMMAND).then(() => setCopyState('copied'), () => {}); }}
             className="rounded-md bg-white/15 px-2 py-0.5 font-mono text-[12.5px] ring-1 ring-inset ring-white/30 hover:bg-white/25"
           >
-            {copied ? t('connection.copied') : COMMAND}
+            {copyState === 'copied' ? t('connection.copied') : COMMAND}
           </button>
         ) : null}
+        {copyState === 'failed' ? <span>{t('settings.report.failed')}</span> : null}
       </div>
     </>
   );

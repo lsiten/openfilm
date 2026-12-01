@@ -27,6 +27,18 @@ contextBridge.exposeInMainWorld('openfilmNative', {
   capture: (rect) => ipcRenderer.invoke('desktop:capture', rect),
 
   /* the window's tabs (tabs.mjs), drawn by the page in Studio's top bar */
+  conversations: {
+    list: (projectId) => ipcRenderer.invoke('desktop:conversations:list', { projectId }),
+    listMany: (projectIds) => ipcRenderer.invoke('desktop:conversations:list-many', { projectIds }),
+    /* `message`: a new conversation's first message, sent by its chat as it opens (one begun where no project was open) */
+    open: (projectId, sessionId, message) => ipcRenderer.invoke('desktop:conversations:open', { projectId, sessionId, ...(message ? { message } : {}) }),
+    onSelect: on('desktop:conversations:select'),
+    edit: (projectId, sessionId, edit) => ipcRenderer.invoke('desktop:conversations:edit', { projectId, sessionId, edit }),
+    onEdit: on('desktop:conversations:edit'),
+    /* the project's conversations as its chat has them now (null: its chat is gone), for the other tabs' sidebars */
+    publish: (projectId, list) => ipcRenderer.send('desktop:conversations:publish', { projectId, list }),
+    onChanged: on('desktop:conversations:changed'),
+  },
   tabs: {
     list: () => ipcRenderer.invoke('desktop:tabs:list'),
     onChange: on('desktop:tabs'),
@@ -53,14 +65,19 @@ contextBridge.exposeInMainWorld('openfilmNative', {
     switchAccount: (id) => ipcRenderer.invoke('desktop:agents:switch-account', { id }),
     usage: (id, fresh) => ipcRenderer.invoke('desktop:agents:usage', { id, fresh: fresh === true }),
     setShown: (id, shown) => ipcRenderer.invoke('desktop:agents:shown', { id, shown: shown === true }),
+    saveOpenFilmModels: (config) => ipcRenderer.invoke('desktop:agents:openfilm-models', { config }),
+    saveAgentModels: (id, config) => ipcRenderer.invoke('desktop:agents:model-menu', { id, config }),
+    refreshModels: (id, options) => ipcRenderer.invoke('desktop:agents:model-refresh', { id, ...options }),
     locate: (id, words) => ipcRenderer.invoke('desktop:agents:locate', { id, words }),
     useAutomatic: (id) => ipcRenderer.invoke('desktop:agents:automatic', { id }),
     install: (id) => ipcRenderer.invoke('desktop:agents:install', { id }),
     diagnose: (id) => ipcRenderer.invoke('desktop:agents:diagnose', { id }),
+    checkUpdates: (id) => ipcRenderer.invoke('desktop:agents:update-check', { id }),
+    update: (id) => ipcRenderer.invoke('desktop:agents:update', { id }),
     openSetup: (id) => ipcRenderer.invoke('desktop:agents:setup', { id }),
     report: () => ipcRenderer.invoke('desktop:agents:report'),
     /* the whole diagnostic report on the clipboard (main.mjs): the chat's, by a turn that failed */
-    copyReport: () => ipcRenderer.invoke('desktop:diagnostics:copy'),
+    copyReport: (options) => ipcRenderer.invoke('desktop:diagnostics:copy', options),
     saveOwnModel: (config) => ipcRenderer.invoke('desktop:agents:own-model', { config }),
     removeOwnModel: (id) => ipcRenderer.invoke('desktop:agents:own-model-remove', { id }),
     /* the MCP servers the person added to it themselves, each let into OpenFilm or not (skills-ipc.mjs) */
@@ -70,6 +87,14 @@ contextBridge.exposeInMainWorld('openfilmNative', {
     allowSkill: (id, name, allowed) => ipcRenderer.invoke('desktop:skills:allow', { agent: id, name, allowed: allowed === true }),
     allowMcp: (id, name, allowed) => ipcRenderer.invoke('desktop:agents:mcp-allow', { id, name, allowed: allowed === true }),
     onChange: on('desktop:agents'),
+  },
+  /* the connectors: signed in here once for every agent (connectors.mjs) */
+  connectors: {
+    list: () => ipcRenderer.invoke('desktop:connectors:list'),
+    connect: (id) => ipcRenderer.invoke('desktop:connectors:connect', { id }),
+    cancel: (id) => ipcRenderer.invoke('desktop:connectors:cancel', { id }),
+    disconnect: (id) => ipcRenderer.invoke('desktop:connectors:disconnect', { id }),
+    onChange: on('desktop:connectors'),
   },
   /* the agents' turns (local-agents-ipc.mjs) */
   localAgents: {
@@ -83,7 +108,7 @@ contextBridge.exposeInMainWorld('openfilmNative', {
     ack: (key, turnId) => invoke('desktop:local-agents:ack')({ key, turnId }),
     steer: (key, text, images) => invoke('desktop:local-agents:steer')({ key, text, images }),
     adopt: (key, turnId, meta) => invoke('desktop:local-agents:adopt')({ key, turnId, meta }),
-    cancel: (key) => invoke('desktop:local-agents:cancel')({ key }),
+    cancel: (key, turnId) => invoke('desktop:local-agents:cancel')({ key, turnId }),
     setOption: (key, configId, value) => invoke('desktop:local-agents:set-option')({ key, configId, value }),
     answerPermission: (key, requestId, optionId) => invoke('desktop:local-agents:permission')({ key, requestId, optionId }),
     answerQuestion: (key, requestId, answers) => invoke('desktop:local-agents:answer')({ key, requestId, answers }),
@@ -91,10 +116,11 @@ contextBridge.exposeInMainWorld('openfilmNative', {
     onEvent: on('desktop:local-agents:event'),
   },
 
-  /* the chat's record of a project (chat-store.mjs): conversations, finished turns (.film/chat), each turn's log (.film/logs) */
+  /* the chat's record of a project (chat-store.mjs): conversations, finished turns (.openfilm/chat), each turn's log (.openfilm/logs) */
   chat: {
     load: (project) => ipcRenderer.invoke('desktop:chat:load', { project }),
     saveSessions: (project, sessions, last) => ipcRenderer.invoke('desktop:chat:sessions', { project, sessions, last }),
+    deleteSession: (project, sessionId) => ipcRenderer.invoke('desktop:chat:delete', { project, sessionId }),
     saveTurn: (project, turn, items) => ipcRenderer.invoke('desktop:chat:turn', { project, turn, items }),
     log: (project, turnId, since) => ipcRenderer.invoke('desktop:chat:log', { project, turnId, since }),
     reveal: (project, turnId) => ipcRenderer.invoke('desktop:chat:reveal', { project, turnId }),
@@ -102,8 +128,8 @@ contextBridge.exposeInMainWorld('openfilmNative', {
     saveAttachment: (project, name, bytes) => ipcRenderer.invoke('desktop:chat:attachment', { project, name, bytes }),
     describePaths: (paths) => ipcRenderer.invoke('desktop:chat:paths', { paths }),
     unsaved: (project, except) => ipcRenderer.invoke('desktop:chat:unsaved', { project, except }),
-    snapshot: (project, turnId) => ipcRenderer.invoke('desktop:chat:snapshot', { project, turnId }),
-    changes: (project, turnId) => ipcRenderer.invoke('desktop:chat:changes', { project, turnId }),
+    snapshot: (project, turnId, recover) => ipcRenderer.invoke('desktop:chat:snapshot', { project, turnId, recover }),
+    changes: (project, turnId, by) => ipcRenderer.invoke('desktop:chat:changes', { project, turnId, agent: by?.agent, session: by?.session }),
     undo: (project, turnId) => ipcRenderer.invoke('desktop:chat:undo', { project, turnId }),
   },
   /* the composer's Skills button (skills-ipc.mjs) */
@@ -126,6 +152,28 @@ contextBridge.exposeInMainWorld('openfilmNative', {
     set: (next) => ipcRenderer.invoke('desktop:prefs:set', next),
     onChange: on('desktop:prefs'),
   },
+  /* the browser (browser.mjs): the tabs of this page's project, drawn by its Browser workbench, which says where in
+     the window the tab in front goes (`place`: null, nowhere). Every address and title comes from the app's own
+     reading of the tab. */
+  browser: {
+    state: () => ipcRenderer.invoke('desktop:browser:state'),
+    onState: on('desktop:browser'),
+    onFocusAddress: on('desktop:browser:focus-address'),
+    open: (text) => ipcRenderer.invoke('desktop:browser:open', { text: typeof text === 'string' ? text : null }),
+    go: (id, text) => ipcRenderer.invoke('desktop:browser:go', { id, text: String(text) }),
+    close: (id) => ipcRenderer.invoke('desktop:browser:close', { id }),
+    select: (id) => ipcRenderer.invoke('desktop:browser:select', { id }),
+    back: (id) => ipcRenderer.invoke('desktop:browser:back', { id }),
+    forward: (id) => ipcRenderer.invoke('desktop:browser:forward', { id }),
+    reload: (id) => ipcRenderer.invoke('desktop:browser:reload', { id }),
+    stop: (id) => ipcRenderer.invoke('desktop:browser:stop', { id }),
+    focus: () => ipcRenderer.invoke('desktop:browser:focus'),
+    place: (bounds) => ipcRenderer.invoke('desktop:browser:place', { bounds: bounds ?? null }),
+    /* the person takes a tab an agent drives over (`held` false: hands it back) */
+    takeOver: (id, held = true) => ipcRenderer.invoke('desktop:browser:take-over', { id, held: held !== false }),
+    /* an agent drives a tab of this page's project: the Browser workbench is to be shown ({ projectId }) */
+    onShow: on('desktop:browser:show'),
+  },
   /* the chat's column as the person left it, kept for the next launch */
   saveLayout: (layout) => ipcRenderer.send('desktop:layout', { chatOpen: layout?.chatOpen === true, chatWidth: Number(layout?.chatWidth) }),
   /* the page's theme, for the window behind it and the system's menus and dialogs */
@@ -137,6 +185,9 @@ contextBridge.exposeInMainWorld('openfilmNative', {
   onToggleChat: on('desktop:toggle-chat'),
   /* Native Settings menu and Cmd/Ctrl+,; no renderer can invoke a privileged action here. */
   onOpenSettings: on('desktop:open-settings'),
+  /* an openfilm:// link (deep-links.mjs): the one that opened the app, taken once; those that come while it runs */
+  takeLink: () => ipcRenderer.invoke('desktop:take-link'),
+  onOpenLink: on('desktop:open-link'),
   onStudioBrowser: on('desktop:studio-browser'),
   onFfmpeg: on('desktop:ffmpeg'),
   onUpdate: on('desktop:update'),

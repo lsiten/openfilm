@@ -1,11 +1,15 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { changeSettings, cleanKey, modelFor, providerKey, providersFile, readSettings } from './keys.mjs';
 import { listProviders } from './providers/index.mjs';
-import { startStudio } from './server.mjs';
+
+/** A service as Settings shows it, without what its plugin says of it (its name and what it is by language, its website, its icon). */
+const ownPart = ({ title: _title, summary: _summary, site: _site, group: _group, icon: _icon, ...p }) => p;
+import { agentKeyOf } from './projects.mjs';
+import { personsSay, startStudio } from './server.mjs';
 
 /* OpenFilm's service is asked what it offers: nowhere here (a port that refuses at once) */
 process.env.OPENFILM_API_URL ??= 'http://127.0.0.1:9';
@@ -73,7 +77,10 @@ test('the providers API: keys go in and never come back out; choices for each ki
   assert.ok(!text.includes('sk-test-ABCDEFGH9876') && !text.includes(KEY));
   let state = JSON.parse(text);
   const openai = state.providers.find((p) => p.id === 'openai');
-  assert.deepEqual(openai, { id: 'openai', name: 'OpenAI', verbs: ['voice', 'tts', 'image', 'asr', 'translate'], models: listProviders().find((p) => p.id === 'openai').models, keysUrl: 'https://platform.openai.com/api-keys', pricingUrl: 'https://developers.openai.com/api/docs/pricing', env: 'OPENAI_API_KEY', envKey: false, source: 'file', last4: '9876', signIn: false, account: null });
+  assert.deepEqual([openai.title.en, openai.title['zh-CN'], openai.site], ['OpenAI', 'OpenAI', 'openai.com'], 'what its plugin says of it');
+  assert.match(openai.summary['zh-CN'], /ChatGPT/);
+  assert.match(openai.icon, /^\/api\/plugin-icon\/openai\?v=icon\.svg-/, 'its plugin\'s own icon');
+  assert.deepEqual(ownPart(openai), { id: 'openai', name: 'OpenAI', verbs: ['image', 'asr', 'translate'], models: listProviders().find((p) => p.id === 'openai').models, keysUrl: 'https://platform.openai.com/api-keys', pricingUrl: 'https://developers.openai.com/api/docs/pricing', env: 'OPENAI_API_KEY', envKey: false, source: 'file', last4: '9876', signIn: false, account: null });
   /* a new key takes the kinds nothing serves yet, and only those it can do */
   assert.equal(state.use.image, 'openai');
   assert.equal(state.use['image-search'], null);
@@ -84,7 +91,7 @@ test('the providers API: keys go in and never come back out; choices for each ki
   try {
     text = await (await api('/api/providers')).text();
     assert.ok(!text.includes('fal-env-key-00001111'));
-    assert.deepEqual(JSON.parse(text).providers.find((p) => p.id === 'fal'), { id: 'fal', name: 'fal.ai', verbs: ['image', 'video', 'music', 'sfx'], models: listProviders().find((p) => p.id === 'fal').models, keysUrl: 'https://fal.ai/dashboard/keys', pricingUrl: 'https://fal.ai/pricing', env: 'FAL_KEY', envKey: true, source: 'env', last4: '1111', signIn: false, account: null });
+    assert.deepEqual(ownPart(JSON.parse(text).providers.find((p) => p.id === 'fal')), { id: 'fal', name: 'fal.ai', verbs: ['image', 'video', 'music', 'sfx'], models: listProviders().find((p) => p.id === 'fal').models, keysUrl: 'https://fal.ai/dashboard/keys', pricingUrl: 'https://fal.ai/pricing', env: 'FAL_KEY', envKey: true, source: 'env', last4: '1111', signIn: false, account: null });
     let fal = (await (await api('/api/providers/fal/key', { method: 'DELETE' })).json()).providers.find((p) => p.id === 'fal');
     assert.deepEqual([fal.source, fal.envKey], [null, true]);
     fal = (await (await api('/api/providers/fal/key', { method: 'PUT', body: { env: true } })).json()).providers.find((p) => p.id === 'fal');
@@ -153,13 +160,19 @@ test('a provider that checks its pasted key refuses one that cannot work, where 
   await api('/api/providers/azure/key', { method: 'DELETE' });
 });
 
-test('a key removed: what it made goes to another key that makes it, else to nothing', async () => {
+test('a key removed: the model chosen with it stays chosen, never swapped for another; with no choice, what can run', async () => {
   await api('/api/providers/openai/key', { method: 'PUT', body: { key: 'sk-test-OPENAI00001' } });
   await api('/api/providers/google/key', { method: 'PUT', body: { key: 'AIza-test-GOOGLE0001' } });
   let state = await (await api('/api/providers/use', { method: 'PUT', body: { verb: 'image', provider: 'openai' } })).json();
   assert.equal(state.use.image, 'openai');
+  const chosen = state.defaults.image.key;
+  assert.match(chosen, /^openai\//);
   state = await (await api('/api/providers/openai/key', { method: 'DELETE' })).json();
-  assert.equal(state.use.image, 'google', 'Google makes images too');
+  assert.equal(state.use.image, null, 'it cannot run now');
+  assert.deepEqual({ key: state.defaults.image.key, via: state.defaults.image.via, chosen: state.defaults.image.chosen }, { key: chosen, via: null, chosen: true }, 'still the person\'s choice: Google\'s models are not put in its place');
+  state = await (await api('/api/providers/use', { method: 'PUT', body: { verb: 'image', provider: null } })).json();
+  assert.equal(state.use.image, 'google', 'with no choice, the first model that can run');
+  assert.equal(state.defaults.image.chosen, false);
   state = await (await api('/api/providers/google/key', { method: 'DELETE' })).json();
   assert.equal(state.use.image, null);
 });
@@ -207,4 +220,49 @@ test('the library is searched by meaning at OpenFilm\'s service unless turned of
   assert.equal((await api('/api/providers/library-search', { method: 'PUT', body: { on: 'yes' } })).status, 400);
   state = await (await api('/api/providers/library-search', { method: 'PUT', body: { on: true } })).json();
   assert.equal(state.librarySearch, 'openfilm');
+});
+
+test("an agent's key reads the services but does not change them, Settings, or what is on", async () => {
+  const as = (path, method = 'GET', body) => fetch(`${studio.origin}${path}`, {
+    method, headers: { 'x-studio-key': agentKeyOf(studio.key), ...(body ? { 'content-type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined,
+  });
+  assert.equal((await as('/api/providers')).status, 200);
+  const refused = await as('/api/providers/openai/key', 'PUT', { key: 'sk-test-agent' });
+  assert.equal(refused.status, 403);
+  assert.match((await refused.json()).error, /only the person/);
+  assert.equal((await as('/api/prefs', 'PATCH', {})).status, 403);
+  assert.equal((await as('/api/providers/use', 'PUT', { verb: 'image', provider: null })).status, 403);
+  /* a key it was not given is no key */
+  const wrong = await fetch(`${studio.origin}/api/providers`, { headers: { 'x-studio-key': agentKeyOf('nope') } });
+  assert.equal(wrong.status, 401);
+});
+
+test("what is the person's own say", () => {
+  assert.equal(personsSay(['providers', 'openai', 'key'], 'PUT'), true);
+  assert.equal(personsSay(['providers'], 'GET'), false);
+  assert.equal(personsSay(['prefs'], 'PATCH'), true);
+  assert.equal(personsSay(['plugins', 'sound'], 'PUT'), true);
+  assert.equal(personsSay(['plugins', 'canvas', 'boards'], 'POST'), false);
+  assert.equal(personsSay(['skills', 'catalog'], 'POST'), false);
+  assert.equal(personsSay(['skills', 'x', 'writes'], 'PUT'), true);
+  assert.equal(personsSay(['get'], 'POST'), false);
+  assert.equal(personsSay(['canvas'], 'POST'), false);
+});
+
+test('strict: a settings file that is there but cannot be read throws instead of reading as no keys; none yet is none', async () => {
+  const folder = mkdtempSync(join(tmpdir(), 'of-keys-strict-'));
+  /* a folder where the file should be: reading it fails as a held file would */
+  const held = join(folder, 'held.json');
+  mkdirSync(held);
+  assert.deepEqual((await readSettings(held)).keys, {});
+  await assert.rejects(readSettings(held, { strict: true }), { code: 'EISDIR' });
+  assert.deepEqual((await readSettings(join(folder, 'none.json'), { strict: true })).keys, {});
+});
+
+test('every service is the person\'s, as Settings › Services lists them: none is installed or uninstalled', async () => {
+  const state = await (await api('/api/providers')).json();
+  const ids = state.providers.map((p) => p.id);
+  assert.ok(['openfilm', 'local', 'openai', 'google', 'elevenlabs', 'fal', 'volcengine', 'pexels'].every((id) => ids.includes(id)), 'OpenFilm\'s own two and every service plugin, connected or not');
+  assert.equal(state.installed, undefined, 'no list of the ones installed');
+  assert.equal((await api('/api/providers/fal/install', { method: 'PUT' })).status, 404, 'nothing to install');
 });

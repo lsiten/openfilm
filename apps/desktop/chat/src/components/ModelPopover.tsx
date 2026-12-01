@@ -14,12 +14,12 @@
  */
 import React from 'react';
 import { createPortal } from 'react-dom';
-import { Check, ChevronRight, KeyRound, Settings } from 'lucide-react';
+import { Check, ChevronDown, ChevronRight, KeyRound, Settings } from 'lucide-react';
 import { keepFocus, Popover } from './Popover';
 import { useT } from '@/i18n';
 import { Tooltip } from '@/components/Tooltip';
 import { AgentIcon } from '@/components/AgentIcons';
-import { POPOVER_CHROME } from '@/components/ComposerCard';
+import { BrandLogo } from '@/components/BrandLogo';
 import { desktopBridge, type LocalAgentId, type RosterAgent } from '@/lib/desktop-bridge';
 import { agentModelSummary, agentOptions, currentAgent, effectivePrefs, offeredChoices, offeredOption, optionLabel, optionValue, shownAgents, useLocalAgents } from '@/state/local-agent-store';
 import { chatLayer } from '@/lib/chat-layer';
@@ -36,9 +36,17 @@ const EDGE = 8;
 /** how long a side menu stays once the pointer leaves its row (to cross the gap into it) */
 const SIDE_CLOSE_MS = 120;
 
-const ROW_BASE =
-  'flex min-h-[28px] w-full items-center gap-2 rounded-[6px] px-2.5 text-[13px] font-normal tracking-normal text-left outline-none transition';
-const ROW = `${ROW_BASE} hover:bg-[var(--bg-hover)] focus-visible:bg-[var(--bg-hover)]`;
+/* a note in the card (nothing to choose yet, or why): the menu's small muted type, inset as its lines */
+const NOTE = 'px-[var(--menu-row-px)] py-1.5 text-[length:var(--menu-font-small)] leading-[18px] text-[var(--menu-muted)]';
+
+/** The monochrome mark for each model provider. */
+const MODEL_PROVIDER_ICONS = new Map<string, React.ReactNode>([
+  ['anthropic', <AgentIcon id="claude" size={14} />],
+  ['openai', <AgentIcon id="codex" size={14} />],
+  ['google', <AgentIcon id="gemini" size={14} />],
+  ['tencent', <AgentIcon id="hunyuan" size={14} />],
+  ['deepseek', <AgentIcon id="deepseek" size={14} />],
+]);
 
 type Option = MenuOption;
 
@@ -55,21 +63,72 @@ function failureReason(error: { text: string } | undefined): string | null {
 }
 
 export function ChatAgentIcon({ id, size = 14 }: { id: LocalAgentId; size?: number }) {
+  if (id === 'openfilm') return <BrandLogo size={size} />;
   if (id === 'byok') return <KeyRound size={size} />;
   return <AgentIcon id={id} size={size} />;
+}
+
+export function CanvasModelPicker({ triggerClassName, isolated, onSelection, initial }: {
+  triggerClassName?: string;
+  isolated?: boolean;
+  onSelection?: (model: ReturnType<typeof canvasWritingModel>) => void;
+  /** isolated: the agent and options it opens on (a choice kept elsewhere, as Settings › Services › Translate's); else the chat's */
+  initial?: { agent: string; options: Record<string, string | number | boolean> } | null;
+}) {
+  return <div className="of-chat min-w-0" data-canvas-writing-model="">
+    {isolated ? <IsolatedModelPicker triggerClassName={triggerClassName} onSelection={onSelection} initial={initial ?? null} />
+      : <ModelPopover placement="top" triggerClassName={triggerClassName} />}
+  </div>;
+}
+
+export function canvasWritingModel() {
+  const state = useLocalAgents.getState();
+  return writingModel(state, currentAgent(state), state.prefs);
+}
+
+function writingModel(state: ReturnType<typeof useLocalAgents.getState>, agent: LocalAgentId, chosen: Parameters<typeof effectivePrefs>[0]) {
+  if (!shownAgents(state.roster).some((entry) => entry.id === agent && entry.status === 'ready')) return null;
+  const options = agentOptions({ ...state, prefs: chosen }, agent);
+  const prefs = effectivePrefs(chosen, agent, state.roster, options);
+  const picked: Record<string, string | number | boolean> = {};
+  for (const option of menuOptions(options, '').filter((row) => offeredOption(agent, state.roster, row))) {
+    const value = optionValue(options, prefs, option.id);
+    if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') picked[option.id] = value;
+  }
+  return { agent, options: picked };
+}
+
+function IsolatedModelPicker({ triggerClassName, onSelection, initial }: {
+  triggerClassName?: string;
+  onSelection?: (model: ReturnType<typeof canvasWritingModel>) => void;
+  initial: { agent: string; options: Record<string, string | number | boolean> } | null;
+}) {
+  const state = useLocalAgents();
+  /* a choice kept elsewhere: its agent, its options over that agent's own */
+  const [picked, setPicked] = React.useState<LocalAgentId | undefined>(() => (initial?.agent as LocalAgentId | undefined));
+  const [prefs, setPrefs] = React.useState<typeof state.prefs>(() => (initial
+    ? { ...state.prefs, [initial.agent]: { ...(state.prefs as Record<string, Record<string, unknown> | undefined>)[initial.agent], ...initial.options } }
+    : state.prefs));
+  const agent = picked ?? currentAgent(state);
+  const selection = JSON.stringify(writingModel(state, agent, prefs));
+  React.useEffect(() => { onSelection?.(JSON.parse(selection)); }, [onSelection, selection]);
+  return <ModelPopover placement="top" triggerClassName={triggerClassName} agent={agent} prefs={prefs} isolated
+    onPick={setPicked} onPref={(id, option, value) => setPrefs((was) => ({ ...was, [id]: { ...was[id], [option]: value } }))} />;
 }
 
 /**
  * The composer's agent menu. In a conversation, `agent` and `prefs` are the ones it goes on with (lib/conversation-agent),
  * and `onPick` and `onPref` keep a change on it too; without them, the agent and options picked last.
  */
-export function ModelPopover({ placement = 'bottom', align = 'start', agent: conversationAgent, prefs: conversationPrefs, onPick, onPref }: {
+export function ModelPopover({ placement = 'bottom', align = 'start', agent: conversationAgent, prefs: conversationPrefs, onPick, onPref, triggerClassName, isolated }: {
   placement?: 'top' | 'bottom';
   align?: 'start' | 'end';
+  triggerClassName?: string;
   agent?: LocalAgentId;
   prefs?: Partial<Record<LocalAgentId, Record<string, unknown>>>;
   onPick?: (agent: LocalAgentId) => void;
   onPref?: (agent: LocalAgentId, configId: string, value: unknown) => void;
+  isolated?: boolean;
 } = {}) {
   const t = useT();
   const [open, setOpen] = React.useState(false);
@@ -106,7 +165,8 @@ export function ModelPopover({ placement = 'bottom', align = 'start', agent: con
   const ready = (id: LocalAgentId) => shown.find((a) => a.id === id)?.status === 'ready';
   const selectedReady = ready(agent);
   const configurationRevision = la.roster?.find((a) => a.id === agent)?.configurationRevision;
-  React.useEffect(() => { if (selectedReady) void ensureOptions(agent); }, [agent, selectedReady, configurationRevision, ensureOptions]);
+  const agentPath = la.roster?.find((a) => a.id === agent)?.path;
+  React.useEffect(() => { if (selectedReady) void ensureOptions(agent); }, [agent, selectedReady, configurationRevision, agentPath, ensureOptions]);
   React.useEffect(() => {
     if (!open) return;
     void refresh();
@@ -116,7 +176,12 @@ export function ModelPopover({ placement = 'bottom', align = 'start', agent: con
   const picked = conversationPrefs ?? la.prefs;
   const options = agentOptions({ ...la, prefs: picked }, agent);
   const prefs = effectivePrefs(picked, agent, la.roster, options);
-  const rows = options ? menuOptions(options, t('composer.optionDefault')).filter((o) => offeredOption(agent, la.roster, o)) : [];
+  const catalog = la.roster?.find((a) => a.id === agent)?.catalog;
+  const selectedModel = options?.find((o) => o.category === 'model')?.currentValue;
+  const unknownParameters = catalog && typeof selectedModel === 'string' && !catalog.byModel[selectedModel];
+  const defaultOption = unknownParameters ? t(catalog.refreshing ? 'composer.optionUpdating' : 'composer.optionUnavailable') : t('composer.optionDefault');
+  const optionsError: { text: string; code?: string } | undefined = la.optionsError[agent] ?? (catalog?.error ? { text: catalog.error } : undefined);
+  const rows = options?.length ? menuOptions(options, defaultOption).filter((o) => offeredOption(agent, la.roster, o)) : [];
   const summary = agentModelSummary(options, prefs);
   const triggerModel = summary.model;
   const triggerEffort = rows.some((o) => o.category === 'thought_level' && !o.fixed) ? summary.effort : null;
@@ -135,7 +200,7 @@ export function ModelPopover({ placement = 'bottom', align = 'start', agent: con
   };
   const chooseAgent = (a: RosterAgent) => {
     setSide(null);
-    if (a.status === 'ready') { la.pick(a.id); onPick?.(a.id); return; }
+    if (a.status === 'ready') { if (!isolated) la.pick(a.id); onPick?.(a.id); return; }
     if (a.status === 'checking' || a.status === 'waiting') return;
     /* not connected, signed out, not found, no key: set up in Settings → Agents, where connecting and signing in are */
     setOpen(false);
@@ -146,7 +211,7 @@ export function ModelPopover({ placement = 'bottom', align = 'start', agent: con
   const choosing = side ? rows.find((o) => o.id === side) : undefined;
   const chosenValue = (o: Option) => (o.fixed ? o.options![0]!.value : optionValue(options, prefs, o.id));
   /* a fixed row's one value is already the one in use */
-  const pickChoice = (o: Option, value: unknown) => { if (!o.fixed) { la.setPref(agent, o.id, value); onPref?.(agent, o.id, value); } };
+  const pickChoice = (o: Option, value: unknown) => { if (!o.fixed) { if (!isolated) la.setPref(agent, o.id, value); onPref?.(agent, o.id, value); } };
 
   /* Keep the side menu beside its row and inside the window, including when an agent adds choices while it is open
      or the window's height changes. Measure again after width/height constraints change the rendered menu. */
@@ -204,16 +269,25 @@ export function ModelPopover({ placement = 'bottom', align = 'start', agent: con
   }, [open, choosing?.id, cardShift, sidePainted, room]);
 
   const sideMenu = open && choosing && typeof document !== 'undefined' ? createPortal(
-    <div ref={sideRef} onMouseEnter={() => showSide(choosing.id)} onMouseLeave={hideSideSoon}
-      style={{ ...POPOVER_CHROME, padding: 4, overflowY: 'auto', ...(sideStyle ?? { position: 'fixed', left: -9999, top: 0 }) }}>
-      {/* the names only: no descriptions, and the choices the menu offers (rowChoices) */}
+    /* the popup menu (Studio's globals.css .of-menu) */
+    <div ref={sideRef} onMouseEnter={() => showSide(choosing.id)} onMouseLeave={hideSideSoon} className="of-menu"
+      style={{ overflowY: 'auto', ...(sideStyle ?? { position: 'fixed', left: -9999, top: 0 }) }}>
+      {/* The model's maker for OpenFilm, then its name; the choices follow Settings' order and visibility. */}
       {rowChoices(agent, choosing, chosenValue(choosing)).map((choice) => {
         const selected = chosenValue(choosing) === choice.value;
         return (
           <button key={String(choice.value)} type="button" onMouseDown={keepFocus}
-            onClick={() => pickChoice(choosing, choice.value)} className={ROW}>
-            <span className="min-w-0 flex-1 truncate text-[var(--text)]">{choice.name}</span>
-            <Check size={13} className={`ml-2 shrink-0 text-[var(--text)] ${selected ? '' : 'invisible'}`} />
+            disabled={choice.disabled} title={choice.disabled ? t('composer.modelUnavailableInfo') : undefined}
+            onClick={() => pickChoice(choosing, choice.value)} className="of-menu-item disabled:cursor-default">
+            {agent === 'openfilm' && choosing.category === 'model' ? (
+              <span aria-hidden className="of-menu-icon">
+                {MODEL_PROVIDER_ICONS.get(String(choice.value).split('/', 1)[0])}
+              </span>
+            ) : null}
+            <span className="min-w-0 flex-1 truncate">{choice.name}</span>
+            {choice.disabled ? <span className="of-menu-hint">{t('composer.modelUnavailable')}</span> : null}
+            {/* the tick on the one in use; its room kept on the others, so the menu keeps its width as it changes */}
+            <Check aria-hidden className={selected ? undefined : 'invisible'} />
           </button>
         );
       })}
@@ -233,32 +307,34 @@ export function ModelPopover({ placement = 'bottom', align = 'start', agent: con
       trigger={
         <Tooltip label={t('composer.model')}>
           <button type="button" onMouseDown={keepFocus}
-            className="group inline-flex h-8 max-w-full items-center rounded-full px-2 text-[12.5px] font-medium transition hover:bg-[var(--bg-hover)]">
+            className={triggerClassName ? `group max-w-full ${triggerClassName}` : 'group inline-flex h-8 max-w-full items-center rounded-full px-2 text-[12.5px] font-medium transition hover:bg-[var(--bg-hover)]'}>
             <span className="inline-flex min-w-0 max-w-[190px] items-center gap-1.5 truncate whitespace-nowrap">
-              <span className="shrink-0 text-[var(--text-muted)]"><ChatAgentIcon id={agent} size={13} /></span>
-              <span className="truncate text-[var(--text-muted)] transition group-hover:text-[var(--text)]">
+              <span className={triggerClassName ? 'shrink-0' : 'shrink-0 text-[var(--text-muted)]'}><ChatAgentIcon id={agent} size={triggerClassName ? 14 : 13} /></span>
+              <span className={triggerClassName ? 'truncate' : 'truncate text-[var(--text-muted)] transition group-hover:text-[var(--text)]'}>
                 {(ready(agent) && triggerModel) || (current ? nameOf(current) : t('composer.agentNone'))}
               </span>
               {ready(agent) && triggerEffort ? <span className="text-[var(--text-muted)] transition group-hover:text-[var(--text-muted)]">{triggerEffort}</span> : null}
             </span>
+            {triggerClassName ? <ChevronDown size={13} className="shrink-0" /> : null}
           </button>
         </Tooltip>
       }
     >
-      <div ref={cardRef} style={{ ...POPOVER_CHROME, width: Math.min(shown.length > 1 ? CARD_W : CARD_W_ONE_AGENT, Math.max(CARD_MIN_W, Math.floor(room / 2))), padding: 4, transform: cardShift ? `translateX(-${cardShift}px)` : undefined }}>
+      {/* the popup menu (Studio's globals.css .of-menu) */}
+      <div ref={cardRef} className="of-menu" style={{ width: Math.min(shown.length > 1 ? CARD_W : CARD_W_ONE_AGENT, Math.max(CARD_MIN_W, Math.floor(room / 2))), transform: cardShift ? `translateX(-${cardShift}px)` : undefined }}>
         {shown.length === 0 && la.roster ? (
-          <div className="px-2.5 py-2 text-[12.5px] leading-relaxed text-[var(--text-muted)]">
+          <div className={NOTE}>
             {t('composer.agentNoneShown')}{' '}
             <button type="button" onMouseDown={keepFocus} onClick={openSettings} className="text-[var(--text)] underline underline-offset-2">{t('composer.openSettings')}</button>
           </div>
         ) : (
           <>
             {/* the heading, and Settings → Agents beside it (where agents are switched on, connected and signed in) */}
-            <div className="flex items-center gap-2 pb-0.5 pl-2.5 pr-0.5 pt-0.5">
-              <span className="min-w-0 flex-1 truncate text-[11px] text-[var(--text-faint)]">{shown.length > 1 ? t('composer.agentSection') : current ? nameOf(current) : t('composer.agentSection')}</span>
+            <div className="of-menu-header gap-2 pr-0.5">
+              <span className="min-w-0 flex-1 truncate">{shown.length > 1 ? t('composer.agentSection') : current ? nameOf(current) : t('composer.agentSection')}</span>
               <Tooltip label={t('composer.openSettings')}>
                 <button type="button" aria-label={t('composer.openSettings')} onMouseDown={keepFocus} onMouseEnter={hideSideSoon} onClick={openSettings}
-                  className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] text-[var(--text-faint)] outline-none transition hover:bg-[var(--bg-hover)] hover:text-[var(--text)] focus-visible:bg-[var(--bg-hover)]">
+                  className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[var(--menu-row-radius)] text-[var(--menu-muted)] outline-none transition hover:bg-[var(--menu-hover)] hover:text-[var(--menu-text)] focus-visible:bg-[var(--menu-hover)]">
                   <Settings size={13} />
                 </button>
               </Tooltip>
@@ -268,44 +344,46 @@ export function ModelPopover({ placement = 'bottom', align = 'start', agent: con
                 {shown.map((a) => {
                   const status = statusOf(a);
                   return (
-                    <button key={a.id} type="button" onMouseDown={keepFocus} onMouseEnter={hideSideSoon} onClick={() => chooseAgent(a)} className={ROW}>
-                      <span className={`flex w-4 shrink-0 justify-center ${status ? 'text-[var(--text-faint)]' : 'text-[var(--text)]'}`}><ChatAgentIcon id={a.id} /></span>
-                      <span className={`min-w-0 flex-1 truncate ${status ? 'text-[var(--text-muted)]' : 'text-[var(--text)]'}`}>{nameOf(a)}</span>
-                      {agent === a.id && !status ? <Check size={13} className="shrink-0 text-[var(--text)]" />
-                        : status ? <span className="min-w-0 max-w-[55%] truncate text-[11.5px] text-[var(--text-faint)]" title={status}>{status}</span> : null}
+                    <button key={a.id} type="button" onMouseDown={keepFocus} onMouseEnter={hideSideSoon} onClick={() => chooseAgent(a)} className="of-menu-item">
+                      {/* an agent not ready yet reads so: its mark and name muted, what it needs on the right */}
+                      <span className={`of-menu-icon ${status ? 'text-[var(--menu-muted)]' : ''}`}><ChatAgentIcon id={a.id} /></span>
+                      <span className={`min-w-0 flex-1 truncate ${status ? 'text-[var(--menu-muted)]' : ''}`}>{nameOf(a)}</span>
+                      {agent === a.id && !status ? <Check aria-hidden />
+                        : status ? <span className="of-menu-hint min-w-0 max-w-[55%] truncate" title={status}>{status}</span> : null}
                     </button>
                   );
                 })}
-                <div className="mx-1 my-1 h-px bg-[var(--border)]" />
+                <div className="of-menu-sep" />
               </>
             ) : null}
             {!ready(agent) ? (
-              <div className="px-2.5 py-1.5 text-[12px] leading-relaxed text-[var(--text-muted)]">
+              <div className={NOTE}>
                 {current ? `${nameOf(current)}: ${statusOf(current) ?? ''}` : t('composer.agentLoading')}{' '}
                 <button type="button" onMouseDown={keepFocus} onClick={openSettings} className="text-[var(--text)] underline underline-offset-2">{t('composer.openSettings')}</button>
               </div>
             ) : rows.length === 0 ? (
-              <p className="px-2.5 py-1.5 text-[12px] leading-relaxed text-[var(--text-muted)]">
-                {la.optionsError[agent]
+              <p className={NOTE}>
+                {optionsError
                   ? <>
-                    {la.optionsError[agent]?.code === 'outdated' ? t('composer.agentOutdated') : t('composer.agentOptionsFailed')} <button type="button" onMouseDown={keepFocus} onClick={() => void la.ensureOptions(agent, { retry: true })} className="text-[var(--text)] underline underline-offset-2">{t('project.retry')}</button>
+                    {optionsError.code === 'outdated' ? t('composer.agentOutdated') : t('composer.agentOptionsFailed')} <button type="button" onMouseDown={keepFocus} onClick={() => void la.ensureOptions(agent, { retry: true })} className="text-[var(--text)] underline underline-offset-2">{t('project.retry')}</button>
                     {/* what the agent said, so the person can fix it (a setting it cannot read) or tell us */}
-                    {failureReason(la.optionsError[agent]) ? (
-                      <span className="mt-1 line-clamp-4 block select-text break-words text-[11.5px] text-[var(--text-faint)]" title={la.optionsError[agent]?.text}>{failureReason(la.optionsError[agent])}</span>
+                    {failureReason(optionsError) ? (
+                      <span className="mt-1 line-clamp-4 block select-text break-words text-[11.5px] text-[var(--text-faint)]" title={optionsError.text}>{failureReason(optionsError)}</span>
                     ) : null}
                   </>
                   : t('composer.agentLoading')}
               </p>
             ) : rows.map((o, i) => (
               <React.Fragment key={o.id}>
-                {i > 0 ? <div className="mx-1 my-0.5 h-px bg-[var(--border)]" /> : null}
+                {i > 0 ? <div className="of-menu-sep" /> : null}
+                {/* its name, its value as the line's hint, the arrow to its choices */}
                 <button type="button" data-agent-option={o.id} ref={(el) => { rowRefs.current[o.id] = el; }} aria-haspopup="menu" aria-expanded={side === o.id}
                   onMouseDown={keepFocus} onMouseEnter={() => showSide(o.id)} onMouseLeave={hideSideSoon} onFocus={() => showSide(o.id)}
                   onClick={() => showSide(o.id)}
-                  className={`${ROW_BASE} ${side === o.id ? 'bg-[var(--bg-hover)]' : 'hover:bg-[var(--bg-hover)]'}`}>
-                  <span className="shrink-0 text-[var(--text)]">{rowLabel(o)}</span>
-                  <span className="min-w-0 flex-1 truncate text-right text-[var(--text-muted)]">{valueOf(o)}</span>
-                  <ChevronRight size={12} className="shrink-0 text-[var(--text-faint)]" />
+                  data-active={side === o.id ? '' : undefined} className="of-menu-item">
+                  <span className="shrink-0">{rowLabel(o)}</span>
+                  <span className="of-menu-hint min-w-0 flex-1 truncate text-right">{valueOf(o)}</span>
+                  <ChevronRight aria-hidden />
                 </button>
               </React.Fragment>
             ))}

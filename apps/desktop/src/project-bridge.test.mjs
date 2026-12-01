@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import vm from 'node:vm';
 import ts from 'typescript';
+import { DESKTOP_TITLEBAR_HEIGHT, workspaceChatWidth } from '../../../packages/openfilm/studio/ui/src/lib/workspaces.ts';
 
 const bridgeSource = readFileSync(new URL('../shell/bridge.ts', import.meta.url), 'utf8');
 const apiSource = readFileSync(new URL('../../../packages/openfilm/studio/ui/src/api.ts', import.meta.url), 'utf8');
@@ -22,6 +23,7 @@ function harness() {
     platform: 'linux',
     hello: async () => ({ chatOpen: true, chatWidth: 420, chatMin: 340, studioMin: 640, fullScreen: false }),
     agents: {}, localAgents: {}, chat: {}, skills: {},
+    conversations: { onSelect() {}, onEdit() {} },
     setTheme() {}, setLanguage() {}, onFullScreen() {}, onToggleChat() {},
   };
   const context = vm.createContext({
@@ -38,6 +40,8 @@ function harness() {
     setTimeout: (fn) => { timers.push(fn); return timers.length; },
     clearTimeout: (id) => { timers[id - 1] = null; },
     innerWidth: 1280,
+    DESKTOP_TITLEBAR_HEIGHT,
+    workspaceChatWidth,
     addEventListener: (name, listener) => events.set(name, listener),
     flushSync: (fn) => fn(),
     fetch: (url, init) => new Promise((resolve) => {
@@ -53,7 +57,7 @@ function harness() {
   const changed = [];
   bridge.onProject((project) => changed.push({ ...project }));
   return {
-    api, bridge, native, requests, changed, sockets, column,
+    api, bridge, native, requests, changed, sockets, column, panel: context.window.openfilmHost.panel, notifications: context.window.openfilmHost.notifications,
     subscribe: (id = 'a', listener = () => {}) => projectEvents(id, listener),
     reconnect: () => { sockets.at(-1).onclose(); timers.at(-1)(); sockets.at(-1).onopen(); },
     navigate: (path) => context.history.pushState(null, '', path),
@@ -66,6 +70,65 @@ async function opened(h) {
   h.requests[0].respond({ projects: [project()] });
   await h.bridge.hello();
 }
+
+test('the conversation is docked at the window edge below the project titlebar', async () => {
+  const h = harness();
+  await opened(h);
+  assert.equal(h.column.style.top, `${DESKTOP_TITLEBAR_HEIGHT}px`);
+  assert.equal(h.column.style.left, '0px');
+  h.panel.setWidth(800);
+  assert.equal(h.column.style.width, '640px', 'Studio keeps its minimum in the full 1280px window');
+  h.panel.setPlacement({ side: 'right', libraryDock: 'left' });
+  assert.equal(h.column.style.left, 'auto');
+  assert.equal(h.column.style.right, '0px');
+});
+
+test('the chat places its own column from its menu, and Studio and the chat are both told', async () => {
+  const h = harness();
+  await opened(h);
+  const told = [], seen = [];
+  h.panel.onChange((state) => told.push([state.side, state.libraryDock]));
+  h.bridge.onPlacement((placement) => seen.push(placement));
+  h.panel.setPlacement({ side: 'left', libraryDock: 'chat' });
+  h.bridge.setPlacement({ side: 'right', libraryDock: 'top' });
+  assert.equal(h.column.style.right, '0px');
+  assert.equal(`${h.panel.side}/${h.panel.libraryDock}`, 'right/top');
+  assert.equal(told.at(-1).join('/'), 'right/top', 'Studio keeps it for every editor');
+  assert.equal(JSON.stringify(seen.at(-1)), JSON.stringify({ side: 'right', libraryDock: 'top' }));
+  assert.equal(JSON.stringify(h.bridge.placement()), JSON.stringify({ side: 'right', libraryDock: 'top' }));
+  h.panel.setAssetsTop(300);
+  assert.equal(h.column.style.top, `${DESKTOP_TITLEBAR_HEIGHT}px`, 'closed, the assets take nothing');
+  h.bridge.setAssetsOpen(true);
+  assert.equal(h.bridge.assetsOverlay(), false, 'above the chat, the assets leave the conversation showing');
+  assert.equal(h.column.style.top, `${DESKTOP_TITLEBAR_HEIGHT + 300}px`, 'the column split: the chat below the assets');
+  h.native.saveLayout = () => {};
+  h.panel.setOpen(false);
+  assert.equal(h.bridge.assetsOpen(), false, 'in the column, they close with it');
+  h.panel.setOpen(true);
+  h.bridge.setPlacement({ side: 'right', libraryDock: 'chat' });
+  h.bridge.setAssetsOpen(true);
+  assert.equal(h.bridge.assetsOverlay(), true, 'in the column, over the chat');
+  assert.equal(h.column.style.top, `${DESKTOP_TITLEBAR_HEIGHT}px`);
+});
+
+test('the notification bridge defaults missing preferences to off and keeps explicit choices', async () => {
+  const h = harness();
+  let prefs = {}, changed;
+  h.native.prefs = {
+    get: async () => prefs,
+    set: async (next) => { prefs = { ...prefs, ...next }; },
+    onChange: (listener) => { changed = listener; return () => {}; },
+  };
+  assert.equal(await h.notifications.get(), false);
+  const seen = [];
+  h.notifications.onChange((on) => seen.push(on));
+  changed({}); changed({ notify: true }); changed({ notify: false });
+  assert.deepEqual(seen, [false, true, false]);
+  await h.notifications.set(true);
+  assert.equal(await h.notifications.get(), true);
+  await h.notifications.set(false);
+  assert.equal(await h.notifications.get(), false);
+});
 
 test('a confirmed rename updates the existing chat immediately, ahead of its pending project lookup', async () => {
   const h = harness();
@@ -82,14 +145,14 @@ test('a confirmed rename updates the existing chat immediately, ahead of its pen
   assert.equal(h.bridge.chat, chat, 'the same chat bridge stays attached');
 });
 
-test('film reads cannot restore an old folder after a confirmed rename', async () => {
+test('project reads cannot restore an old folder after a confirmed rename', async () => {
   const h = harness();
   await opened(h);
-  const oldFilm = h.api.film('a');
+  const oldFilm = h.api.read('a');
   const rename = h.api.rename('a', 'My film');
   h.requests[2].respond({ project: project('My film') });
   await rename;
-  h.requests[1].respond({ project: project(), text: '' });
+  h.requests[1].respond({ project: project(), text: '', rev: '' });
   await oldFilm;
   assert.deepEqual({ ...(await h.bridge.hello()).project }, shown(project('My film')));
   assert.deepEqual(h.changed.map((p) => p.name), ['Untitled', 'My film']);
@@ -104,10 +167,10 @@ test('the shared project stream updates chat for a rename in another page', asyn
   assert.equal(h.sockets.length, 1);
   const renamed = project('Renamed elsewhere');
   h.sockets[0].emit({ type: 'project', project: renamed });
-  h.sockets[0].emit({ type: 'film', rev: '' });
+  h.sockets[0].emit({ type: 'followed', file: null, rev: '' });
   assert.deepEqual({ ...(await h.bridge.hello()).project }, shown(renamed));
   assert.deepEqual(h.changed.map((p) => p.name), ['Untitled', 'Renamed elsewhere']);
-  assert.deepEqual(received, ['project', 'film']);
+  assert.deepEqual(received, ['project', 'followed']);
   assert.equal(h.requests.length, 1, 'current project metadata needs no extra HTTP lookup');
 });
 
@@ -120,7 +183,7 @@ test('the project snapshot on reconnect repairs a rename missed while disconnect
   assert.equal(h.sockets.length, 2);
   h.sockets[1].emit({ type: 'project', project: project('Renamed while offline') });
   assert.deepEqual({ ...(await h.bridge.hello()).project }, shown(project('Renamed while offline')));
-  assert.deepEqual(received, ['film', 'files', 'history', 'project']);
+  assert.deepEqual(received, ['followed', 'files', 'history', 'project']);
 });
 
 test('an initial project snapshot prevents an older list response from restoring the old folder', async () => {

@@ -1,5 +1,5 @@
 /**
- * A project's chat record, kept by the app in the project's own folder (`.film/chat`, src/chat-store.mjs): its
+ * A project's chat record, kept by the app in the project's own folder (`.openfilm/chat`, src/chat-store.mjs): its
  * conversations, the one shown last, and each finished turn with what the chat shows of it. Read once when the
  * project opens (openProjectChat), held here so the chat reads it as it always has, and written back as it changes.
  */
@@ -62,15 +62,24 @@ const record = (project: string): ProjectChat => {
 
 /* the conversations are written a moment after the last change: renaming one, or a turn touching it, is a burst */
 const sessionWrites = new Map<string, ReturnType<typeof setTimeout>>();
+function flushSessions(project: string) {
+  clearTimeout(sessionWrites.get(project));
+  sessionWrites.delete(project);
+  const write = () => {
+    const chat = record(project);
+    return app.chat.saveSessions(project, chat.sessions, chat.last);
+  };
+  void (unread.has(project) ? readAgain(project).then(write) : write()).catch(() => { /* written next time */ });
+}
+
+// Switching workbenches and closing a tab can happen just before a reload.
+if (typeof window !== 'undefined') window.addEventListener('pagehide', () => {
+  for (const project of sessionWrites.keys()) flushSessions(project);
+});
+
 function writeSessions(project: string) {
   clearTimeout(sessionWrites.get(project));
-  sessionWrites.set(project, setTimeout(() => {
-    sessionWrites.delete(project);
-    void readAgain(project).then(() => {
-      const chat = record(project);
-      return app.chat.saveSessions(project, chat.sessions, chat.last);
-    }).catch(() => { /* written next time */ });
-  }, 150));
+  sessionWrites.set(project, setTimeout(() => flushSessions(project), 150));
 }
 
 /** a record that could not be read, read now: what it holds joins what this launch added (failing: nothing written) */
@@ -97,6 +106,12 @@ export function setLastSession(project: string, id: string) {
 }
 
 export const chatTurns = (project: string): SavedTurn[] => record(project).turns;
+/** A conversation deleted: its turns out of the record held here (the app takes their files, src/chat-store.mjs
+ * deleteConversation; the list without it is written as any change to it is). */
+export function dropChatTurns(project: string, sessionId: string) {
+  const chat = record(project);
+  chat.turns = chat.turns.filter((t) => t.turn.sessionId !== sessionId);
+}
 export function putChatTurn(project: string, entry: SavedTurn) {
   const chat = record(project);
   chat.turns = [...chat.turns.filter((t) => t.turn.id !== entry.turn.id), entry];

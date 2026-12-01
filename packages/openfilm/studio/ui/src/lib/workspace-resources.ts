@@ -6,8 +6,7 @@
  * The host fills a `MediaListing` from Studio's API (`GET files`, plus `media?what=probe` for lengths and sizes) with
  * `mediaListingOf`, and turns the pane's callbacks into `PUT/PATCH/DELETE files` and `POST folders`.
  */
-import { clipKind } from '../../../../src/film-doc.mjs';
-import type { FilmOverride } from './film.ts';
+import { clipKind, soundOnly } from '../../../../src/media-kind.mjs';
 import { mediaFetch } from './media-queue.ts';
 import type { RecycleRefusal } from './recycle.ts';
 
@@ -60,7 +59,8 @@ export interface SavedBundle {
   page?: string;
   file?: string;
   size?: { w: number; h: number };
-  overrides?: readonly FilmOverride[];
+  /** a clip's overrides of its page, as the plugin that saved it wrote them */
+  overrides?: readonly Record<string, unknown>[];
 }
 
 /** A proxy of footage for the preview: `needed` when this browser does not decode the footage (nothing shows without
@@ -97,12 +97,16 @@ export interface MediaListing {
   pages: readonly WorkspaceResource[];
   /** Folders that are links to media kept elsewhere (relative to the media root). */
   linkedDirs?: Readonly<Record<string, MediaLink>>;
+  scannedDirs?: readonly string[];
+  loading?: boolean;
 }
 
 /** Where the pane's pictures, sounds and pages come from. Addresses should carry the file's version (its mtime). */
 export interface MediaSources {
-  /** The file's own bytes: what the viewer plays, and a still's picture. */
+  /** The file's own bytes, including for downloading and sharing. */
   file(file: WorkspaceResource): string;
+  /** POST queues a compatibility copy; GET serves it when ready. */
+  videoCopy?(file: WorkspaceResource): string;
   /** A small picture of a video (or still), when there is one; undefined: none (a still then shows itself). */
   poster?(file: WorkspaceResource): string | undefined;
   /** A sound's waveform, JSON `{ peaks: number[] }` with peaks 0..1 (a 503 is asked again: still being written). */
@@ -123,6 +127,10 @@ export type MediaResult = 'ok' | 'taken' | 'failed' | RecycleRefusal;
 /** What a probe found out about a media file (`media?what=probe`, in ms and px). */
 export interface MediaFacts {
   durationMs?: number;
+  /** Whether it has a sound: with no picture (`w`), a video file is a sound alone (film-doc soundOnly). */
+  audio?: boolean;
+  /** How many sounds it holds, when more than one (a recording with the microphone and the computer's sound apart). */
+  sounds?: number;
   endless?: boolean;
   proxy?: MediaProxy;
   reflows?: boolean;
@@ -135,7 +143,8 @@ export interface MediaFacts {
 export interface FilesListing {
   files: readonly { path: string; kind: string; size: number; mtime: number; added?: number; saved?: SavedBundle & { durationMs?: number; w?: number; h?: number } }[];
   folders: readonly string[];
-  pages: readonly { path: string; size: number; mtime: number }[];
+  /** `part`: in a part of the project (a folder the plugins' `parts` name), placed by what makes it */
+  pages: readonly { path: string; size: number; mtime: number; part?: boolean }[];
   /** Links to media kept elsewhere, by project path (files and folders). */
   links?: Readonly<Record<string, MediaLink>>;
 }
@@ -148,25 +157,32 @@ export function pageName(path: string): string {
   return /^index\.html?$/i.test(name) && path.includes('/') ? path.split('/').slice(-2)[0]! : name.replace(/\.html?$/i, '');
 }
 
-/** A probe's answer (`{ duration, width, height, fps }`, seconds) as `MediaFacts`. */
-export function factsOfProbe(probe: { duration?: number; width?: number; height?: number; fps?: number } | null | undefined): MediaFacts {
+/** A probe's answer (`{ duration, width, height, fps, audio }`, seconds) as `MediaFacts`. */
+export function factsOfProbe(probe: { duration?: number; width?: number; height?: number; fps?: number; audio?: boolean; sounds?: number } | null | undefined): MediaFacts {
   const out: MediaFacts = {};
   if (probe?.duration && probe.duration > 0) out.durationMs = Math.round(probe.duration * 1000);
   if (probe?.width) out.w = probe.width;
   if (probe?.height) out.h = probe.height;
   if (probe?.fps) out.fps = probe.fps;
+  if (typeof probe?.audio === 'boolean') out.audio = probe.audio;
+  if (probe?.sounds && probe.sounds > 1) out.sounds = probe.sounds;
   return out;
 }
 
-/** What a file is to the pane, from its name, as Studio's `GET files` says it (files.mjs kindOf). */
-export function resourceKindOf(path: string): WorkspaceResourceKind {
+/**
+ * What a file is to the pane, from its name, as Studio's `GET files` says it (files.mjs kindOf); with what probing it
+ * found, a video file that is a sound alone (a song kept as an .mp4, film-doc soundOnly) is a sound.
+ */
+export function resourceKindOf(path: string, facts?: MediaFacts | null): WorkspaceResourceKind {
   const kind = clipKind(path.slice(path.lastIndexOf('/') + 1));
+  if (soundOnly(path, facts)) return 'audio';
   return kind === 'still' ? 'image' : kind === 'sound' ? 'audio' : kind === 'page' ? 'mg' : kind === 'video' ? 'video' : 'other';
 }
 
 /**
- * The pane's listing from Studio's `GET files`. `facts` adds what probes found (length, size, frame rate) per path;
- * `made` names the folders a person made (project-relative), when the host knows them.
+ * The pane's listing from Studio's `GET files`. `facts` adds what probes found (length, size, frame rate) per path, and
+ * makes a video file found to be a sound alone (a song kept as an .mp4) the sound it is; `made` names the folders a
+ * person made (project-relative), when the host knows them.
  */
 export function mediaListingOf(
   raw: FilesListing,
@@ -176,6 +192,11 @@ export function mediaListingOf(
 ): MediaListing {
   const rel = (path: string) => (path.startsWith(`${root}/`) ? path.slice(root.length + 1) : path);
   const dirOf = (path: string) => { const r = rel(path); return r.includes('/') ? r.slice(0, r.lastIndexOf('/')) : ''; };
+  const linkOf = (path: string): MediaLink | undefined => {
+    if (raw.links?.[path]) return raw.links[path];
+    const parent = Object.entries(raw.links ?? {}).filter(([root]) => path.startsWith(`${root}/`)).sort((a, b) => b[0].length - a[0].length)[0];
+    return parent ? { ...parent[1], to: parent[1].to + path.slice(parent[0].length) } : undefined;
+  };
   return {
     dir: root,
     /* a page put in a folder here is a page still: its poster, its preview, an mg clip */
@@ -184,7 +205,7 @@ export function mediaListingOf(
       name: f.kind === 'page' && !f.saved ? pageName(f.path) : f.path.slice(f.path.lastIndexOf('/') + 1),
       dir: dirOf(f.path),
       size: f.size,
-      kind: (f.kind === 'page' ? 'mg' : MEDIA_KINDS.includes(f.kind) ? f.kind : 'other') as WorkspaceResourceKind,
+      kind: (f.kind === 'page' ? 'mg' : soundOnly(f.path, facts?.(f.path)) ? 'audio' : MEDIA_KINDS.includes(f.kind) ? f.kind : 'other') as WorkspaceResourceKind,
       mtimeMs: f.mtime,
       addedMs: f.added ?? f.mtime,
       /* a bundle of Saved says its own length and size (it is no file to probe) */
@@ -203,13 +224,13 @@ export function mediaListingOf(
         ...(f.saved.h ? { h: f.saved.h } : {}),
       } : {}),
       ...facts?.(f.path),
-      ...(raw.links?.[f.path] ? { link: raw.links[f.path]! } : {}),
+      ...(linkOf(f.path) ? { link: linkOf(f.path)! } : {}),
     })),
     dirs: raw.folders.filter((d) => d.startsWith(`${root}/`)).map(rel),
     linkedDirs: Object.fromEntries(Object.entries(raw.links ?? {}).filter(([path]) => raw.folders.includes(path)).map(([path, link]) => [rel(path), link])),
     ...(made ? { made: made.filter((d) => d.startsWith(`${root}/`)).map(rel) } : {}),
-    /* a compound clip's film (parts/) is placed by making one, not from here */
-    pages: raw.pages.filter((p) => !p.path.startsWith('parts/')).map((p) => ({
+    /* a page in a part of the project (a compound clip's film, a cover: Studio says `part`) is placed by what makes it, not from here */
+    pages: raw.pages.filter((p) => !p.part).map((p) => ({
       path: p.path,
       name: pageName(p.path),
       dir: '',
@@ -288,21 +309,21 @@ export function warmedWavePeaks(url: string): number[] | null | undefined {
 }
 
 /** The waveform, asked again while the server says it is not ready yet (503: a file an agent has just written). */
-async function fetchWhenReady(url: string, tries = 30): Promise<Response> {
-  const res = await mediaFetch(url);
+async function fetchWhenReady(url: string, background: boolean, tries = 30): Promise<Response> {
+  const res = await mediaFetch(url, undefined, background ? 'background' : 'normal');
   if (res.status !== 503 || tries <= 1) return res;
   const wait = Math.min(Math.max(Number(res.headers.get('retry-after')) || 1, 0.5), 5) * 1000;
   await new Promise((done) => setTimeout(done, wait));
-  return fetchWhenReady(url, tries - 1);
+  return fetchWhenReady(url, background, tries - 1);
 }
 
 /** Load a waveform once and remember it; one request in flight per address. */
-export function loadWavePeaks(url: string): Promise<number[] | null> {
+export function loadWavePeaks(url: string, background = false): Promise<number[] | null> {
   const hit = WAVE_PEAKS.get(url);
   if (hit !== undefined) return Promise.resolve(hit);
   let flight = WAVE_FLIGHT.get(url);
   if (!flight) {
-    flight = fetchWhenReady(url)
+    flight = fetchWhenReady(url, background)
       .then((res) => (res.ok ? res.json() : res.status === 503 ? undefined : null))
       .then((body: { peaks?: number[] } | null | undefined) => {
         /* still not ready after the retries: not "no waveform", so the next look asks again */
@@ -321,33 +342,16 @@ export function loadWavePeaks(url: string): Promise<number[] | null> {
 }
 
 const WARMED = new Set<string>();
-const WARM_POSTER_MAX = 48;
 
-/**
- * Warm a project's thumbnails once, when the pane first opens it, so tiles show at once instead of popping in one by
- * one. Posters first (the browser queues them; low priority so they never compete with what is on screen), at most
- * the first screenful; then waveforms one at a time (the first ask of each runs ffmpeg on the server). Best effort.
- */
+/** Warm a project's waveforms one at a time in the background. Only visible cards ask for their posters. */
 export function warmProjectMedia(projectId: string, listing: MediaListing | null, sources: MediaSources): void {
   if (!projectId || !listing || WARMED.has(projectId)) return;
   /* an empty project has nothing to warm: try again once it has media */
   if (!listing.files.length) return;
   WARMED.add(projectId);
-  let posters = 0;
-  for (const file of listing.files) {
-    if (posters >= WARM_POSTER_MAX) break;
-    if (file.kind !== 'video' && file.kind !== 'image') continue;
-    const src = sources.poster?.(file);
-    if (!src) continue;
-    posters += 1;
-    const img = new Image();
-    img.decoding = 'async';
-    img.setAttribute('fetchpriority', 'low');
-    img.src = src;
-  }
   void (async () => {
     for (const file of listing.files) {
-      if (file.kind === 'audio') await loadWavePeaks(sources.wave(file));
+      if (file.kind === 'audio') await loadWavePeaks(sources.wave(file), true);
     }
   })().catch(() => {});
 }
@@ -358,7 +362,10 @@ export function warmProjectMedia(projectId: string, listing: MediaListing | null
  */
 export function srcHitsAsset(src: string, path: string): boolean {
   if (!src) return false;
-  return src === path || path.endsWith(`/${src}`) || src.endsWith(`/${path}`);
+  const file = src.split(/[?#]/)[0]!.replace(/^(?:\.\/)+/, '');
+  const same = (name: string) => name === path || path.endsWith(`/${name}`) || name.endsWith(`/${path}`);
+  if (same(file)) return true;
+  try { return same(decodeURIComponent(file)); } catch { return false; }
 }
 
 const SIZE_UNITS = ['B', 'KB', 'MB', 'GB', 'TB'];

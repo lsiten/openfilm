@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { call, imageSize, landing, mp4Facts, outOfBalance, translatedLines, translationAsk, wav, wavSeconds, wordsFromCharacters } from './common.mjs';
+import { call, fitPcm, imageSize, isOutputName, landing, mp4Facts, outOfBalance, pcmBytes, speechPieces, translatedLines, translationAsk, wav, wavPcm, wavSeconds, wordsFromCharacters } from './common.mjs';
 
 test('words from character timings: spaces split, punctuation stays, each Chinese character is a word, times clamped', () => {
   const said = 'Hi, there 你好';
@@ -88,6 +88,24 @@ test('an MP4\'s length and picture size from its boxes: 32- and 64-bit headers, 
 test('results land as assets/<dir>/<name>.<ext>; --out is a name, not a path', () => {
   assert.equal(landing('audio/vo', 'intro', 'mp3'), 'assets/audio/vo/intro.mp3');
   for (const out of ['', '..', '../x', 'a/b', 'a\\b']) assert.throws(() => landing('image', out, 'png'));
+  assert.equal(landing('image', `${'x'.repeat(120)}_2`, 'png'), `assets/image/${'x'.repeat(120)}_2.png`, 'numbered search results fit after a valid output name');
+});
+
+test('output names keep spaces, punctuation, emoji and scripts with combining marks', () => {
+  for (const name of ['春日长椅 01', '日本語 한글 🎬', 'नमस्ते', 'العَرَبِيَّة', 'Café', 'Cafe\u0301', "take #1 + 100% & Bob's [$] (v2);=!"]) {
+    assert.ok(isOutputName(name), name);
+    assert.equal(landing('video', name, 'mp4'), `assets/video/${name}.mp4`);
+  }
+  assert.notEqual(landing('image', 'Café', 'png'), landing('image', 'Cafe\u0301', 'png'), 'do not rewrite Unicode normalization');
+});
+
+test('output names that cannot safely land on all supported file systems are refused', () => {
+  for (const name of ['../out', 'a/b', 'a\\b', 'a:b', 'a?b', 'a*b', 'a"b', 'a<b', 'a>b', 'a|b', 'a\0b', 'a\nb', 'a\u007fb',
+    '.hidden', 'trailing.', ' leading', 'trailing ', 'CON', 'con.extra', 'CONIN$', 'CONOUT$', 'NUL', 'AUX', 'PRN', 'COM1', 'LPT9', 'COM¹', 'a'.repeat(121), '图'.repeat(81)]) {
+    assert.equal(isOutputName(name), false, JSON.stringify(name));
+  }
+  assert.equal(isOutputName('图'.repeat(80)), true, 'leave bytes for an extension on Linux');
+  assert.equal(isOutputName('COM10 take'), true, 'ordinary names starting with a device name stay valid');
 });
 
 test('translation: one string per line asked, in order; anything else is refused', () => {
@@ -156,4 +174,43 @@ test('no balance, as each service says it, is one error for all; a plain rate li
   } finally {
     server.close();
   }
+});
+
+test('a gateway\'s error page is said by its title, or plainly when it has none', async () => {
+  const ctx = { signal: new AbortController().signal, key: 'k-123' };
+  const page = (html, status) => { globalThis.fetch = async () => new Response(html, { status }); };
+  const was = globalThis.fetch;
+  try {
+    page('<!DOCTYPE html><html><head><title>openfilm.dev | 502: Bad gateway</title></head><body>…</body></html>', 502);
+    await assert.rejects(call('OpenFilm', 'https://x', {}, ctx), /^Error: OpenFilm answered 502: openfilm\.dev \| 502: Bad gateway$/);
+    page('<html><body>nothing</body></html>', 503);
+    await assert.rejects(call('OpenFilm', 'https://x', {}, ctx), /OpenFilm is not answering right now \(503\)/);
+  } finally { globalThis.fetch = was; }
+});
+
+test('speech for a voice changer: a WAV\'s samples (a size left open as a stream writes it is the rest), fitted to a length, cut in pieces where it is quiet', () => {
+  const samples = Int16Array.from({ length: 1600 }, (_, i) => (i % 7) * 100 - 300);
+  const made = Buffer.from(wav(pcmBytes(samples), 16000));
+  assert.deepEqual([...wavPcm(made).samples], [...samples]);
+  assert.equal(wavPcm(made).rate, 16000);
+  const streamed = Buffer.from(made);
+  streamed.writeUInt32LE(0, 40);
+  assert.equal(wavPcm(streamed).samples.length, 1600);
+  /* stereo, or 8-bit: not speech as it is sent */
+  const stereo = Buffer.from(made);
+  stereo.writeUInt16LE(2, 22);
+  assert.equal(wavPcm(stereo), null);
+  assert.equal(wavPcm(new Uint8Array(10)), null);
+  assert.deepEqual([...fitPcm(new Uint8Array([1, 2, 3, 4, 5]), 3)], [1, 2, 3, 4, 0, 0]);
+  assert.deepEqual([...fitPcm(new Uint8Array([1, 2, 3, 4]), 1)], [1, 2]);
+  /* 10 s of sound with a quiet tenth at 3.5 s, in pieces of at most 4 s: cut there, then where it may */
+  const rate = 1000;
+  const loud = Int16Array.from({ length: 10 * rate }, (_, i) => (i >= 3500 && i < 3600 ? 0 : 1000));
+  const pieces = speechPieces(loud, rate, 4);
+  assert.deepEqual(pieces[0], [0, 3550]);
+  assert.equal(pieces.at(-1)[1], loud.length);
+  for (let i = 1; i < pieces.length; i++) assert.equal(pieces[i][0], pieces[i - 1][1]);
+  assert.ok(pieces.every(([a, b]) => b - a <= 4 * rate && b > a));
+  assert.deepEqual(speechPieces(new Int16Array(5), rate, 4), [[0, 5]]);
+  assert.deepEqual(speechPieces(new Int16Array(0), rate, 4), [[0, 0]]);
 });

@@ -39,9 +39,10 @@ import { pathToFileURL } from 'node:url';
 const require = createRequire(import.meta.url);
 /* by its file URL: import() takes no Windows path (`D:\…`) */
 const skillsLib = () => import(pathToFileURL(require.resolve('openfilm/skills')).href);
+const pluginsLib = () => import(pathToFileURL(require.resolve('openfilm/plugins')).href);
 
 /** The agents whose own skills can be hidden in OpenFilm (byok: the app's own agent, Pi). */
-export const FILTERED_AGENTS = Object.freeze(['claude', 'codex', 'opencode', 'qwen', 'byok']);
+export const FILTERED_AGENTS = Object.freeze(['claude', 'codex', 'opencode', 'qwen', 'openfilm', 'byok']);
 /** The agents whose own MCP servers can be hidden in OpenFilm. */
 export const MCP_AGENTS = Object.freeze(['claude', 'codex', 'opencode', 'qwen', 'copilot']);
 
@@ -243,7 +244,7 @@ function linkFolder(base, skills) {
     if (!/^[\w.-]+$/.test(skill.as)) continue;
     try { renamedSkill(skill, join(dir, 'skills', skill.as), link); } catch { /* one that cannot be linked is left out */ }
     const [owner, name] = skill.uid.split('/');
-    if (!/^[a-z0-9-]+$/.test(owner ?? '') || !/^[a-z0-9-]+$/.test(name ?? '')) continue;
+    if (!/^[a-z0-9_-]+$/.test(owner ?? '') || !/^[a-z0-9-]+$/.test(name ?? '')) continue;
     const plugin = join(dir, 'plugins', owner);
     try {
       if (!subdirs(plugin).length) {
@@ -270,11 +271,12 @@ const makerOf = (skill) => {
 /**
  * A skill given to the agent by its full name (agentNames, `owner-name`): a folder of its own whose SKILL.md says that
  * name and, first in its text, its full name and who made it; links to everything else the skill has, so what it names
- * by path is there.
+ * by path is there. Its `npx openfilm` (a skill written for a terminal) is the app's `openfilm`.
  */
+const NPX_OPENFILM = /\bnpx (?:-y )?openfilm(?:@latest)?(?=[\s`'"]|$)/g;
 function renamedSkill(skill, to, link) {
   mkdirSync(to);
-  const text = readFileSync(skill.file, 'utf8');
+  const text = readFileSync(skill.file, 'utf8').replace(NPX_OPENFILM, 'openfilm');
   const head = /^(\uFEFF?---\r?\n)([\s\S]*?)(\r?\n---\r?\n?)/.exec(text);
   const note = `> OpenFilm skill \`${skill.uid}\`, by ${makerOf(skill)}.\n\n`;
   const named = !head ? `---\nname: ${skill.as}\n---\n\n${note}${text}`
@@ -297,18 +299,43 @@ function defaultsFile(dir, name, settings) {
 
 /**
  * What a session of `agent` is started with for its skills and MCP servers: `{ claude?, codexConfig?,
- * additionalDirectories?, env?, args?, piSkills?, log }` (agents.mjs puts each where it goes). `log`: what the turn log
+ * additionalDirectories?, env?, args?, piSkills?, buildsOn?, connectors?, log }` (agents.mjs puts each where it goes; `buildsOn`: what
+ * the skills given build on, for the app's own agent's system prompt). `log`: what the turn log
  * says of it (agents.mjs `opened.skills`). `allowed`, `mcpAllowed`: the person's own let in, by name.
  * @param {string} agent
  * `mine`: the person's own skills folder (openfilm/skills mySkillsDir); `prefsHome`: the Studio home whose prefs.json
  * says which official skills are installed and which skills are off (openfilm/skills usableSkills).
+ * `connectorsFor`: the connectors signed in, at their doors (connectors.mjs forSession); none without it.
+ * `browserFor`: the browser's door of the session's project (browser-door.mjs doorFor), given with the connectors'
+ * (`connectors`, as agents.mjs acpServers takes them); none without it, or while the browser is off. `actionsFor`:
+ * OpenFilm's own tools in the session's project, the plugins' actions as Studio serves them (`/api/mcp`), given so too.
  * @param {{ cwd: string, env?: Record<string, string>, dataDir: string, mine?: string, prefsHome?: string, allowed?: string[],
- *   mcpAllowed?: string[], home?: string }} o
+ *   mcpAllowed?: string[], home?: string, connectorsFor?: (servers: Array<{ name: string, plugin: string, type: string }>) => Promise<Array<{ name: string, type: string, url: string }>>,
+ *   browserFor?: () => Promise<{ name: string, title?: string, type: string, url: string } | null>,
+ *   actionsFor?: () => Promise<{ name: string, title?: string, type: string, url: string, headers?: Record<string, string> } | null> }} o
  */
-export async function sessionSkills(agent, { cwd, env = {}, dataDir, mine, prefsHome, allowed = [], mcpAllowed = [], home = homedir() }) {
-  const { mySkillsDir, offeredSkills } = await skillsLib();
-  /* OpenFilm's own first (how a film is made, its media, its canvas), unless turned off; then those installed and on.
-     Each by the name the agent is given it by: its own, but a second of a name told apart by whose it is */
+export async function sessionSkills(agent, o) {
+  const [given, on, browser, actions] = await Promise.all([
+    skillsOf(agent, o), pluginsLib().then((p) => p.connectorServers(o.prefsHome), () => []),
+    o.browserFor ? o.browserFor().catch(() => null) : null,
+    o.actionsFor ? o.actionsFor().catch(() => null) : null,
+  ]);
+  /* the connectors on (openfilm/plugins connectorServers) that the person signed in to in OpenFilm, each at its door here
+     (connectors.mjs forSession): given to the session (agents.mjs acpServers), never with credentials of its own */
+  const connectors = on.length && o.connectorsFor ? await o.connectorsFor(on).catch(() => []) : [];
+  if (!connectors.length && !browser && !actions) return given;
+  return {
+    ...given, connectors: [...connectors, ...(browser ? [browser] : []), ...(actions ? [actions] : [])],
+    log: { ...given.log, ...(connectors.length ? { connectors: connectors.map((c) => c.name) } : {}), ...(browser ? { browser: true } : {}), ...(actions ? { actions: true } : {}) },
+  };
+}
+
+/** @param {string} agent @param {Parameters<typeof sessionSkills>[1]} o */
+async function skillsOf(agent, { cwd, env = {}, dataDir, mine, prefsHome, allowed = [], mcpAllowed = [], home = homedir() }) {
+  const { buildsOnLine, mySkillsDir, offeredSkills, pluginsOffLine } = await skillsLib();
+  /* OpenFilm's own first (those the plugins on bring and require, a skill after those it builds on); then those
+     installed and on. Each by the name the agent is given it by: its own, but a second of a name told apart by whose
+     it is */
   const openfilm = offeredSkills({ project: cwd, mine: mine ?? mySkillsDir(), ...(prefsHome ? { home: prefsHome } : {}) }).given;
   const names = openfilm.map((s) => s.as);
   const filtered = FILTERED_AGENTS.includes(agent);
@@ -354,8 +381,10 @@ export async function sessionSkills(agent, { cwd, env = {}, dataDir, mine, prefs
         args: mcpHidden.flatMap((n) => ['--disable-mcp-server', n]),
         log,
       };
-    case 'byok':
-      return { piSkills: { paths: [join(dir, 'skills')], names }, log };
+    case 'openfilm': case 'byok':
+      /* what builds on what, and the plugins off, told in its system prompt as `openfilm` tells others: Pi lists the
+         skills itself (agents.mjs ownAgentPrompt) */
+      return { piSkills: { paths: [join(dir, 'skills')], names }, buildsOn: [buildsOnLine(openfilm), pluginsOffLine(prefsHome)].filter(Boolean).join('\n\n'), log };
     default:
       return { log };
   }
