@@ -1,12 +1,13 @@
 /**
  * What the editor's keys act on, worked out from the timeline as it is drawn: the cuts ↑ / ↓ jump between, the clips
- * ⌘B and ⇧⌘B split, and a selection moved a frame with ⌥ ← / →. Pure: the keys call these, the edits are written by
- * the editor (components/ProjectView).
+ * ⌘B and ⇧⌘B split, the clip R puts speed handles on, and a selection moved a frame with ⌥ ← / →. Pure: the keys call
+ * these, the edits are written by the editor (components/ProjectView).
  */
 import {
-  mainTrackOf, MIN_BLOCK_MS, NO_SWITCHES, planMove, stepFrames, TOUCH_MS, type EditModel, type EditPlan, type Switches,
-  type TimelineBlock, type TimelineTrack,
+  mainTrackOf, MIN_BLOCK_MS, NO_SWITCHES, planMove, snapMs, snapToFrame, stepFrames, TOUCH_MS, type EditModel,
+  type EditPlan, type SnapTarget, type Switches, type TimelineBlock, type TimelineTrack,
 } from '@openfilm/film/page';
+import { canChangeSpeed } from './clip-speed.ts';
 
 /**
  * Every clip edge on the tracks that can be cut (not locked) and are seen (not hidden), in order, once each: what
@@ -38,6 +39,56 @@ export function splitsAt(b: Pick<TimelineBlock, 'startMs' | 'endMs'>, atMs: numb
   return atMs > b.startMs + MIN_BLOCK_MS && atMs < b.endMs - MIN_BLOCK_MS;
 }
 
+export interface BladeTarget {
+  ms: number;
+  target: SnapTarget | null;
+}
+
+/**
+ * Where the split blade cuts a clip: snapped to the nearest legal target within reach when snapping is on, else on the
+ * nearest project frame. Illegal targets (too close to the clip's own ends) are dropped before snapping so they never
+ * hide a nearby legal target or a valid free frame cut.
+ */
+export function bladeAt(
+  block: Pick<TimelineBlock, 'startMs' | 'endMs'>,
+  rawMs: number,
+  targets: readonly SnapTarget[],
+  pxPerMs: number,
+  fps: number,
+  extentMs: number,
+): BladeTarget | null {
+  if (!Number.isFinite(pxPerMs) || !(pxPerMs > 0) || !Number.isFinite(rawMs)) return null;
+  if (targets.length) {
+    const legal = targets.filter((t) => splitsAt(block, t.ms));
+    const snapped = snapMs(rawMs, legal, pxPerMs);
+    if (snapped.target) return snapped;
+  }
+  const ms = Math.min(extentMs, snapToFrame(rawMs, fps));
+  return splitsAt(block, ms) ? { ms, target: null } : null;
+}
+
+/**
+ * Where a Shift+click cuts across unlocked tracks when the hovered clip itself cannot be split there (a short clip or
+ * near its own ends): snapped to the nearest target that splits at least one unlocked clip, else on the nearest frame.
+ */
+export function bladeAllAt(
+  tracks: readonly TimelineTrack[],
+  rawMs: number,
+  targets: readonly SnapTarget[],
+  pxPerMs: number,
+  fps: number,
+  extentMs: number,
+): BladeTarget | null {
+  if (!Number.isFinite(pxPerMs) || !(pxPerMs > 0) || !Number.isFinite(rawMs)) return null;
+  if (targets.length) {
+    const legal = targets.filter((t) => splitAllTargets(tracks, t.ms).length > 0);
+    const snapped = snapMs(rawMs, legal, pxPerMs);
+    if (snapped.target) return snapped;
+  }
+  const ms = Math.min(extentMs, snapToFrame(rawMs, fps));
+  return splitAllTargets(tracks, ms).length > 0 ? { ms, target: null } : null;
+}
+
 const lockedRows = (tracks: readonly TimelineTrack[]) => new Set(tracks.filter((tr) => tr.locked).flatMap((tr) => tr.blocks.map((b) => b.id)));
 
 /**
@@ -54,21 +105,35 @@ export function splitTargets(
   const locked = lockedRows(tracks);
   const can = (b: TimelineBlock) => Boolean(b.loc && b.clipId) && !locked.has(b.id) && splitsAt(b, atMs);
   if (selectedIds.length) return tracks.flatMap((tr) => tr.blocks).filter((b) => selectedIds.includes(b.id) && can(b));
+  const hit = underPlayhead(tracks, targetLane, can);
+  return hit ? [hit] : [];
+}
+
+/** The clip `can` takes as ⌘B finds one with nothing selected: on the main track, else the targeted, else the top seen. */
+function underPlayhead(tracks: readonly TimelineTrack[], targetLane: string | null, can: (b: TimelineBlock) => boolean): TimelineBlock | null {
   const pictures = tracks.filter((tr) => tr.docIndex != null && tr.role !== 'audio');
   const mainIndex = pictures.length ? Math.max(...pictures.map((tr) => tr.docIndex!)) : null;
   const main = tracks.filter((tr) => tr.docIndex === mainIndex && !tr.hidden).flatMap((tr) => tr.blocks).find(can);
-  if (main) return [main];
+  if (main) return main;
   const target = targetLane ? tracks.find((tr) => tr.lane === targetLane) : undefined;
-  if (target) {
-    const hit = target.blocks.find(can);
-    return hit ? [hit] : [];
-  }
+  if (target) return target.blocks.find(can) ?? null;
   for (const tr of tracks) {
     if (tr.hidden) continue;
     const hit = tr.blocks.find(can);
-    if (hit) return [hit];
+    if (hit) return hit;
   }
-  return [];
+  return null;
+}
+
+/**
+ * What R puts speed handles on with nothing selected: the clip shown at the playhead (from its first frame) that has a
+ * speed to change (lib/clip-speed), found as ⌘B finds one, so a still on the main track gives way to a video above
+ * it. Never one on a locked track; null when there is none.
+ */
+export function speedTarget(tracks: readonly TimelineTrack[], atMs: number, targetLane: string | null): TimelineBlock | null {
+  const locked = lockedRows(tracks);
+  return underPlayhead(tracks, targetLane, (b) => Boolean(b.loc && b.clipId) && !locked.has(b.id)
+    && atMs >= b.startMs && atMs < b.endMs && canChangeSpeed(b));
 }
 
 /**

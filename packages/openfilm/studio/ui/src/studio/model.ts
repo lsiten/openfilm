@@ -11,13 +11,14 @@
  *             them)
  */
 export { mediaFetch, mediaImage } from '../lib/media-queue.ts';
+export { frameQueue } from '../lib/frame-queue.ts';
 export { isName, isUid } from '../../../../src/plugin-rules.mjs';
 export * from '../lib/key-press.ts';
 export {
   actionOf, comboOf, conflictOf, customKeymap, hintOf, isCombo, keyTableOf, parseCombo, platformCombo, schemeKeymap,
   type ActionId, type Binding, type DeclaredKeys, type FixedKey, type KeyAction, type Keymap, type KeyTab, type KeyTable,
 } from '../lib/keymap.ts';
-export { fileRef, stillUrl } from '../lib/file-refs.ts';
+export { fileRef, frameUrl, stillUrl } from '../lib/file-refs.ts';
 export { formatDuration } from '../lib/duration.ts';
 export { isClipMotion, libraryBox, BUILT_IN, TEXT_COMPONENT } from '../lib/library.ts';
 import { boxOf, parseLink, timeOf } from '../lib/links.ts';

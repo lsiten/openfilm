@@ -4,8 +4,9 @@
  * and its track's flags. The preview reports what film.html can't say on its own: each clip's span on the film and
  * its source's own length and picture size (`spans`); media facts (whether a video has sound) come from probing.
  */
-import { compoundFolder } from '../../server/compound.mjs';
+import { nestedFilmSrc } from '../../server/compound.mjs';
 import type { ClipLook } from './clip-look.ts';
+import type { SpeedCurve } from './clip-clock.ts';
 import { missingStreams } from './clip-streams.ts';
 import { fileStem, filmAudioRoleOf, filmClipKind, filmDocLoc, filmSrcIsLibrary, filmSrcIsStill, filmSrcKind, filmTrackKind, type FilmClip, type FilmDoc, type FilmTrack } from './film.ts';
 import type { TimelineFilm, TimelineBlock } from './timeline-layout.ts';
@@ -15,6 +16,12 @@ export type ClipSpan = {
   id: string; src: string; at: number; end: number; native: number | null; w?: number; h?: number;
   /** a page that sets no size of its own: laid out at its clip's `size`, else the stage's */
   reflows?: true;
+  /** A local script the page could not load. The preview keeps the clip's declared time. */
+  missingScript?: string;
+  /** The preview can only play the part of this trim still present in the file. */
+  trimOutside?: true;
+  /** No out point and no readable duration. Only the editor uses a placeholder. */
+  durationUnknown?: true;
   /** The source film has audible clips of its own. */
   nestedAudio?: true;
   /** a picture's look, as the film's CSS makes it (see clip-look) */
@@ -37,29 +44,49 @@ type Track = TimelineFilm['scenes'][number]['track'];
 
 const ms = (sec: number) => Math.round(sec * 1000);
 
-/** The source seconds a clip starts at and plays to, and its speed (film.html `time`, `speed`). */
+/** The source seconds a clip starts at and plays to, and its speed (film.html `time`, `speed`, `speed-curve`). */
 function trimOf(clip: Record<string, unknown>) {
   const time = Array.isArray(clip.time) ? (clip.time as number[]) : [];
   const speed = typeof clip.speed === 'number' && clip.speed > 0 ? clip.speed : 1;
-  return { from: time[0] ?? 0, speed };
+  const curve = Array.isArray(clip.speedCurve) ? { curve: clip.speedCurve as SpeedCurve } : {};
+  return { from: time[0] ?? 0, speed, curve };
 }
 
-/** How long a clip whose length the preview never told (the preview failed) is drawn, when film.html says none. */
+/** How long a clip whose length the preview never told (the preview failed) is drawn, when film.html says none and
+    nothing follows it on its track. */
 const GUESS_SEC = 5;
+
+/** Where film.html puts a clip on the film, s (`at`, 0 without one). */
+const atOf = (clip: object) => {
+  const { at } = clip as { at?: unknown };
+  return typeof at === 'number' && at >= 0 ? at : 0;
+};
 
 /**
  * Where film.html alone puts a clip, for when the preview has not placed it: its `at`, and its `time`'s length at its
- * speed; without an end in `time`, up to the end of its file as probing found it (`native`, s), else GUESS_SEC. The
- * clip can then still be found, selected and removed.
+ * speed; without an end in `time`, up to the end of its file as probing found it (`native`, s); else up to the next
+ * clip on its track (`next`, s: a film's scenes are end to end, and a track's clips never overlap), else GUESS_SEC.
+ * The clip can then still be found, selected and removed (a page that failed to load, which says no length).
  */
-function guessedSpan(clip: Record<string, unknown> & { id?: string; src: string }, native?: number): ClipSpan {
-  const at = typeof clip.at === 'number' && clip.at >= 0 ? clip.at : 0;
+function guessedSpan(clip: Record<string, unknown> & { id?: string; src: string }, native?: number, next?: number): ClipSpan {
+  const at = atOf(clip);
   const time = Array.isArray(clip.time) ? (clip.time as number[]) : [];
   const speed = typeof clip.speed === 'number' && clip.speed > 0 ? clip.speed : 1;
   const from = time[0] ?? 0;
   const length = time.length === 2 && time[1] > from ? (time[1] - from) / speed
-    : time.length < 2 && native != null && native > from ? (native - from) / speed : GUESS_SEC;
+    : time.length < 2 && native != null && native > from ? (native - from) / speed
+      : next != null && next > at ? next - at : GUESS_SEC;
   return { id: String(clip.id ?? ''), src: clip.src, at, end: at + length, native: native ?? null };
+}
+
+/** The start of the next clip on `clips`' track after `at`, s; none when nothing follows. */
+function nextAt(clips: readonly object[], at: number): number | undefined {
+  let next: number | undefined;
+  for (const clip of clips) {
+    const start = atOf(clip);
+    if (start > at && (next == null || start < next)) next = start;
+  }
+  return next;
 }
 
 export function filmShape(
@@ -105,14 +132,15 @@ export function filmShape(
          is gone with the `time`, so it is drawn where film.html puts it and marked (`noLength`), not at the old one */
       const noLength = guess && !(Array.isArray(clip.time) && clip.time.length === 2)
         && (filmSrcIsStill(clip.src) || (filmClipKind(clip.src) === 'mg' && known != null && known.native == null));
-      const span = known && known.end > known.at && !noLength ? known : guess || plain ? guessedSpan(clip as unknown as Record<string, unknown> & { src: string }, probed) : undefined;
+      const span = known && known.end > known.at && !noLength ? known
+        : guess || plain ? guessedSpan(clip as unknown as Record<string, unknown> & { src: string }, probed, nextAt(track.clips, atOf(clip))) : undefined;
       if (!span || !(span.end > span.at)) return;
       const raw = clip as unknown as Record<string, unknown>;
       const loc = filmDocLoc(ti, ci);
       const kind = filmClipKind(heard(clip));
       const startMs = ms(span.at);
       const durMs = ms(span.end - span.at);
-      const { from, speed } = trimOf(raw);
+      const { from, speed, curve } = trimOf(raw);
       const inMs = from ? ms(from) : undefined;
       /* a still, or a thing of the library: its left edge changes its length, never skipping into it */
       const still = filmSrcIsStill(clip.src) || (kind === 'mg' && filmSrcIsLibrary(clip.src));
@@ -142,13 +170,15 @@ export function filmShape(
         const of = media.get(clip.src)?.sounds;
         sounds.push({
           ...shared,
-          kind: filmAudioRoleOf(clip.src),
+          kind: filmAudioRoleOf(clip.src, clip.attrs),
           src: clip.src,
           ...(stream || (of && of > 1) ? { stream: stream ?? 1, ...(of && of > 1 ? { streams: of } : {}) } : {}),
+          ...(clip.reverse ? { reverse: true } : {}),
           anchor,
           ...(sourceDurMs != null ? { sourceDurMs } : {}),
           ...(inMs ? { inMs } : {}),
           ...(speed !== 1 ? { speed } : {}),
+          ...curve,
         });
         return;
       }
@@ -162,11 +192,13 @@ export function filmShape(
         z: -ti,
         anchor,
         ...(kind === 'mg' ? { src: clip.src } : {}),
-        ...(known?.src === clip.src && known.nestedAudio && compoundFolder(clip.src) ? { ownAudio: true } : {}),
+        ...(known?.src === clip.src && known.nestedAudio && nestedFilmSrc(clip.src) ? { ownAudio: true } : {}),
         ...(box ? { box } : {}),
         ...(size ? { size } : {}),
         ...(sourceDurMs != null && kind === 'mg' ? { sourceDurMs } : {}),
         ...(inMs ? { inMs } : {}),
+        /* a page's own speed (a video's is its footage's, below) */
+        ...(kind === 'mg' && speed !== 1 ? { speed } : {}),
       });
       if (kind === 'video') {
         /* the sounds of its file after its first with no clip linked to it (lib/clip-streams) */
@@ -177,6 +209,7 @@ export function filmShape(
           ...(missing.length ? { streamsMissing: missing } : {}),
           ...(inMs ? { inMs } : {}),
           ...(speed !== 1 ? { speed } : {}),
+          ...(still ? {} : curve),
           ...(clip.reverse && !still ? { reverse: true } : {}),
           ...(!still && sourceDurMs != null ? { sourceDurMs } : {}),
           label,
@@ -187,7 +220,7 @@ export function filmShape(
            too: it is still there, turned down, and the inspector turns it up again) */
         if (!still && !media.has(clip.src)) unprobed++;
         if (!still && media.get(clip.src)?.audio) {
-          sounds.push({ ...shared, kind: 'voice', src: clip.src, ...(inMs ? { inMs } : {}), ...(speed !== 1 ? { speed } : {}) });
+          sounds.push({ ...shared, kind: 'voice', src: clip.src, ...(inMs ? { inMs } : {}), ...(speed !== 1 ? { speed } : {}), ...curve });
         }
       }
     });

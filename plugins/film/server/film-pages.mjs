@@ -10,13 +10,12 @@
 import { readFileSync } from 'node:fs';
 import { relative, sep } from 'node:path';
 import { GL_COUNT, HOST_FLAG, folderFiles } from '../lib/host.mjs';
-import { referenceSource } from 'openfilm/kernel/media-links';
 import { DEFAULT_STAGE, filmHtml } from '../lib/film-doc.mjs';
 import { clipKind } from 'openfilm/kernel/media-kind';
 import { isProjectFolder } from 'openfilm/kernel/project-folder';
 import { readPrefs } from 'openfilm/kernel/server/prefs';
-import { partsProxy, readyProxy, undecodable } from 'openfilm/kernel/server/proxies';
-import { gradedCopy, gradeSoon, madeCopy } from 'openfilm/kernel/seekable';
+import { dragProxy, partsProxy, readyProxy, undecodable } from 'openfilm/kernel/server/proxies';
+import { gradedCopy, gradeSoon, madeCopy, preparePreviewMatrix, readyPreviewMatrix } from 'openfilm/kernel/seekable';
 import { isPreviewKey, previewDir } from './preview-cache.mjs';
 
 const BRIDGE = readFileSync(new URL('./bridge.js', import.meta.url), 'utf8');
@@ -40,22 +39,46 @@ const NO_ASSETS = filmHtml({ stage: { ...DEFAULT_STAGE }, tracks: [] });
 export function pageSource({ editorOrigin, policy }) {
   /* Studio's scripts, told the editor's origin (the only one they answer) */
   const scripts = (/** @type {string[]} */ ...list) => list.map((js) => `<script>${js.replaceAll('__EDITOR__', JSON.stringify(editorOrigin))}</script>`).join('');
+  /* A video can ask for its bytes in many ranges. Pin the choice (null for the original) per load, including
+     the project, both checked paths and requested part. Drop idle loads, and cap the list across all projects. */
+  /** @type {Map<string, { copy: string | null, expires: NodeJS.Timeout }>} */
+  const loads = new Map();
+  /** @param {string} root @param {string} file @param {string} source @param {URLSearchParams | undefined} query */
+  const loadKey = (root, file, source, query) => query?.has('of-load') && !query.has('of-grade')
+    ? JSON.stringify([root, file, source, query.toString()]) : '';
   return {
     files: (root) => folderFiles(root, {
+      /* a still moment shows its own picture, right before a key frame too, and the timeline passes quickly over where
+         that takes long (timeline.mjs passedOver). Not of a video whose pictures the preview decodes itself
+         (`of-native`: hevc-preview.mjs): it has them at rest, and Play would wait longer for the player */
+      everyPicture: (video, query) => !(query?.has('of-native') && video.hlg && video.width * video.height >= 3840 * 2160),
       inject: `<script>${HOST_FLAG}${GL_COUNT}${PAGE_SCALE}</script>${scripts(BRIDGE)}`,
-      timelineInject: `<script>${HOST_FLAG}</script>${scripts(BRIDGE, STAGE)}`,
+      timelineInject: `<script>${HOST_FLAG}window.filmHost.studioPreview=true;window.filmHost.macScrub=${process.platform === 'darwin' && process.env.OPENFILM_MAC_SCRUB !== '0'};</script>${scripts(BRIDGE, STAGE)}`,
       staleRevisionPage: `<!doctype html>${scripts("parent.postMessage({ source: 'openfilm-film', type: 'revision-stale' }, __EDITOR__);")}`,
       /* a project with no film yet (src/project-folder.mjs): the preview plays an empty one, which Cut fills as it
          starts the film; nothing is written. Only a project's own folder: a version's snapshot cleared is not found */
       ...(isProjectFolder(root) ? { noFilm: NO_ASSETS } : {}),
       headers: policy(),
+      prepare: (file, query, source) => {
+        if ((process.platform === 'darwin' || process.platform === 'win32') && !query?.has('of-grade') && clipKind(file) === 'video' && !loads.has(loadKey(root, file, source, query))) {
+          return preparePreviewMatrix(source, root);
+        }
+      },
       /* heavy footage is played from its proxy once it is made, while proxies are on, and footage the editor's browser
          does not decode whether they are or not (proxies.mjs); else from a copy made for footage a render's browser does
          not decode, or that seeks slowly (src/seekable.mjs), when there is one (looked for again each time: copies are
          made on Studio's thread, not this one). A video graded by LUTs is played from its graded copy, the one an export
          draws, asked for by its key (`?of-grade`), proxies on or off */
-      swap: (file, query) => {
+      swap: (file, query, source = file) => {
         if (clipKind(file) !== 'video') return null;
+        const load = loadKey(root, file, source, query);
+        const hit = loads.get(load);
+        if (hit) {
+          hit.expires.refresh();
+          loads.delete(load);
+          loads.set(load, hit);
+          return hit.copy;
+        }
         const graded = gradedCopy(root, query?.get('of-grade') ?? '');
         if (graded) return graded;
         const { proxies } = readPrefs();
@@ -63,11 +86,23 @@ export function pageSource({ editorOrigin, policy }) {
         /* the part a clip plays (`?of-time=from,to`, timeline.mjs): from a proxy of the film's parts of a long video
            when the part is in it (proxies.mjs partsProxy) */
         const time = query?.get('of-time')?.split(',').map(Number);
-        const parts = proxies.on && time?.length === 2 && time.every(Number.isFinite) ? partsProxy(root, rel, proxies.height, time[0], time[1]) : null;
-        return parts ?? (proxies.on || undecodable(root, rel) ? readyProxy(root, rel, proxies.height) : null) ?? madeCopy(referenceSource(root, file) ?? file, root, { recheck: true });
+        const lookup = query?.has('of-scrub') ? dragProxy : partsProxy;
+        const parts = proxies.on && time?.length === 2 && time.every(Number.isFinite) ? lookup(root, rel, proxies.height, time[0], time[1]) : null;
+        const copy = parts ?? (proxies.on || undecodable(root, rel) ? readyProxy(root, rel, proxies.height) : null) ?? readyPreviewMatrix(source, root) ?? madeCopy(source, root, { recheck: true });
+        if (load) {
+          loads.set(load, { copy, expires: setTimeout(() => loads.delete(load), 5 * 60_000).unref() });
+          if (loads.size > 128) {
+            const oldest = loads.keys().next().value;
+            if (oldest) { clearTimeout(loads.get(oldest)?.expires); loads.delete(oldest); }
+          }
+        }
+        return copy;
       },
-      /* a video graded by LUTs: its graded copy begun in the project's cache, the preview playing it as it is meanwhile */
-      grade: (/** @type {string} */ file, /** @type {string[]} */ luts, /** @type {[number, number] | null} */ time) => gradeSoon(file, luts, root, time),
+      /* a video graded by LUTs or treated (steadied, its noise out…): its copy begun in the project's cache, the preview playing it as it is meanwhile */
+      grade: (/** @type {string} */ file, /** @type {string[]} */ luts, /** @type {[number, number] | null} */ time, /** @type {import('../lib/film-doc.mjs').Treat | null | undefined} */ treat) => {
+        const { proxies } = readPrefs();
+        return gradeSoon(file, luts, root, time, treat ?? null, proxies.on ? proxies.height : 0);
+      },
     }),
     /* a stretch of the film rendered for the preview to play in its place (preview-cache.mjs): its cache, not the
        project's files */

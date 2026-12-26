@@ -4,9 +4,11 @@
  * what it is and its pictures (a portrait or main view, the full body, expressions, a turnaround or sheet, any other),
  * kept to be put on any project's canvas and used as a reference (named with @ in a node's words), so the same one
  * looks the same in every picture and clip made of it. Kept in the shared Studio home (`canvas-characters/<id>/`), as
- * the canvas templates are: `character.json` and `files/`. One kept before kinds is a character.
+ * the canvas templates are: `character.json` and `files/`. One kept before kinds is a character. The Library's 角色 are
+ * the same ones (studio/server roles.mjs), which says more of each (a voice, whether its pictures are photos of someone
+ * real): what is not known here is written back as it was.
  *
- * The canvas plugin's routes (server.mjs), under `/api/plugins/canvas/`:
+ * The canvas plugin's routes (server.mjs, in the plugin host), under `/api/plugins/canvas/`:
  *
  *   GET    characters                        → { characters: [{ id, name, kind, about?, created, pictures: [{ role, url }] }] }
  *   GET    characters/:id/files/:file         → the picture
@@ -21,6 +23,7 @@ import { randomBytes } from 'node:crypto';
 import { copyFile, mkdir, readFile, readdir, stat } from 'node:fs/promises';
 import { extname, join } from 'node:path';
 import { HttpError, inProject, json, readJson, recycle, sharedHome, writeAtomic } from 'openfilm/plugin-server';
+import { intoPart, intoProject } from './home.mjs';
 
 const NAME_MAX = 60;
 const ABOUT_MAX = 2000;
@@ -50,7 +53,8 @@ async function readKept(id) {
     .then((text) => { try { return JSON.parse(text); } catch { return null; } }, () => null);
   if (!raw || typeof raw.name !== 'string') return null;
   const pictures = (Array.isArray(raw.pictures) ? raw.pictures : []).filter((/** @type {any} */ p) => p && ROLES.includes(p.role) && FILE.test(String(p.file)));
-  return { name: raw.name, kind: kindOf(raw.kind), ...(typeof raw.about === 'string' && raw.about ? { about: raw.about } : {}), created: Number(raw.created) || 0, pictures };
+  const { name, kind, about, created, pictures: _, ...more } = raw;
+  return { ...more, name, kind: kindOf(kind), ...(typeof about === 'string' && about ? { about } : {}), created: Number(created) || 0, pictures };
 }
 
 /** @param {string} id @param {Kept} kept */
@@ -154,13 +158,24 @@ export async function charactersRoute(req, res, parts) {
 }
 
 /**
- * A project's `canvas-characters[/:id]`: one kept from its files, one's pictures brought into it. True when it was this route.
+ * A project's `canvas-characters[/:id]`: one kept from its files, one's pictures brought into it. True when it was this
+ * route. `home`: the part of the project asking (home.mjs; none, the project itself), whose page names the pictures
+ * from where it is: those it names are read so, and those brought in go in the project's assets/, named so for it.
  * @param {import('openfilm/plugin-server').Req} req @param {import('openfilm/plugin-server').Res} res @param {string} root @param {string} rest
+ * @param {Partial<import('./home.mjs').Home>} [home]
  */
-export async function projectCharactersRoute(req, res, root, rest) {
+export async function projectCharactersRoute(req, res, root, rest, home = {}) {
   const [head, id, more] = rest.split('/');
   if (head !== 'canvas-characters' || more !== undefined || req.method !== 'POST') return false;
-  if (id === undefined) json(res, 200, { character: await saveCharacter(root, await readJson(req)) });
-  else json(res, 200, await useCharacter(root, decodeURIComponent(id)));
+  const part = home.part ?? '';
+  if (id === undefined) {
+    const body = /** @type {unknown} */ (await readJson(req));
+    const pictures = body && typeof body === 'object' && Array.isArray(/** @type {any} */ (body).pictures) ? /** @type {any} */ (body).pictures : null;
+    const asked = pictures ? { ...body, pictures: pictures.map((/** @type {any} */ p) => (p && typeof p.path === 'string' ? { ...p, path: intoProject(part, p.path) ?? p.path } : p)) } : body;
+    json(res, 200, { character: await saveCharacter(root, asked) });
+  } else {
+    const used = await useCharacter(root, decodeURIComponent(id));
+    json(res, 200, { ...used, pictures: used.pictures.map((p) => ({ ...p, path: intoPart(part, p.path) })) });
+  }
   return true;
 }

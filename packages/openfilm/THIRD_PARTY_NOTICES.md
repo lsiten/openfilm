@@ -7,6 +7,9 @@ Studio's editor (`studio/ui/dist`) bundles:
 - **React** and **React DOM**: MIT License, © Meta Platforms, Inc. and affiliates.
 - **Lucide** icons (`lucide-react`): ISC License, © Lucide Contributors.
 - **Simple Icons** social brand marks: CC0 1.0 Universal (https://github.com/simple-icons/simple-icons).
+- The **landscapes** behind Chat's home (`studio/ui/src/components/chat-home/walls`, with the page of each), from Wikimedia
+  Commons: CC0 1.0 Universal, by samsommer, liu qiaojun, Romain Guy, Samuel Zeller and Quentin Leclercq; the one of Lake
+  McDonald in the public domain, by Glacier National Park (U.S. National Park Service).
 - **Remix Icon** marks for LinkedIn and WeChat Channels: Apache License 2.0, © Remix Design (https://github.com/Remix-Design/RemixIcon).
 - **React Flow** (`@xyflow/react`, `@xyflow/system`), the canvas: MIT License, © webkid GmbH; with **zustand** (MIT License,
   © Paul Henschel), **classcat** (MIT License, © Jorge Bucaran) and the **d3** modules it uses (d3-drag, d3-selection,
@@ -20,15 +23,23 @@ Studio's editor (`studio/ui/dist`) bundles:
 
 The CLI depends on **playwright-core** (Apache License 2.0), which downloads a headless Chromium on first use.
 
+Sound uses **RNNoise** (BSD-3-Clause, see `plugins/sound/RNNOISE-LICENSE.txt`) via
+`@shiguredo/rnnoise-wasm` (Apache-2.0, © 2021–2025 Takeru Ohta and Shiguredo Inc.).
+The WebAssembly build includes the speech denoising model and runs locally.
+
 Video background removal and face retouching use **MediaPipe Tasks Vision** (`@mediapipe/tasks-vision`, Apache
 License 2.0, © Google LLC). The Selfie Segmenter (landscape, float16, version 1) and Face Landmarker (float16,
-version 1) models are included in `models/vision`, with their Apache-2.0 license. Upstream distribution:
+version 1) models download on first use. Their Apache-2.0 license ships in `models/vision/licenses`. Upstream distribution:
 https://ai.google.dev/edge/mediapipe/solutions/vision. The code includes its own landmark masks, image-guided alpha
 composition, retouching and geometric/pigment rendering; it does not include a proprietary beauty SDK.
 
-Portrait alpha matting includes **MODNet** by Zhanghan Ke and contributors (Apache License 2.0), as the fp16 ONNX
+Portrait alpha matting downloads **MODNet** by Zhanghan Ke and contributors (Apache License 2.0), as the fp16 ONNX
 conversion from **Xenova/modnet**, revision `fa2fa546052fba4c08921230a26cc69a333fca12`. Code, models and
 demos are licensed Apache-2.0 by the authors: https://github.com/ZHKKKe/MODNet.
+
+Tracked subject downloads [SAM 2.1 Tiny](https://github.com/facebookresearch/sam2) by Meta and contributors
+using the [Diffusion Studio ONNX conversion](https://huggingface.co/diffusionstudio/sam2.1-tiny-video-onnx-fp16/tree/66673b5db39371b7dd7847f4d3bc0d4f4179b79e)
+(Apache License 2.0). The pinned graphs and constants are listed in `src/vision-models.mjs`.
 
 Optional general subject extraction downloads **BiRefNet Lite** by Peng Zheng and contributors (MIT License),
 as the fixed-512 fp16 ONNX conversion from **studioludens/birefnet-lite-512**, revision
@@ -37,8 +48,8 @@ https://huggingface.co/studioludens/birefnet-lite-512. This model is not bundled
 in `models/vision/licenses`, and exact download hashes/sizes are recorded in `src/vision-models.mjs`.
 
 Local video matting uses **ONNX Runtime Web** (`onnxruntime-web`, MIT License, © Microsoft Corporation),
-bundled as a package dependency, with its runtime files served locally. Small bundled model weights total about
-17 MB; optional BiRefNet weights are about 99 MB. Runtime binaries are additional to the model sizes.
+bundled as a package dependency, with its runtime files served locally. All model weights are downloaded on demand
+and verified against the manifest before use.
 
 Optional person edge refinement downloads **ViTMatte Small Composition-1k** (103,885,865 bytes), using the
 Xenova ONNX conversion at revision `6bc1297f6140f055a227b6d2cfe8c093281f35d2`. The model distribution declares

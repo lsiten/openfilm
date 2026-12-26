@@ -34,8 +34,8 @@
   --radius-lg: 16px;
   --bg-topbar-popover: var(--bg-raised);
 
-  /* Popup menus: a menu, a context menu, a dropdown's list, everywhere one size, measured off the Claude app's menus
-     (a 2x screenshot, pixel for pixel): the system's own type (SF Pro on a Mac), a card a step lighter than what it
+  /* Popup menus: a menu, a context menu, a dropdown's list, everywhere one size:
+     the system's own type (SF Pro on a Mac), a card a step lighter than what it
      opens over with a hairline edge, 28 px rows whose content starts 15 px in, an icon in a 20 px box (16 px of ink,
      a 1.3 px line) 8 px before the words, lines inset as far as the content. The .of-menu classes below draw it; the
      colors per theme. */
@@ -71,6 +71,13 @@
   --overlay-line: var(--border-strong);
   --dialog-side: var(--bg-panel);
   --dialog-main: var(--bg-raised);
+  /* every dialog, large or small, Studio's or the Community's: the shade over the page under it, then its surface
+     (--dialog-bg, which a side page or the Community's frame does not change as they do --dialog-main) with this edge
+     and this shadow (River, 2026-12-05: dialogs' backdrops and colours were all different) */
+  --dialog-shade: rgb(0 0 0 / 0.5);
+  --dialog-bg: var(--bg-raised);
+  --dialog-line: var(--border);
+  --dialog-shadow: 0 24px 64px -12px rgb(0 0 0 / 0.5), 0 4px 16px rgb(0 0 0 / 0.14);
   --bg-viewer: var(--bg-panel);
   --dock-line: #dedede;
   --frame-line: #d7d7d7;
@@ -133,6 +140,16 @@
   --clip-filter: #584a9e;
   --clip-effect: #874873;
   --clip-audio: #296868;
+  /* the colors a person marks clips with on the timeline (film.html's data-label, Cut's Label menu): as quiet as the
+     kinds', under white words */
+  --clip-label-red: #9a4444;
+  --clip-label-orange: #9b5a2b;
+  --clip-label-yellow: #85701f;
+  --clip-label-green: #3d7140;
+  --clip-label-teal: #2c726e;
+  --clip-label-blue: #3b5d9b;
+  --clip-label-purple: #6a4896;
+  --clip-label-pink: #944570;
 
   /* the timeline's own: a well (meters), the playhead and the frame of a picked clip, and waveforms drawn lighter
      over a clip's own color (canvas reads these back from the element) */
@@ -178,6 +195,10 @@
   /* large windows use the panel color for the sidebar and the raised color for the page */
   --dialog-side: var(--bg-panel);
   --dialog-main: var(--bg-raised);
+  --dialog-shade: rgb(0 0 0 / 0.5);
+  --dialog-bg: var(--bg-raised);
+  --dialog-line: var(--border);
+  --dialog-shadow: 0 24px 64px -12px rgb(0 0 0 / 0.5), 0 4px 16px rgb(0 0 0 / 0.14);
   --bg-viewer: #191919;
   --dock-line: #2b2b2b;
   /* the lines of the window's own frame (the sidebar's edge, the title bar's, the chat's): not the panes' gaps */
@@ -227,7 +248,7 @@
   --menu-badge: #3b3b3b;
   --menu-switch-off: #595959;
   --menu-segment: #4b4b4b;
-  /* as the Claude app's sidebar draws them (rgb 49 51 52, 66 67 68, 79 81 82; its … pressed 105 106 107) */
+  /* the sidebar's own (rgb 49 51 52, 66 67 68, 79 81 82; its … pressed 105 106 107) */
   --nav-hover: rgb(49, 51, 52);
   --nav-selected: rgb(66, 67, 68);
   --nav-selected-hover: rgb(79, 81, 82);
@@ -241,6 +262,14 @@
   --clip-filter: #4b3f96;
   --clip-effect: #74365f;
   --clip-audio: #1c5757;
+  --clip-label-red: #823737;
+  --clip-label-orange: #834a22;
+  --clip-label-yellow: #705e1a;
+  --clip-label-green: #315d34;
+  --clip-label-teal: #225e5b;
+  --clip-label-blue: #304d83;
+  --clip-label-purple: #573b7e;
+  --clip-label-pink: #7c385d;
 
   --tl-lane: #151518;
   --tl-row: #1d1d1d;
@@ -423,6 +452,8 @@ html[data-focus-nav='tab'] :where(a, button, [role='button'], select, summary):f
     transition-duration: 0.001ms !important;
     scroll-behavior: auto !important;
   }
+  /* a motion stopped on its way, for its picture (a card of the library's): nothing moves, so it stays where it is */
+  [data-posed] { animation-duration: var(--posed) !important; }
 }
 
 .skeleton {
@@ -477,6 +508,10 @@ html[data-focus-nav='tab'] :where(a, button, [role='button'], select, summary):f
       9 11,
     crosshair !important;
 }
+
+/* A clip that has just gone in from the Library: lit for a moment where it lies. */
+.tl-placed { animation: tl-placed 900ms ease-out both; }
+@keyframes tl-placed { from { box-shadow: 0 0 0 3px var(--accent); } to { box-shadow: 0 0 0 0 transparent; } }
 
 /* Blocks carry their own cursor inline, so near the playhead and while scrubbing the whole subtree is held. */
 .tl-playhead-hot,
@@ -844,6 +879,11 @@ html[data-file-drag] iframe { pointer-events: none; }
 }
 .openfilm-canvas .react-flow__minimap { overflow: hidden; border-radius: 12px; box-shadow: var(--cv-float-shadow); }
 .openfilm-canvas .react-flow__node { border-radius: var(--cv-card-radius); }
+/* a card's or a group's name row (canvas/nodes.tsx) keeps its size on the screen however far the board is zoomed, as
+   the board's dots do: laid out as wide as its card is on the screen, then scaled by 1 / zoom, so it reads at 10% as at
+   100%. Too narrow for its name and its size, the size goes first. */
+.openfilm-canvas .cv-title { width: calc(100% * var(--cv-zoom, 1)); margin-bottom: calc(2px / var(--cv-zoom, 1)); transform: scale(calc(1 / var(--cv-zoom, 1))); transform-origin: left bottom; container-type: inline-size; }
+@container (max-width: 200px) { .openfilm-canvas .cv-title-meta { display: none; } }
 .cv-card-resize { opacity: 0; }
 .cv-card-resize:hover,
 .cv-card-resize.is-resizing { opacity: 1; }
@@ -851,6 +891,7 @@ html[data-file-drag] iframe { pointer-events: none; }
    there draws a selection box and what is in it is reached as anywhere else */
 .openfilm-canvas .react-flow__node-frame { pointer-events: none !important; }
 .openfilm-canvas .react-flow__node-frame .cv-group-head,
+.openfilm-canvas .react-flow__node-frame .react-flow__handle.source,
 .openfilm-canvas .react-flow__node-frame .react-flow__resize-control { pointer-events: auto; }
 .openfilm-canvas .react-flow__edge-textbg { rx: 6; }
 
@@ -950,7 +991,7 @@ html[data-file-drag] iframe { pointer-events: none; }
   gap: var(--menu-gap);
   width: 100%;
   min-height: var(--menu-row-h);
-  /* a pixel under the words: they sit half a pixel above the line's middle, as Claude's do */
+  /* a pixel under the words: they sit half a pixel above the line's middle */
   padding: 0 var(--menu-row-px) 1px;
   border-radius: var(--menu-row-radius);
   color: var(--menu-text);
@@ -969,6 +1010,8 @@ html[data-file-drag] iframe { pointer-events: none; }
 .of-menu-sub { display: block; color: var(--menu-muted); font-size: var(--menu-font-small); line-height: 18px; }
 .of-menu-header { display: flex; align-items: center; min-height: 22px; padding: 2px var(--menu-row-px); color: var(--menu-muted); font-size: var(--menu-font-small); line-height: 18px; }
 .of-menu-sep { height: 1px; margin: var(--menu-sep-margin); background: var(--menu-line); }
+.of-menu-help { display: flex; flex: none; color: var(--menu-muted); }
+.of-menu-help > svg { width: 14px; height: 14px; }
 /* the arrow to a submenu: 16 px, a 1 px line, its ink at the content's edge */
 .of-menu .lucide-chevron-right { flex: none; width: 16px; height: 16px; margin-inline-end: -4.5px; stroke-width: 1.5; color: var(--menu-muted); }
 /* the tick on what is chosen: at the line's end */
@@ -1011,3 +1054,12 @@ html .of-menu { border-color: var(--menu-border); }
 .folder-art[data-mini] .folder-art-back { left: 0; right: 0; top: 14%; bottom: 0; border-radius: 0 3px 3px 3px; }
 .folder-art[data-mini] .folder-art-back::before { width: 42%; height: 16%; min-height: 0; border-radius: 2px 3px 0 0; }
 .folder-art[data-mini] .folder-art-front { left: 0; right: 0; top: 34%; bottom: 0; border-radius: 3px; box-shadow: inset 0 1px 0 color-mix(in srgb, #fff 14%, transparent); }
+
+/* a timeline shown in place of another (lib/navigate showProjectHere): the page as it was stays up while the next is
+   drawn, then gives way to it in a short fade */
+::view-transition-old(root),
+::view-transition-new(root) { animation-duration: 120ms; }
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-old(root),
+  ::view-transition-new(root) { animation: none; }
+}

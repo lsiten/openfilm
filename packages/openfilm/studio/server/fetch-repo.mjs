@@ -18,8 +18,10 @@ import { projectMarks } from '../../src/project-folder.mjs';
 import { requireOutsideInstallation } from '../../src/locations.mjs';
 import { fetchHostedProject, parseHosted } from './fetch-hosted.mjs';
 import { SKILL_FILE, holdsSkills } from '../../src/skills.mjs';
+import { repositoryNetwork } from './repository-network.mjs';
 import { FetchError } from './fetch-error.mjs';
 import { downloadFiles, listFiles, resolveCommit } from './fetch-github.mjs';
+import { errorText } from './http.mjs';
 
 export { FetchError };
 
@@ -119,17 +121,27 @@ export function splitTree(tree, refs, blob) {
  * Run git, never through a shell, without asking anything in a terminal; `onLine` hears its progress (git writes it
  * on stderr, each step ending in \r); `input` is written to its stdin. Resolves to stdout; a failure rejects with what
  * git said.
- * @param {string[]} args @param {{ cwd?: string, signal?: AbortSignal, onLine?: (line: string) => void, input?: string }} [options]
+ * @param {string[]} args @param {{ cloneUrl?: string, cwd?: string, signal?: AbortSignal, onLine?: (line: string) => void, input?: string }} [options]
  * @returns {Promise<string>}
  */
-function git(args, { cwd, signal, onLine, input } = {}) {
+function git(args, { cloneUrl, cwd, signal, onLine, input } = {}) {
   return new Promise((done, fail) => {
     /* stopped before it began: git never runs */
     if (signal?.aborted) { fail(new Error('stopped')); return; }
-    const child = spawn('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'protocol.ext.allow=never', ...args], {
+    const network = repositoryNetwork();
+    const proxy = network?.gitProxy;
+    // A URL-specific Git setting wins over a generic -c http.proxy, even when
+    // the latter is empty for Direct. Scope the override to this invocation.
+    const config = proxy === undefined ? [] : ['-c', `http.proxy=${proxy}`];
+    if (proxy !== undefined && cloneUrl) {
+      const url = cloneUrl.replace(/\/$/, '');
+      config.push('-c', `http.${url}.proxy=${proxy}`, '-c', `http.${url}/.proxy=${proxy}`, '-c', `remote.origin.proxy=${proxy}`);
+    }
+    const child = spawn('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'protocol.ext.allow=never', ...config, ...args], {
       cwd,
       windowsHide: true,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', GIT_PROGRESS_DELAY: '0' },
+      /* Only Git's child process uses English: its progress messages are parsed below. */
+      env: { ...process.env, ...network?.gitEnv, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', GIT_PROGRESS_DELAY: '0', LC_ALL: 'C' },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     child.stdin.on('error', () => {}).end(input ?? '');
@@ -180,7 +192,7 @@ function explain(e, where) {
 
 /** The branch and tag names of a repository. @param {string} cloneUrl @param {AbortSignal} [signal] */
 export async function remoteRefs(cloneUrl, signal) {
-  const out = await git(['ls-remote', '--heads', '--tags', '--', cloneUrl], { signal });
+  const out = await git(['ls-remote', '--heads', '--tags', '--', cloneUrl], { cloneUrl, signal });
   const refs = new Set();
   for (const line of out.split('\n')) {
     const m = /\trefs\/(?:heads|tags)\/(.+?)(\^\{\})?$/.exec(line);
@@ -205,7 +217,7 @@ async function folderSize(dir) {
  * How a fetch is going: `phase` ('lookup': asking the host about the repository, 'download', 'checkout': writing the
  * files, 'copy': putting them in the library); `bytes` downloaded so far, of `total` when that is known (GitHub's API
  * says it; git does not), and the `percent` done: of the bytes, or git's own when only it knows.
- * @typedef {{ phase: 'lookup' | 'download' | 'checkout' | 'copy', percent: number | null, bytes: number, total: number | null }} FetchProgress
+ * @typedef {{ phase: 'lookup' | 'download' | 'checkout' | 'verify' | 'copy', percent: number | null, bytes: number, total: number | null }} FetchProgress
  */
 
 /**
@@ -218,22 +230,22 @@ export async function cloneInto({ cloneUrl, ref, folder, dir, signal, onLine }) 
   if (ref != null && (!/^[^\u0000- ~^:?*[\\]+$/.test(ref) || ref.startsWith('-') || ref.includes('..'))) throw new FetchError('That branch’s name cannot be fetched.', 400, 'ref');
   const branch = ref ? [`--branch=${ref}`] : [];
   if (!folder.length) {
-    await git(['clone', '--depth=1', '--single-branch', '--no-tags', '--progress', ...branch, '--', cloneUrl, dir], { signal, onLine });
+    await git(['clone', '--depth=1', '--single-branch', '--no-tags', '--progress', ...branch, '--', cloneUrl, dir], { cloneUrl, signal, onLine });
     return;
   }
-  await git(['clone', '--depth=1', '--single-branch', '--no-tags', '--filter=blob:none', '--no-checkout', ...branch, '--', cloneUrl, dir], { signal });
+  await git(['clone', '--depth=1', '--single-branch', '--no-tags', '--filter=blob:none', '--no-checkout', ...branch, '--', cloneUrl, dir], { cloneUrl, signal });
   /* the folder's files, asked for by name: read-tree would fetch them too, but says nothing about how far it got */
-  const listed = await git(['ls-tree', '-r', '-z', 'HEAD', '--', folder.join('/')], { cwd: dir, signal });
+  const listed = await git(['ls-tree', '-r', '-z', 'HEAD', '--', folder.join('/')], { cloneUrl, cwd: dir, signal });
   const blobs = listed.split('\0').map((entry) => /^\d+ blob ([0-9a-f]+)\t/.exec(entry)?.[1]).filter(Boolean);
   if (blobs.length) {
-    await git(['-c', 'fetch.negotiationAlgorithm=noop', 'fetch', '--progress', '--no-tags', '--no-write-fetch-head', '--recurse-submodules=no', '--stdin', 'origin'], { cwd: dir, signal, onLine, input: `${blobs.join('\n')}\n` });
+    await git(['-c', 'fetch.negotiationAlgorithm=noop', 'fetch', '--progress', '--no-tags', '--no-write-fetch-head', '--recurse-submodules=no', '--stdin', 'origin'], { cloneUrl, cwd: dir, signal, onLine, input: `${blobs.join('\n')}\n` });
   }
   /* only the folder: a sparse checkout whose one pattern is the folder (anchored, so a same-named folder deeper down is
      not taken too); read-tree then writes just its files */
   await git(['config', 'core.sparseCheckout', 'true'], { cwd: dir, signal });
   await mkdir(join(dir, '.git', 'info'), { recursive: true });
   await writeFile(join(dir, '.git', 'info', 'sparse-checkout'), `/${folder.join('/')}/\n`);
-  await git(['read-tree', '-mu', 'HEAD'], { cwd: dir, signal, onLine });
+  await git(['read-tree', '-mu', 'HEAD'], { cloneUrl, cwd: dir, signal, onLine });
 }
 
 /**
@@ -386,19 +398,19 @@ function freeName(/** @type {string} */ root, /** @type {string} */ name) {
 /**
  * The fetches running in Studio, each a job the editor asks after (`get`) until it is done or failed. A finished job
  * is kept a while, then forgotten. `open` makes the fetched folder a project.
- * @param {{ library: () => string, open: (folder: string) => Promise<{ id: string }>, maxBytes?: number, timeoutMs?: number }} options
+ * @param {{ library: () => string, open: (folder: string) => Promise<{ id: string }>, preview?: (folder: string, check: (base: string) => Promise<void>) => Promise<void>, maxBytes?: number, timeoutMs?: number }} options
  */
-export function createFetches({ library, open, maxBytes, timeoutMs }) {
+export function createFetches({ library, open, preview, maxBytes, timeoutMs }) {
   /**
    * @typedef {{ id: string, url: string, label: string, state: 'running' | 'done' | 'failed', phase: FetchProgress['phase'],
-   *   percent: number | null, bytes: number, total: number | null, error?: string, code?: string, project?: { id: string } }} FetchJob
+   *   percent: number | null, bytes: number, total: number | null, error?: string, code?: string, videoOnly?: boolean, project?: { id: string } }} FetchJob
    */
   /** @type {Map<string, { job: FetchJob, control: AbortController }>} */
   const jobs = new Map();
   const KEEP_MS = 10 * 60 * 1000;
   return {
     /** Start fetching `url` (refused at once when it is not an address Studio fetches). */
-    start(/** @type {unknown} */ url) {
+    start(/** @type {unknown} */ url, videoOnly = false) {
       /* a film shared in the Community from OpenFilm is in no repository: OpenFilm's service has its files (fetch-hosted.mjs) */
       const hosted = parseHosted(url);
       const source = hosted ? null : parseRepoUrl(url);
@@ -406,10 +418,10 @@ export function createFetches({ library, open, maxBytes, timeoutMs }) {
       const control = new AbortController();
       const label = hosted ? `${hosted.owner} / ${hosted.name}` : source ? [source.web.replace(/^https:\/\/[^/]+\//, ''), ...(source.tree ?? []).slice(1)].join(' / ') : '';
       /** @type {FetchJob} */
-      const job = { id, url: String(url).trim(), label, state: 'running', phase: 'lookup', percent: null, bytes: 0, total: null };
+      const job = { id, url: String(url).trim(), label, ...(hosted && videoOnly ? { videoOnly } : {}), state: 'running', phase: 'lookup', percent: null, bytes: 0, total: null };
       jobs.set(id, { job, control });
       const fetched = hosted
-        ? fetchHostedProject(hosted, { library: library(), signal: control.signal, ...(maxBytes ? { maxBytes } : {}), onProgress: (p) => Object.assign(job, p) })
+        ? fetchHostedProject(hosted, { preview, videoOnly, library: library(), signal: control.signal, ...(maxBytes ? { maxBytes } : {}), onProgress: (p) => Object.assign(job, p) })
         : fetchProject(/** @type {RepoSource} */ (source), {
           library: library(), signal: control.signal, ...(maxBytes ? { maxBytes } : {}), ...(timeoutMs ? { timeoutMs } : {}),
           onProgress: (p) => Object.assign(job, p),
@@ -417,7 +429,7 @@ export function createFetches({ library, open, maxBytes, timeoutMs }) {
       void fetched
         .then(open)
         .then((project) => { Object.assign(job, { state: 'done', project }); if (hosted) remixed(hosted).catch(() => {}); })
-        .catch((e) => Object.assign(job, { state: 'failed', error: e instanceof Error ? e.message : String(e), code: e instanceof FetchError ? e.code : 'failed' }))
+        .catch((e) => Object.assign(job, { state: 'failed', error: errorText(e), code: e instanceof FetchError ? (hosted && ['network', 'access'].includes(e.code) ? `community-${e.code}` : e.code) : 'failed' }))
         .finally(() => setTimeout(() => jobs.delete(id), KEEP_MS).unref());
       return { ...job };
     },

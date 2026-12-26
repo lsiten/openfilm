@@ -16,13 +16,14 @@ import * as React from 'react';
 import { useLanguage, useT } from '@/i18n';
 import { blockTitle } from '@/lib/blocks';
 import { dockedSidebarWidth, useSidebarWidth } from '@/lib/sidebar-state';
-import { HOST_PANEL_WIDTH, studioHost, useHostPanel, workspaceOrigin } from '@/lib/host';
+import { hostPanelWidth, studioHost, useHostPanel, workspaceOrigin } from '@/lib/host';
+import { inAppWindow, ownWindow } from '@/lib/workbench-windows';
 import { useStudioPlugins } from '@/lib/plugins';
 import { useWorkspaceDraft, useWorkspaceLayouts } from '@/lib/use-workspaces';
 import { defaultDockTree, dockFrames, panelMinimum, visibleDockPanels, type DockRect } from '@/lib/workspace-dock';
 import { dockedSizes, type BlockRoom, type DrawnBlock } from '@/lib/workspace-preview';
 import { centerOf, defaultWorkspace, ownOf, pageOf, shapeTree, workspaceChatWidth, workspaceGeometry, type ArrangementSpec, type BlockPlace, type BlockSpec, type LayoutShape, type WorkspaceLayout } from '@/lib/workspaces';
-import { LayoutShapeMenu, ProjectLayoutMenu } from '@/components/ProjectLayoutMenu';
+import { ProjectLayoutMenu } from '@/components/ProjectLayoutMenu';
 import { WorkspaceEditor, WorkspaceSeams } from '@/components/WorkspaceEditor';
 import type { useProjectFrame } from './ProjectFrame';
 import { useSteady, useWiringsOf } from './frame';
@@ -37,7 +38,7 @@ function useSame<T>(value: T): T {
 const insetStyle = ({ inset }: ReturnType<typeof workspaceGeometry>): React.CSSProperties => ({ marginLeft: inset.left, marginRight: inset.right, marginBottom: inset.bottom });
 /** A block's box where the panels float; none where they are docked. */
 const freeBox = (rect: { left: number; top: number; width: number; height: number } | undefined): React.CSSProperties =>
-  (rect ? { position: 'fixed', zIndex: 30, ...rect, paddingTop: 0, borderTop: !studioHost?.conversations && rect.top === workspaceOrigin().top ? '1px solid var(--dock-line)' : 0 } : {});
+  (rect ? { position: 'fixed', zIndex: 30, ...rect, paddingTop: 0, borderTop: !inAppWindow() && rect.top === workspaceOrigin().top ? '1px solid var(--dock-line)' : 0 } : {});
 /** An arrangement whose blocks are not known yet (its plugin not listed): the page's own blocks only. */
 const UNKNOWN = new Map<string, ArrangementSpec>();
 const unknownSpec = (name: string): ArrangementSpec => { let spec = UNKNOWN.get(name); if (!spec) UNKNOWN.set(name, spec = { name, blocks: [] }); return spec; };
@@ -48,10 +49,15 @@ const unknownSpec = (name: string): ArrangementSpec => { let spec = UNKNOWN.get(
  * hidden too; `noBench`: no workbench is on; `among`: the arrangement laid out among the page's panels (the edit's, or
  * the one of the workbench shown there); `specs`: every arrangement's blocks (lib/blocks); `inPage`: whether a
  * workbench draws its blocks now (its plugin on); `rearranging`: written here, whether the panels are being rearranged
- * (the workbench shown stays the one it is meanwhile, shell/workbenches).
+ * (the workbench shown stays the one it is meanwhile, shell/workbenches); `where`: the page's project (a timeline's own)
+ * and its window's, once read: each conversation's timeline is laid out as it was left there (lib/use-workspaces).
  */
-export function useLayout(of: { dockSidebar: boolean; keptOpen: string | null; kept: readonly string[]; noBench: boolean; among: string; specs: ReadonlyMap<string, ArrangementSpec>; inPage: (workbench: string) => boolean; rearranging: React.RefObject<boolean>; hideEditor: boolean }) {
+export function useLayout(of: { dockSidebar: boolean; keptOpen: string | null; kept: readonly string[]; noBench: boolean; among: string; specs: ReadonlyMap<string, ArrangementSpec>; inPage: (workbench: string) => boolean; rearranging: React.RefObject<boolean>; hideEditor: boolean; startingChat: boolean; front?: boolean; where?: { page: string; window: string } | null }) {
   const { dockSidebar, keptOpen, noBench, among, specs, inPage, rearranging, hideEditor } = of;
+  /* a page behind the one in front (lib/page-front) tells the app nothing of the window: what it would is kept as told */
+  const front = of.front ?? true;
+  const frontRef = React.useRef(front);
+  frontRef.current = front;
   /* the same list while it names the same ones */
   const keptKey = of.kept.join('\n');
   const kept = React.useMemo(() => (keptKey ? keptKey.split('\n') : []), [keptKey]);
@@ -68,7 +74,7 @@ export function useLayout(of: { dockSidebar: boolean; keptOpen: string | null; k
   const workspaceMode = keptOpen ?? among;
   const specOf = React.useCallback((name: string) => specs.get(name) ?? unknownSpec(name), [specs]);
   const shownSpec = specOf(workspaceMode), amongSpec = specOf(among);
-  const { layout: storedWorkspace, layoutOf, update: commitWorkspace, nativeWidth, viewport: windowSize, storageFailed: workspaceStorageFailed } = useWorkspaceLayouts(workspaceMode, specs);
+  const { layout: storedWorkspace, layoutOf, update: commitWorkspace, nativeWidth, viewport: windowSize, storageFailed: workspaceStorageFailed } = useWorkspaceLayouts(workspaceMode, specs, of.where ? { ...of.where, front } : null);
   /* the docked sidebar's width: 224 until its edge is dragged, less in a narrow window (lib/sidebar-state) */
   const draggedSidebar = useSidebarWidth();
   const workspaceLeft = dockSidebar ? dockedSidebarWidth(draggedSidebar, windowSize.width) : 0;
@@ -100,7 +106,10 @@ export function useLayout(of: { dockSidebar: boolean; keptOpen: string | null; k
     const block = placeRef.current.spec.blocks.find((b) => b.owner === owner && b.id === id);
     if (block && block !== centerOf(placeRef.current.spec)) placeBlock(block.key, { open });
   }, [placeBlock]);
-  const assetsPaneOpen = workspacePrefs.assets;
+  /* an editor's own window (lib/workbench-windows) shows the editor alone: the library is the main window's, in its chat's
+     column, where it is opened and closed */
+  const alone = ownWindow() !== null;
+  const assetsPaneOpen = !alone && workspacePrefs.assets;
   /* a block is drawn when its workbench is in the page (one of another workbench's whose plugin is off is not) */
   const drawnIn = React.useCallback((spec: ArrangementSpec) => (key: string) => { const block = spec.blocks.find((b) => b.key === key); return !block || block.owner === spec.name || inPage(block.owner); }, [inPage]);
 
@@ -114,7 +123,7 @@ export function useLayout(of: { dockSidebar: boolean; keptOpen: string | null; k
   /* the page's panels docked: the chat's column at its side, the library beside it (or in it) */
   const dockOf = (layout: WorkspaceLayout) => {
     const active = layout.mode === workspaceMode ? hostPanel : null;
-    return workspaceGeometry({ ...layout, chat: active?.open ?? layout.chat,
+    return workspaceGeometry({ ...layout, assets: !alone && layout.assets, chat: active?.open ?? layout.chat,
       libraryDock: !hostAssets ? (layout.libraryDock === 'chat' || layout.libraryDock === 'top' ? 'left' : layout.libraryDock) : layout.libraryDock === 'chat' ? 'chat' : 'top' },
       viewport, active?.width ?? (hostPanel && layout.chat ? workspaceChatWidth(viewport.width - viewport.left, layout.chatWidth) : 0));
   };
@@ -151,6 +160,7 @@ export function useLayout(of: { dockSidebar: boolean; keptOpen: string | null; k
   const applyHostWorkspace = (next: WorkspaceLayout) => {
     const native = studioHost?.panel, before = toldHost.current;
     toldHost.current = next;
+    if (!frontRef.current) return;
     const changed = (key: keyof WorkspaceLayout) => !before || before[key] !== next[key];
     if (changed('chat') && !next.chat && (next.libraryDock === 'chat' || next.libraryDock === 'top') && native?.assets?.open) hostAssets?.setOpen(false);
     if (changed('chatSide') || changed('libraryDock')) hostPanel?.setPlacement({ side: next.chatSide, libraryDock: next.libraryDock });
@@ -178,13 +188,13 @@ export function useLayout(of: { dockSidebar: boolean; keptOpen: string | null; k
   React.useLayoutEffect(() => {
     const panel = studioHost?.panel;
     const before = panel?.preferredWidth;
-    if (!restoreWidth || !panel || preferred === before) return;
+    if (!front || !restoreWidth || !panel || preferred === before) return;
     let live = true;
     queueMicrotask(() => {
       if (live && panel.preferredWidth === before) panel.setWidth?.(preferred, true);
     });
     return () => { live = false; };
-  }, [workspaceMode, preferred, restoreWidth]);
+  }, [workspaceMode, preferred, restoreWidth, front]);
 
   React.useEffect(() => {
     // A profile can already match the host and produce no change event. Read the current host, not an older render's
@@ -204,13 +214,15 @@ export function useLayout(of: { dockSidebar: boolean; keptOpen: string | null; k
     queueMicrotask(() => { if (live && !restoringHost.current) mirror(); });
     return () => { live = false; };
   }, [hostPanel?.open, hostPanel?.preferredWidth, hostPanel?.side, hostPanel?.libraryDock, hostAssets?.open, workspaceMode, updateWorkspace]);
-  /* a preset or a named layout: the workbench's own blocks and tree, the page's panels left as they are */
+  /* a preset or a saved layout: the workbench's own blocks and tree, the page's panels left as they are; of panels that
+     keep their places, its shape, its splits as resized and its blocks (shown, sized) */
   const applyWorkspace = (next: WorkspaceLayout) => {
-    if (shownSpec.fixedLayout || next.mode !== workspaceMode) return;
-    updateWorkspace(ownOf(next));
+    if (next.mode !== workspaceMode) return;
+    if (shownSpec.fixedLayout) updateWorkspace({ shape: next.shape ?? null, tree: next.shape ? next.tree : null, blocks: next.blocks });
+    else updateWorkspace(ownOf(next));
   };
   const resetWorkspace = () => applyWorkspace(defaultWorkspace(shownSpec));
-  /* a fixed arrangement laid out another way (LAYOUT_SHAPES, as 剪映's layouts): its shape's tree made anew */
+  /* a fixed arrangement laid out another way (LAYOUT_SHAPES): its shape's tree made anew */
   const applyShape = (shape: LayoutShape) => {
     if (!shownSpec.fixedLayout) return;
     updateWorkspace(shape === 'standard' ? { shape: null, tree: null } : { shape, tree: shapeTree(shownSpec, shape) });
@@ -236,16 +248,19 @@ export function useLayout(of: { dockSidebar: boolean; keptOpen: string | null; k
     const fits = workspaceMode === among ? Object.fromEntries(Object.entries(amongDrawn).flatMap(([key, block]) => (block.fit != null ? [[key, block.fit]] : []))) : {};
     layoutDraft.change({ ...next, tree: defaultDockTree(next, shownSpec, fits) });
   };
-  /* The chat sits beside the editor or fills the workspace while the editor is hidden. */
+  /* Only a new chat has no title strip. A conversation with its editor hidden still has its controls. */
+  const chatTop = of.startingChat ? 0 : viewport.top;
   React.useLayoutEffect(() => {
-    const bounds = editorHidden ? { left: workspaceLeft, top: viewport.top, width: viewport.width - workspaceLeft, height: viewport.height - viewport.top } : null;
+    if (!front) return undefined;
+    const bounds = editorHidden ? { left: workspaceLeft, top: chatTop, width: viewport.width - workspaceLeft, height: viewport.height - chatTop } : null;
     let live = true;
     queueMicrotask(() => { if (live) studioHost?.panel?.setBounds?.(bounds, workspaceLeft); });
     return () => { live = false; };
-  }, [editorHidden, workspaceLeft, viewport.top, viewport.width, viewport.height]);
-  React.useEffect(() => () => studioHost?.panel?.setBounds?.(null), []);
+  }, [editorHidden, workspaceLeft, chatTop, viewport.width, viewport.height, front]);
+  React.useEffect(() => () => { if (frontRef.current) studioHost?.panel?.setBounds?.(null); }, []);
   const chatWidth = hostPanel?.width ?? 0;
-  const chatLibraryRect = { left: workspacePrefs.chatSide === 'right' ? viewport.width - chatWidth : viewport.left,
+  const chatSide = workspacePrefs.chatSide;
+  const chatLibraryRect = { left: chatSide === 'right' ? viewport.width - chatWidth : viewport.left,
     top: viewport.top, width: chatWidth, height: viewport.height - viewport.top };
   /* the library in the app's chat column (an app that has one keeps it there): over the chat, only its composer showing
      (`chat`), or above it, the column split in two (`top`, its height the library's, the chat keeping at least 240) */
@@ -259,7 +274,7 @@ export function useLayout(of: { dockSidebar: boolean; keptOpen: string | null; k
   }, [Boolean(hostAssets), workspacePrefs.libraryDock, updateWorkspace]); // eslint-disable-line react-hooks/exhaustive-deps
   /* above the chat, open: the app is told how much of the column's top it takes, the chat below it */
   const assetsTop = inColumn === 'top' && libraryOpen ? topHeight : 0;
-  React.useLayoutEffect(() => { hostPanel?.setAssetsTop(assetsTop); }, [assetsTop, Boolean(hostPanel)]); // eslint-disable-line react-hooks/exhaustive-deps
+  React.useLayoutEffect(() => { if (front) hostPanel?.setAssetsTop(assetsTop); }, [assetsTop, Boolean(hostPanel), front]); // eslint-disable-line react-hooks/exhaustive-deps
   const openLibrary = (open: boolean) => { updateWorkspace({ assets: open }); hostAssets?.setOpen(open); };
 
   /* how the panes and each kept workbench's box are placed: the room kept round them where the panels are docked,
@@ -270,7 +285,7 @@ export function useLayout(of: { dockSidebar: boolean; keptOpen: string | null; k
     const panel = layout.mode === workspaceMode && !layout.tree && hostPanel?.open ? hostPanel.width : 0;
     const side = layout.chatSide;
     const rest = dock.inset[side] - panel;
-    return panel && rest >= 0 ? { ...style, [side === 'left' ? 'marginLeft' : 'marginRight']: `calc(${HOST_PANEL_WIDTH} + ${rest}px)` } : style;
+    return panel && rest >= 0 ? { ...style, [side === 'left' ? 'marginLeft' : 'marginRight']: `calc(${hostPanelWidth()} + ${rest}px)` } : style;
   };
   const places = React.useMemo(() => ({
     among: amongFree ? {} : besidePanel(insetStyle(amongDock), amongDock, amongPrefs),
@@ -298,12 +313,12 @@ export function useLayout(of: { dockSidebar: boolean; keptOpen: string | null; k
   const libraryPane = useSame({
     open: libraryOpen, dock: inColumn ?? dockGeometry.dock,
     /* in the chat's column: the side it is on (its line toward the work, as the column's own) */
-    ...(inColumn ? { side: workspacePrefs.chatSide } : {}),
+    ...(inColumn ? { side: chatSide } : {}),
     rect: inColumn === 'top' ? { ...chatLibraryRect, height: topHeight } : inColumn ? chatLibraryRect : dockGeometry.library,
     under: inColumn === 'chat' ? hostAssets?.bottom ?? 0 : 0, beside: inColumn === 'chat' ? hostAssets?.beside ?? 0 : 0,
     /* the seam that sizes the column, beside the library (the column's own is under it, or below it) */
     seam: !editorHidden && inColumn && hostAssets?.open && hostPanel ? { label: hostPanel.label, width: hostPanel.width,
-      bottom: inColumn === 'chat' ? hostAssets.bottom : viewport.height - viewport.top - topHeight, side: workspacePrefs.chatSide } : null,
+      bottom: inColumn === 'chat' ? hostAssets.bottom : viewport.height - viewport.top - topHeight, side: chatSide } : null,
   });
   const layoutEditing = Boolean(layoutDraft.draft);
   const { draft, canUndo, canRedo, checkpoint, change, undo, redo } = layoutDraft;
@@ -329,13 +344,13 @@ export function LayoutMenu({ frame, className }: { frame: ReturnType<typeof useP
   const { workspaceLayout, shownSpec, applyWorkspace, resetWorkspace, applyShape, resetShape, beginLayoutEdit, chatThere, workspaceViewport, layoutEditing, workspaceStorageFailed, previewSizes, benchPlugins } = frame;
   /* the words of the workbench whose arrangement it is (one someone made is not among OpenFilm's own plugins) */
   const title = benchPlugins.find((p) => p.workbench === workspaceLayout.mode)?.title;
-  return React.useMemo(() => !shownSpec.blocks.length ? null : shownSpec.fixedLayout ? (
-    /* panels that keep their places: a few ways to lay them out (vertical films), nothing rearranged by hand; none for
-       one block alone (the canvas), which has nothing to lay out */
-    shownSpec.blocks.length < 2 ? null : <LayoutShapeMenu className={className} shape={workspaceLayout.shape ?? 'standard'} onPick={applyShape} onReset={resetShape} />
-  ) : (
+  /* Cut's (and a plugin's) panels: its presets, rearranged by hand (Edit layout) and its saved layouts; panels that keep
+     their places (`fixedLayout`): a few ways to lay them out and the saved layouts; none for one block alone (the
+     canvas), which has nothing to lay out */
+  return React.useMemo(() => !shownSpec.blocks.length || (shownSpec.fixedLayout && shownSpec.blocks.length < 2) ? null : (
     <ProjectLayoutMenu className={className}
-      value={workspaceLayout} spec={shownSpec} title={title} onChange={applyWorkspace} onReset={resetWorkspace}
+      value={workspaceLayout} spec={shownSpec} title={title} onChange={applyWorkspace} onReset={shownSpec.fixedLayout ? resetShape : resetWorkspace}
+      onShape={applyShape}
       hasChat={chatThere} viewport={workspaceViewport} sizes={previewSizes} onEdit={beginLayoutEdit} layoutEditing={layoutEditing} storageFailed={workspaceStorageFailed} />
   ), [className, workspaceLayout, shownSpec, title, applyWorkspace, resetWorkspace, applyShape, resetShape, chatThere, workspaceViewport, previewSizes, beginLayoutEdit, layoutEditing, workspaceStorageFailed]);
 }

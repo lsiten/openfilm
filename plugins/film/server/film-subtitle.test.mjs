@@ -2,12 +2,18 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   FILM_SUBTITLE_DEFAULT, FILM_SUBTITLE_HOME_Y, FILM_SUBTITLE_LOOKS, FILM_SUBTITLE_PORTRAIT_Y, FILM_SUBTITLE_SIZE_PCT,
-  filmSubtitleAt, filmSubtitleCss, filmSubtitleCssText, filmSubtitleFrameHtml, filmSubtitleLanguageOf, filmSubtitleOpacity,
-  filmSubtitleShown, filmSubtitleSrt, filmSubtitleStyleFor, filmSubtitleVtt, filmSubtitleWords, matchFilmSubtitleLook,
+  filmSubtitleAt, filmSubtitleCss, filmSubtitleCssText, filmSubtitleCuesInRange, filmSubtitleFrameHtml, filmSubtitleLanguageOf, filmSubtitleOpacity,
+  filmSubtitleShown, filmSubtitleSrt, filmSubtitleStyleFor, filmSubtitleTranscript, filmSubtitleVtt, filmSubtitleWords, matchFilmSubtitleLook,
   parseFilmSubtitleStyle, sameFilmSubtitleLanguage,
 } from './film-subtitle.mjs';
 
 const D = FILM_SUBTITLE_DEFAULT;
+
+test('a missing subtitle style leaves original cues intact, including empty timelines', () => {
+  const cue = { startMs: 100, durMs: 400, text: '原文', alt: { en: 'Translation' } };
+  assert.deepEqual(filmSubtitleShown([], null), []);
+  assert.deepEqual(filmSubtitleShown([cue], null), [cue]);
+});
 
 test('a stored style is read field by field; the earlier { look, size } shape still reads', () => {
   assert.deepEqual(parseFilmSubtitleStyle(null), D);
@@ -71,6 +77,10 @@ test('word highlight: the word being said, by its share of the line', () => {
   const timed = { ...cue, words: [{ text: 'aa', startMs: 0, durMs: 900 }, { text: 'bb', startMs: 900, durMs: 100 }] };
   assert.deepEqual(filmSubtitleWords(timed, 700).map((w) => w.text), ['aa', ' ', 'bb']);
   assert.equal(filmSubtitleWords(timed, 700)[0].active, true);
+  const line = { startMs: 0, durMs: 1000, text: 'Café, été, là.', words: ['Café,', 'été,', 'là.'].map((text, i) => ({ text, startMs: i * 300, durMs: 300 })) };
+  assert.equal(filmSubtitleWords(line, 0).map((w) => w.text).join(''), line.text, 'the line\'s own spaces, after a comma and an accent too');
+  const again = { startMs: 0, durMs: 1000, text: 'go, go now!', words: [{ text: 'go,', startMs: 0, durMs: 300 }, { text: 'go', startMs: 300, durMs: 300 }, { text: 'now', startMs: 600, durMs: 400 }] };
+  assert.deepEqual(filmSubtitleWords(again, 400).map((w) => [w.text, w.active]), [['go,', false], [' ', false], ['go', true], [' ', false], ['now', false], ['!', false]], 'each word after the one before it, and what follows the last');
 });
 
 test('files: overlapping lines give way, speakers stay apart from the text', () => {
@@ -78,6 +88,32 @@ test('files: overlapping lines give way, speakers stay apart from the text', () 
   assert.equal(filmSubtitleSrt(cues), '1\n00:00:01,000 --> 00:00:02,500\nAnn:one\n\n2\n00:00:02,500 --> 00:00:03,000\ntwo\n');
   assert.equal(filmSubtitleVtt(cues), 'WEBVTT\n\n00:00:01.000 --> 00:00:02.500\n<v Ann>one\n\n00:00:02.500 --> 00:00:03.000\ntwo\n');
   assert.equal(filmSubtitleSrt([]), '');
+});
+
+test('files: lines that start together end independently until the next cue takes over', () => {
+  const cues = [{ startMs: 1000, durMs: 1500, text: 'Are you coming?', speaker: 'Ann' }, { startMs: 1000, durMs: 3000, text: 'Wait!', speaker: 'Ben' }, { startMs: 3000, durMs: 500, text: 'Go.' }];
+  assert.equal(filmSubtitleSrt(cues), [
+    '1\n00:00:01,000 --> 00:00:02,500\nAnn:Are you coming?\nBen:Wait!',
+    '2\n00:00:02,500 --> 00:00:03,000\nBen:Wait!',
+    '3\n00:00:03,000 --> 00:00:03,500\nGo.\n',
+  ].join('\n\n'));
+  assert.equal(filmSubtitleVtt(cues), [
+    'WEBVTT',
+    '00:00:01.000 --> 00:00:02.500\n<v Ann>Are you coming?</v>\n<v Ben>Wait!</v>',
+    '00:00:02.500 --> 00:00:03.000\n<v Ben>Wait!',
+    '00:00:03.000 --> 00:00:03.500\nGo.\n',
+  ].join('\n\n'));
+  assert.equal(filmSubtitleTranscript(cues), 'Ann:Are you coming?\n\nBen:Wait!\n\nGo.\n');
+});
+
+test('a range can bring different starts together without extending a line or repeating its transcript', () => {
+  const cues = filmSubtitleCuesInRange([
+    { startMs: 0, durMs: 4000, text: 'Long' },
+    { startMs: 500, durMs: 1000, text: 'Short' },
+    { startMs: 600, durMs: 900, text: 'Also short' },
+  ], 1000, 3000);
+  assert.equal(filmSubtitleSrt(cues), '1\n00:00:00,000 --> 00:00:00,500\nLong\nShort\nAlso short\n\n2\n00:00:00,500 --> 00:00:02,000\nLong\n');
+  assert.equal(filmSubtitleTranscript(cues, true), '[00:00:00.000] Long\n[00:00:00.000] Short\n[00:00:00.000] Also short\n');
 });
 
 test('files: a VTT line with & or < reads as written, not as a tag', () => {

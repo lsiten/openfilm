@@ -8,8 +8,275 @@ import { get } from 'node:http';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { FilmPage, launch, listenLocal, presentsVideo, serve, vulkanFirst } from './host.mjs';
-import { locate } from './shared.mjs';
+import { drawingOf, drawsTiles, FilmPage, firstWay, GraphicsStuck, HOST_FLAG, launch, LINUX_WAYS, listenLocal, measuredPages, observeCanvas, presentsVideo, serve, WINDOWS_WAYS } from './host.mjs';
+import { locate, open } from './shared.mjs';
+
+test('a render worker revalidates the D3D11 adapter and only shares a fresh successful Studio check', async () => {
+  const checks = [];
+  const make = () => firstWay(WINDOWS_WAYS, {
+    renderer: async () => { checks.push('renderer'); return 'ANGLE (NVIDIA, D3D11)'; },
+    presents: async () => { checks.push('video'); return true; },
+    tiles: async () => { checks.push('tiles'); return true; },
+  });
+  const open = async () => ({ version: () => '156', close: async () => {} });
+  const studio = make();
+  await studio(open);
+  const recent = studio.verified();
+  assert.deepEqual(checks, ['renderer', 'video', 'tiles']);
+  for (const [proof, hit] of [[recent, true], [{ ...recent, at: Date.now() - 61000 }, false],
+    [{ ...recent, version: '155' }, false], [{ ...recent, renderer: 'other GPU' }, false]]) {
+    checks.length = 0;
+    const worker = make();
+    worker.inherit(proof);
+    await worker(open);
+    assert.deepEqual(checks, hit ? ['renderer'] : ['renderer', 'video', 'tiles']);
+    assert.equal(await worker.videoNotShown(), true);
+    assert.equal(worker.verified(), undefined);
+  }
+  const failed = firstWay(WINDOWS_WAYS, { renderer: async () => recent.renderer,
+    presents: async () => { throw new Error('timeout'); }, tiles: async () => true });
+  await failed(open);
+  assert.equal(failed.verified(), undefined);
+});
+
+test('a frozen timeline receives its text on the first response on Windows and Mac', { skip: !['win32', 'darwin'].includes(process.platform) }, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'of-frozen-timeline-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const frozen = '<!-- 字幕与作者的 </script> 标记 --><section></section>';
+  const updated = '<section><!-- edited after submission --></section>';
+  const nested = '<section><!-- separate timeline --></section>';
+  mkdirSync(join(root, 'timelines', 'part'), { recursive: true });
+  writeFileSync(join(root, 'film.html'), updated);
+  writeFileSync(join(root, 'timelines', 'part', 'film.html'), nested);
+
+  const queued = await serve(root, { timeline: frozen });
+  const live = await serve(root);
+  t.after(() => Promise.all([queued.close(), live.close()]));
+  const read = async (/** @type {string} */ url) => {
+    const response = await fetch(url);
+    assert.equal(response.status, 200);
+    return response.text();
+  };
+  const page = await read(queued.url + '/film.html');
+  const embedded = page.match(/window\.filmHost\.frozenTimeline=(.*?)<\/script>/s);
+  assert.ok(embedded);
+  assert.equal(JSON.parse(embedded[1]), frozen);
+  assert.equal(await read(queued.url + '/film.html?film-host=0'), frozen);
+  assert.equal(await read(live.url + '/film.html?film-host=0'), updated);
+  assert.doesNotMatch(await read(live.url + '/film.html'), /window\.filmHost\.frozenTimeline=/);
+  assert.equal(await read(queued.url + '/timelines/part/film.html?film-host=0'), nested);
+  assert.doesNotMatch(await read(queued.url + '/timelines/part/film.html'), /window\.filmHost\.frozenTimeline=/);
+});
+
+test('a frozen render measures page clips once per edit, checks their files and draws them on demand', {
+  skip: !['win32', 'darwin'].includes(process.platform),
+}, async t => {
+  const root = mkdtempSync(join(tmpdir(), 'of-measured-pages-'));
+  const timeline = `<meta name="viewport" content="width=320,height=180">
+    <section><iframe id="intro" src="page.html"></iframe><iframe id="end" src="page.html" at="10"></iframe>
+    <iframe id="nested" src="part/film.html" at="5"></iframe></section>`;
+  const page = join(root, 'page.html');
+  mkdirSync(join(root, 'part'));
+  writeFileSync(join(root, 'part', 'film.html'), '<section><iframe id="child" src="child.html"></iframe></section>');
+  writeFileSync(join(root, 'part', 'child.html'), '<script>window.film={duration:1,frame(){}}</script>');
+  writeFileSync(join(root, 'film.html'), timeline);
+  writeFileSync(page, `<body><script>
+    const intro = frameElement.id === 'intro', layout = [innerWidth, innerHeight];
+    window.film={...(intro ? {width:160,height:90,duration:2} : {duration:3}),
+      async ready(){await Promise.resolve(); this.loaded=true},
+      frame(t){if (!this.loaded) throw Error('not ready'); window.shown=t; window.layout=layout; document.body.style.background='teal'}};
+  </script>`);
+  const site = await serve(root, { timeline }), other = await serve(root, { timeline }), live = await serve(root);
+  const browser = await launch();
+  t.after(async () => {
+    await browser.close();
+    await Promise.all([site.close(), other.close(), live.close()]);
+    rmSync(root, { recursive: true, force: true });
+  });
+  const openTab = (options, from = site) => FilmPage.open(browser, from.url, 'film.html', options);
+  const opened = tab => tab.page.evaluate(() => window.__filmEditor.stage.clips().filter(c => c.child).map(c => c.id));
+  const dimensions = tab => tab.page.evaluate(() => window.__filmEditor.stage.clips().map(c => [c.id, c.native, c.nw, c.nh, c.end]));
+  const probe = await openTab();
+  const all = ['intro', 'end', 'nested'];
+  assert.deepEqual(await opened(probe), all);
+  const pageFacts = await measuredPages(probe);
+  assert.ok(pageFacts);
+  const overlay = await openTab({ transparent: true, overlayFrom: probe.page });
+  assert.deepEqual(await opened(overlay), ['nested'], 'nested films still read their own clock and mix');
+  await overlay.close();
+  const expected = await dimensions(probe);
+  await probe.seek(0.25);
+  const layout = tab => tab.page.evaluate(() => document.getElementById('intro').contentWindow.layout);
+  const firstLayout = await layout(probe);
+  const picture = await probe.capture({ format: 'png' });
+  await probe.close();
+  const worker = await openTab({ pageFacts });
+  assert.deepEqual(await opened(worker), ['nested']);
+  assert.deepEqual(await dimensions(worker), expected, 'two clips can use the same file at different native sizes and durations');
+  assert.equal(worker.meta.duration, 13);
+  await worker.seek(0.25);
+  assert.deepEqual(await layout(worker), firstLayout, 'scripts see the same viewport while reporting their own size');
+  assert.equal(await worker.page.evaluate(() => document.getElementById('intro').contentDocument.scripts[0].text),
+    HOST_FLAG, 'caption and CSS planners must still recognize the host script');
+  assert.deepEqual(await worker.capture({ format: 'png' }), picture);
+  await worker.seek(11.5);
+  assert.equal(await worker.page.evaluate(() => document.getElementById('end').contentWindow.shown), 1.5);
+  await worker.close();
+  for (const [from, scale] of [[site, 2], [other, 1], [live, 1]]) {
+    const tab = await openTab({ pageFacts, scale }, from);
+    assert.deepEqual(await opened(tab), all, 'different scale, server, or an editable film');
+    if (from === live) assert.equal(await measuredPages(tab), null);
+    await tab.close();
+  }
+
+  const pending = await openTab({ pageFacts });
+  writeFileSync(page, '<script>window.film={duration:4,frame(){}}</script>');
+  await assert.rejects(pending.seek(0), /page changed after the film was measured/);
+  await pending.close();
+  const changed = await openTab({ pageFacts });
+  assert.deepEqual(await opened(changed), all);
+  assert.equal(changed.meta.duration, 14, 'a new worker remeasures a replaced file');
+  await changed.close();
+  rmSync(page);
+  await assert.rejects(openTab({ pageFacts }), /page\.html: there is no such file/);
+});
+
+test('a file render freezes the validated edit before opening the tab and still tracks other files', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'of-file-snapshot-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const file = join(root, 'film.html'), title = join(root, 'title.html');
+  const original = '<meta name="viewport" content="width=854, height=480"><section><iframe src="title.html#t=0,1"></iframe></section>';
+  const edited = original.replace('0,1', '0,2');
+  writeFileSync(file, original);
+  writeFileSync(title, 'title');
+  const used = new Set(), observer = () => {};
+  t.mock.method(FilmPage, 'open', async (browser, origin, entry, options) => ({
+    observer: options.pageObserver, async close() {},
+  }));
+  const options = { browser: {}, onSource: asked => used.add(asked) };
+  const frozen = await open(file, { ...options, freezeTimeline: true, onTimeline(text, snapshot, stage) {
+    assert.equal(text, original);
+    assert.deepEqual(snapshot, { root, entry: 'film.html' });
+    assert.deepEqual(stage, { w: 854, h: 480 });
+    writeFileSync(file, edited);
+    return { pageObserver: observer };
+  } });
+  t.after(() => frozen.close());
+  assert.equal(frozen.frozenTimeline, original);
+  assert.equal(frozen.film.observer, observer);
+  const read = async (probe, path = probe.entry) => {
+    const response = await fetch(`${probe.site.url}/${path}?film-host=0`);
+    assert.equal(response.status, 200);
+    return response.text();
+  };
+  assert.equal(await read(frozen), original);
+  assert.equal(await read(frozen, 'title.html'), 'title');
+  assert.deepEqual([...used], [title]);
+  const live = await open(root, { ...options, onTimeline(text, snapshot, stage) {
+    assert.equal(text, edited);
+    assert.equal(snapshot, undefined);
+    assert.equal(stage, undefined);
+  } });
+  t.after(() => live.close());
+  assert.equal(live.frozenTimeline, undefined);
+  assert.equal(await read(live), edited);
+  assert.ok(used.has(file));
+  const queued = await open(root, { ...options, freezeTimeline: true, timeline: original });
+  t.after(() => queued.close());
+  assert.equal(queued.frozenTimeline, original);
+  assert.equal(await read(queued), original);
+});
+
+test('a linked timeline outside the project cannot become a frozen render', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'of-linked-timeline-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const root = join(dir, 'project'), away = join(dir, 'outside'), link = join(root, 'timelines', 'part');
+  mkdirSync(join(root, 'timelines'), { recursive: true });
+  mkdirSync(away);
+  for (const folder of [root, away]) writeFileSync(join(folder, 'film.html'), '<section></section>');
+  symlinkSync(away, link, process.platform === 'win32' ? 'junction' : 'dir');
+  assert.equal(locate(link).root, root);
+  await assert.rejects(open(link, { freezeTimeline: true, onTimeline() { assert.fail('unauthorized text'); } }),
+    /link out of the film's folder/);
+});
+
+test('a full-stage 2D canvas commits once before a new-surface capture and keeps both waits for changes and callbacks', {
+  skip: process.platform !== 'darwin' || !!process.env.PLAYWRIGHT_LEGACY_SCREENSHOT,
+}, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'of-canvas-capture-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(join(dir, 'film.html'), `<!doctype html><meta name="viewport" content="width=320, height=180">
+    <section><track src="word.vtt" kind="captions"></section>
+    <section><iframe id="one" src="card.html#t=0,1"></iframe><iframe id="two" at="1" src="card.html#t=0,1"></iframe></section>`);
+  writeFileSync(join(dir, 'word.vtt'), 'WEBVTT\n\n00:00:00.200 --> 00:00:00.400\nHello\n');
+  writeFileSync(join(dir, 'card.html'), `<!doctype html><body style="margin:0;overflow:hidden">
+    <canvas width="320" height="180"></canvas><script>
+    const canvas = document.querySelector('canvas'), ctx = canvas.getContext('2d');
+    window.film = { width:320, height:180, duration:1, frame(t) {
+      const paint = () => {
+        ctx.fillStyle = 'rgb(' + Math.round(t * 250) + ',60,100)';
+        ctx.fillRect(0, 0, 320, 180);
+        ctx.fillStyle = 'white';
+        ctx.fillRect(Math.round(t * 300), 0, 20, 180);
+      };
+      canvas.style.filter = t >= .55 && t < .65 ? 'blur(2px)' : 'none';
+      if (t >= .8) requestAnimationFrame(() => requestAnimationFrame(paint)); else paint();
+    }};
+    </script>`);
+  const site = await serve(dir);
+  t.after(() => site.close());
+  const browser = await launch();
+  t.after(() => browser.close());
+  const reference = await FilmPage.open(browser, site.url, 'film.html');
+  const observed = await FilmPage.open(browser, site.url, 'film.html', { pageObserver: observeCanvas });
+  await observed.page.evaluate(() => {
+    const raf = window.requestAnimationFrame;
+    window.waits = 0;
+    window.requestAnimationFrame = cb => { window.waits++; return raf(cb); };
+  });
+  const counts = [];
+  for (const time of [0, .1, .2, .3, .4, .5, .6, .7, .75, .8, .9, .1, 1, 1.25, 1.15]) {
+    await reference.seek(time);
+    const expected = await reference.capture();
+    await observed.seek(time, { captureNext: true });
+    assert.ok(expected.equals(await observed.capture()), 'frame at ' + time);
+    counts.push(await observed.page.evaluate(() => { const n = window.waits; window.waits = 0; return n; }));
+  }
+  assert.deepEqual(counts, [2, 1, 2, 1, 2, 1, 2, 2, 1, 2, 2, 2, 2, 1, 1]);
+});
+
+test('a timeline frame error identifies the actual clip and the requested timeline second', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'of-page-frame-error-'));
+  const scene = `<script>window.__filmFailedPage=()=>({clip:'wrong',source:'one/title.html'});window.film={duration:4,frame(t){if(t>=1.5)throw Error('clip "wrong" (other.html): failed')}}</script>`;
+  mkdirSync(join(root, 'one')); mkdirSync(join(root, 'two'));
+  writeFileSync(join(root, 'one/title.html'), '<script>window.film={duration:4,frame(){}}</script>');
+  writeFileSync(join(root, 'two/title.html'), scene);
+  writeFileSync(join(root, 'film.html'), '<section><iframe id="intro" src="one/title.html#t=0,2"></iframe><iframe id="片段-B" src="two/title.html#t=1,3" at="2"></iframe></section>');
+  const site = await serve(root);
+  let browser;
+  try {
+    browser = await launch();
+    const timeline = await FilmPage.open(browser, site.url, 'film.html');
+    await timeline.seek(2.25);
+    await assert.rejects(timeline.seek(2.5), error => {
+      assert.deepEqual(error.pageFrameFailure, { clip: '片段-B', source: 'two/title.html', time: 2.5 });
+      assert.match(error.message, /at its 1.5s/);
+      return true;
+    });
+    await timeline.close();
+    const alone = await FilmPage.open(browser, site.url, 'two/title.html');
+    await assert.rejects(alone.seek(2), error => {
+      assert.equal(error.pageFrameFailure, undefined);
+      assert.match(error.message, /wrong/);
+      return true;
+    });
+    await alone.close();
+  } finally {
+    await browser?.close();
+    await site.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test('analysis fingerprints distinguish replaced media even when its name, size and modified date match', async () => {
   const root = mkdtempSync(join(tmpdir(), 'of-media-identity-')), file = join(root,'v.mp4');
@@ -21,6 +288,40 @@ test('analysis fingerprints distinguish replaced media even when its name, size 
     const replacement = join(root,'next.mp4'); writeFileSync(replacement,'other'); fs.utimesSync(replacement,atime,mtime); fs.renameSync(replacement,file);
     assert.notEqual(await identity(),original);
   } finally { await site.close(); rmSync(root,{recursive:true,force:true}); }
+});
+
+test('Windows frame clock and media facts recheck a junction even when the source has already been probed', {
+  skip: process.platform !== 'win32',
+}, async t => {
+  try { execFileSync('ffprobe', ['-version'], { stdio: 'ignore', windowsHide: true }); }
+  catch { return t.skip('no ffprobe'); }
+  const dir = mkdtempSync(join(tmpdir(), 'of-clock-links-'));
+  const home = process.env.OPENFILM_HOME;
+  process.env.OPENFILM_HOME = join(dir, 'home');
+  const root = join(dir, 'project'), link = join(root, 'assets', 'reel');
+  const local = join(root, 'local'), away = join(dir, 'outside');
+  let site;
+  t.after(async () => {
+    await site?.close();
+    if (home === undefined) delete process.env.OPENFILM_HOME;
+    else process.env.OPENFILM_HOME = home;
+    rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+  });
+  mkdirSync(join(root, 'assets'), { recursive: true });
+  for (const folder of [local, away]) {
+    mkdirSync(folder);
+    writeFileSync(join(folder, 'take.y4m'), 'YUV4MPEG2 W2 H2 F25:1 Ip A1:1 C420jpeg\nFRAME\n000000');
+  }
+  symlinkSync(local, link, 'junction');
+  site = await serve(root);
+  const ask = route => fetch(`${site.url}/__film/${route}?of=assets/reel/take.y4m`).then(r => r.json());
+  const probe = () => Promise.all([ask('frame-duration'), ask('media-facts')]);
+  const [clock, facts] = await probe();
+  assert.equal(clock.seconds, .04);
+  assert.deepEqual([facts.w, facts.h], [2, 2]);
+  fs.unlinkSync(link);
+  symlinkSync(away, link, 'junction');
+  assert.deepEqual(await probe(), [{ seconds: null }, null]);
 });
 
 test('cancelled media requests close their files so the project can be renamed', { timeout: 10000 }, async (t) => {
@@ -170,90 +471,179 @@ test('look and render serve the film\'s project, never the folders around it', (
   }
 });
 
-test('Windows: Vulkan when its renderer is a GPU, read once; otherwise Direct3D when that is one, else the default, for every later browser too', async () => {
-  /** A launcher that records what each browser was opened with; `fails` makes a Vulkan launch throw. */
-  const launcher = (fails = false) => {
-    const opened = /** @type {string[][]} */ ([]), closed = /** @type {string[][]} */ ([]);
-    const open = async (/** @type {string[]} */ angle) => {
-      opened.push(angle);
-      if (fails && angle.length) throw new Error('no Vulkan driver');
-      return /** @type {any} */ ({ angle, close: async () => { closed.push(angle); } });
-    };
-    return { open, opened, closed };
-  };
-  const reads = (/** @type {() => Promise<string>} */ said) => {
-    let count = 0;
-    return { renderer: async () => { count++; return said(); }, get count() { return count; } };
-  };
+test('Windows: Direct3D on the stronger chip when it reaches a GPU, shows videos and draws tiles right, found once for every later browser; else Vulkan, else the default', async () => {
+  const d3d11 = ['--use-angle=d3d11', '--force_high_performance_gpu'];
+  const d3d11Decoded = [...d3d11, '--disable-accelerated-video-decode'];
   const vulkan = ['--use-angle=vulkan'];
-  const d3d11 = ['--use-angle=d3d11'];
-
-  const gpu = reads(async () => 'ANGLE (NVIDIA, Vulkan 1.4.329 (NVIDIA GeForce RTX 5070 Laptop GPU (0x00002D58)), NVIDIA)');
-  const always = async () => true;
-  let l = launcher(), pick = vulkanFirst(gpu.renderer, always);
-  const browsers = await Promise.all([pick(l.open), pick(l.open), pick(l.open)]);
-  assert.deepEqual(browsers.map((b) => b.angle), [vulkan, vulkan, vulkan]);
-  assert.equal(gpu.count, 1);
-  assert.deepEqual(l.closed, []);
-
-  /* WARP is Microsoft's own software rasteriser: a machine with no GPU driver, or a remote session, reads it. */
-  for (const said of [
-    async () => 'ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)',
-    async () => 'ANGLE (Microsoft, Microsoft Basic Render Driver (0x0000008C) Direct3D11 vs_5_0 ps_5_0, D3D11)',
-    async () => 'none',
-    async () => { throw new Error('page crashed'); },
-  ]) {
-    const software = reads(said);
-    l = launcher(); pick = vulkanFirst(software.renderer, always);
-    const [first, second] = await Promise.all([pick(l.open), pick(l.open)]);
-    assert.deepEqual([first.angle, second.angle], [[], []]);
-    /* Direct3D is asked once, and is software here too */
-    assert.deepEqual(l.opened, [vulkan, d3d11, [], []]);
-    assert.deepEqual(l.closed, [vulkan, d3d11]);
-    assert.equal(software.count, 2);
-  }
-
-  const never = reads(async () => 'unused');
-  l = launcher(true); pick = vulkanFirst(never.renderer, always);
-  assert.deepEqual((await pick(l.open)).angle, []);
-  assert.deepEqual((await pick(l.open)).angle, []);
-  assert.deepEqual(l.opened, [vulkan, d3d11, [], []]);
-  assert.equal(never.count, 0);
-
-  /* a GPU whose driver has no Vulkan (the launch fails, or reads software): Direct3D reaches it, and is kept */
-  const intel = 'ANGLE (Intel, Intel(R) HD Graphics 4600 (0x00000412) Direct3D11 vs_5_0 ps_5_0, D3D11)';
+  const vulkanDecoded = [...vulkan, '--disable-accelerated-video-decode'];
+  const nvidiaD3d = 'ANGLE (NVIDIA, NVIDIA GeForce RTX 4050 Laptop GPU (0x000028A1) Direct3D11 vs_5_0 ps_5_0, D3D11)';
+  const nvidiaVk = 'ANGLE (NVIDIA, Vulkan 1.4.329 (NVIDIA GeForce RTX 4050 Laptop GPU (0x000028A1)), NVIDIA)';
+  /* WARP is Microsoft's own software Direct3D: a machine with no GPU driver, a virtual one or a CI runner reads it */
+  const warp = 'ANGLE (Microsoft, Microsoft Basic Render Driver (0x0000008C) Direct3D11 vs_5_0 ps_5_0, D3D11)';
   const swiftShader = 'ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)';
-  const byAngle = async (/** @type {any} */ b) => (b.angle.join() === d3d11.join() ? intel : swiftShader);
-  for (const fails of [false, true]) {
-    const opened = /** @type {string[][]} */ ([]), closed = /** @type {string[][]} */ ([]);
+  /**
+   * A computer: what each backend's renderer reads, the ways that show a video's frames and draw tiles right (every
+   * way when null), and the backends whose launch fails.
+   * @param {{ d3d?: string | (() => Promise<string>), vk?: string, showing?: string[][] | null, tiling?: string[][] | null, fails?: string[] }} [machine]
+   */
+  const computer = ({ d3d = nvidiaD3d, vk = nvidiaVk, showing = null, tiling = null, fails = [] } = {}) => {
+    const opened = /** @type {string[][]} */ ([]), closed = /** @type {string[][]} */ ([]), reads = { n: 0 };
     const open = async (/** @type {string[]} */ angle) => {
       opened.push(angle);
-      if (fails && angle.join() === vulkan.join()) throw new Error('no Vulkan driver');
+      if (fails.includes(angle[0])) throw new Error('no driver for it');
       return /** @type {any} */ ({ angle, close: async () => { closed.push(angle); } });
     };
-    pick = vulkanFirst(byAngle, always);
-    assert.deepEqual((await pick(open)).angle, d3d11);
-    assert.deepEqual((await pick(open)).angle, d3d11);
-    assert.deepEqual(opened, [vulkan, d3d11, d3d11]);
-    assert.deepEqual(closed, fails ? [] : [vulkan]);
+    const renderer = async (/** @type {any} */ b) => {
+      reads.n++;
+      if (b.angle[0] === '--use-angle=d3d11') return typeof d3d === 'function' ? d3d() : d3d;
+      return b.angle[0] === '--use-angle=vulkan' ? vk : swiftShader;
+    };
+    const has = (/** @type {string[][] | null} */ list, /** @type {any} */ b) => list == null || list.some((a) => a.join() === b.angle.join());
+    const presents = async (/** @type {any} */ b) => has(showing, b);
+    const tiles = async (/** @type {any} */ b) => has(tiling, b);
+    return { pick: firstWay(WINDOWS_WAYS, { renderer, presents, tiles }), open, opened, closed, reads };
+  };
+
+  /* a GPU: Direct3D on it, read once, every browser opened at the same time waiting for the answer */
+  let m = computer();
+  const browsers = await Promise.all([m.pick(m.open), m.pick(m.open), m.pick(m.open)]);
+  assert.deepEqual(browsers.map((b) => b.angle), [d3d11, d3d11, d3d11]);
+  assert.deepEqual([m.opened, m.closed, m.reads.n], [[d3d11, d3d11, d3d11], [], 1]);
+
+  /* no GPU either way (WARP, SwiftShader, no WebGL, a page that crashed): the default, each backend asked once */
+  for (const d3d of [warp, 'none', async () => { throw new Error('page crashed'); }]) {
+    m = computer({ d3d, vk: d3d === warp ? swiftShader : 'none' });
+    const [first, second] = await Promise.all([m.pick(m.open), m.pick(m.open)]);
+    assert.deepEqual([first.angle, second.angle], [[], []]);
+    assert.deepEqual([m.opened, m.closed, m.reads.n], [[d3d11, vulkan, [], []], [d3d11, vulkan], 2]);
   }
-  /* Direct3D on a GPU that never shows a video's frames is not taken: the default */
+
+  /* Direct3D that will not start, or reaches no GPU where Vulkan does (a driver with Vulkan alone): Vulkan */
+  m = computer({ fails: ['--use-angle=d3d11'] });
+  assert.deepEqual((await m.pick(m.open)).angle, vulkan);
+  assert.deepEqual([m.opened, m.closed], [[d3d11, vulkan], []]);
+  m = computer({ d3d: warp });
+  assert.deepEqual((await m.pick(m.open)).angle, vulkan);
+  assert.deepEqual([m.opened, m.closed], [[d3d11, vulkan], [d3d11]]);
+
+  /* Direct3D's pages drawn wrong (tiles copied, as Vulkan's were): not with its videos decoded on the CPU either, but Vulkan */
+  m = computer({ tiling: [] });
+  assert.deepEqual((await m.pick(m.open)).angle, vulkan);
+  assert.deepEqual([m.opened, m.closed], [[d3d11, vulkan], [d3d11]]);
+
+  /* Direct3D never showing a video's frames: the same with videos decoded on the CPU, its pages still on the GPU */
+  m = computer({ showing: [d3d11Decoded, vulkan] });
+  assert.deepEqual((await m.pick(m.open)).angle, d3d11Decoded);
+  assert.deepEqual((await m.pick(m.open)).angle, d3d11Decoded);
+  assert.deepEqual([m.opened, m.closed], [[d3d11, d3d11Decoded, d3d11Decoded], [d3d11]]);
+  /* neither: Vulkan, then Vulkan decoding on the CPU, then the default */
+  m = computer({ showing: [vulkan] });
+  assert.deepEqual((await m.pick(m.open)).angle, vulkan);
+  assert.deepEqual(m.opened, [d3d11, d3d11Decoded, vulkan]);
+  m = computer({ showing: [vulkanDecoded] });
+  assert.deepEqual((await m.pick(m.open)).angle, vulkanDecoded);
+  m = computer({ showing: [] });
+  assert.deepEqual((await m.pick(m.open)).angle, []);
+  assert.deepEqual([m.opened, m.closed], [[d3d11, d3d11Decoded, vulkan, vulkanDecoded, []], [d3d11, d3d11Decoded, vulkan, vulkanDecoded]]);
+});
+
+test('Windows: a film whose video was never seen, though its check passed, moves every later browser to the same backend decoding videos on the CPU, once', async () => {
+  const d3d11 = ['--use-angle=d3d11', '--force_high_performance_gpu'];
+  const d3d11Decoded = [...d3d11, '--disable-accelerated-video-decode'];
   const opened = /** @type {string[][]} */ ([]);
-  pick = vulkanFirst(byAngle, async () => false);
-  assert.deepEqual((await pick(async (angle) => { opened.push(angle); return /** @type {any} */ ({ angle, close: async () => {} }); })).angle, []);
-  assert.deepEqual(opened, [vulkan, d3d11, []]);
+  const open = async (/** @type {string[]} */ angle) => { opened.push(angle); return /** @type {any} */ ({ angle, close: async () => {} }); };
+  const renderer = async () => 'ANGLE (NVIDIA, NVIDIA GeForce RTX 4050 Laptop GPU (0x000028A1) Direct3D11 vs_5_0 ps_5_0, D3D11)';
+  const pick = firstWay(WINDOWS_WAYS, { renderer, presents: async () => true, tiles: async () => true });
+  assert.equal(await pick.videoNotShown(), false, 'nothing chosen yet');
+  assert.deepEqual((await pick(open)).angle, d3d11);
+  assert.equal(await pick.videoNotShown(), true);
+  assert.deepEqual((await pick(open)).angle, d3d11Decoded);
+  assert.deepEqual((await pick(open)).angle, d3d11Decoded);
+  assert.deepEqual(opened, [d3d11, d3d11Decoded, d3d11Decoded]);
+  assert.equal(await pick.videoNotShown(), false, 'its videos are decoded on the CPU already');
+
+  /* the default, drawn without a GPU, has nowhere further to go */
+  const none = firstWay(WINDOWS_WAYS, { renderer: async () => 'none', presents: async () => true, tiles: async () => true });
+  assert.deepEqual((await none(open)).angle, []);
+  assert.equal(await none.videoNotShown(), false);
+});
+
+test('Windows: a page whose graphics stopped answering moves every later browser past its way, each one in turn, to the CPU at last (#705)', async () => {
+  const d3d11 = ['--use-angle=d3d11', '--force_high_performance_gpu'];
+  const d3d11Decoded = [...d3d11, '--disable-accelerated-video-decode'];
+  const vulkan = ['--use-angle=vulkan'];
+  const vulkanDecoded = [...vulkan, '--disable-accelerated-video-decode'];
+  const opened = /** @type {string[][]} */ ([]);
+  const open = async (/** @type {string[]} */ angle) => { opened.push(angle); return /** @type {any} */ ({ angle, close: async () => {} }); };
+  const renderer = async (/** @type {any} */ b) => (b.angle[0] === '--use-angle=d3d11'
+    ? 'ANGLE (NVIDIA, NVIDIA GeForce RTX 4050 Laptop GPU (0x000028A1) Direct3D11 vs_5_0 ps_5_0, D3D11)'
+    : 'ANGLE (NVIDIA, Vulkan 1.3.277 (NVIDIA GeForce RTX 4050 Laptop GPU (0x000028A1)), NVIDIA)');
+  const pick = firstWay(WINDOWS_WAYS, { renderer, presents: async () => true, tiles: async () => true });
+  assert.equal(await pick.graphicsStuck(), false, 'nothing chosen yet');
+  assert.deepEqual((await pick(open)).angle, d3d11);
+  /* first the same backend with its videos decoded on the CPU, and stuck there too (unlike a video never shown), the
+     next backend, the same way */
+  for (const next of [d3d11Decoded, vulkan, vulkanDecoded]) {
+    assert.equal(await pick.graphicsStuck(), true);
+    assert.deepEqual((await pick(open)).angle, next);
+    assert.deepEqual((await pick(open)).angle, next, 'every later browser');
+  }
+  /* then the default, drawn without a GPU, which has nowhere further to go */
+  assert.equal(await pick.graphicsStuck(), true);
+  assert.deepEqual((await pick(open)).angle, []);
+  assert.equal(await pick.graphicsStuck(), false);
+  assert.deepEqual(opened, [d3d11, d3d11Decoded, d3d11Decoded, vulkan, vulkan, vulkanDecoded, vulkanDecoded, []]);
+
+  /* a page of a browser opened a way already left (another render's, stuck at the same time) moves them no further,
+     before the next way is opened or after; one of the way taken (its browser's switches, more than the way's) does */
+  const shared = firstWay(WINDOWS_WAYS, { renderer, presents: async () => true, tiles: async () => true });
+  assert.deepEqual((await shared(open)).angle, d3d11);
+  assert.equal(await shared.graphicsStuck(d3d11), true);
+  assert.equal(await shared.graphicsStuck(d3d11), true, 'moved already');
+  assert.deepEqual((await shared(open)).angle, d3d11Decoded);
+  assert.equal(await shared.graphicsStuck(d3d11), true, 'moved already');
+  assert.deepEqual((await shared(open)).angle, d3d11Decoded);
+  assert.equal(await shared.graphicsStuck(['--enable-gpu-rasterization', '--disable-skia-graphite', ...d3d11Decoded]), true);
+  assert.deepEqual((await shared(open)).angle, vulkan);
+});
+
+test('a page that cannot say which chip draws it in time has its graphics stuck, and is not waited on for ever (#705)', { timeout: 60_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), 'of-graphics-stuck-'));
+  writeFileSync(join(root, 'index.html'), '<script>window.film={duration:2,frame(){}}</script>');
+  const site = await serve(root);
+  let browser;
+  try {
+    browser = await launch();
+    const film = await FilmPage.open(browser, site.url, 'index.html');
+    assert.match(await film.gpu(), /\S/, 'a page that answers says its chip');
+    /* its main thread held (as a graphics process that no longer answers holds it, every WebGL context it asks for
+       waiting on it), for longer than it is given */
+    await film.page.evaluate(() => { setTimeout(() => { const end = Date.now() + 3000; while (Date.now() < end); }, 0); });
+    const asked = Date.now();
+    await assert.rejects(film.gpu({ ms: 500 }), (error) => {
+      assert.ok(error instanceof GraphicsStuck, String(error));
+      assert.equal(error.code, 'EXPORT_GRAPHICS_STUCK');
+      assert.match(error.message, /did not say which graphics chip draws it in 0\.5 s/);
+      return true;
+    });
+    assert.ok(Date.now() - asked < 2500, 'given up on in its time, not when the page answers again');
+    await film.close();
+  } finally {
+    await browser?.close();
+    await site.close();
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('Linux: Vulkan when its renderer is a GPU and shows videos, read once; else Vulkan decoding on the CPU; else the default, never Direct3D (#458)', async () => {
   const vulkan = ['--use-angle=vulkan'];
   const decoded = [...vulkan, '--disable-accelerated-video-decode'];
-  const linux = { direct: false };
   /** A launcher that records what each browser was opened with; `fails` makes a Vulkan launch throw. */
   const launcher = (fails = false) => {
     const opened = /** @type {string[][]} */ ([]), closed = /** @type {string[][]} */ ([]);
     const open = async (/** @type {string[]} */ angle) => {
       opened.push(angle);
-      if (fails && angle.join() === vulkan.join()) throw new Error('no Vulkan device');
+      if (fails && angle[0] === vulkan[0]) throw new Error('no Vulkan device');
       return /** @type {any} */ ({ angle, close: async () => { closed.push(angle); } });
     };
     return { open, opened, closed };
@@ -263,9 +653,11 @@ test('Linux: Vulkan when its renderer is a GPU and shows videos, read once; else
     return { renderer: async () => { count++; return said(); }, get count() { return count; } };
   };
   const always = async () => true;
+  /* no tile check on Linux: one that fails would be asked of no way */
+  const tiles = async () => false;
 
   const gpu = reads(async () => 'ANGLE (NVIDIA, Vulkan 1.4.312 (NVIDIA NVIDIA GeForce RTX 2070 (0x00001F07)), NVIDIA)');
-  let l = launcher(), pick = vulkanFirst(gpu.renderer, always, linux);
+  let l = launcher(), pick = firstWay(LINUX_WAYS, { renderer: gpu.renderer, presents: always, tiles });
   const browsers = await Promise.all([pick(l.open), pick(l.open), pick(l.open)]);
   assert.deepEqual(browsers.map((b) => b.angle), [vulkan, vulkan, vulkan]);
   assert.equal(gpu.count, 1);
@@ -280,7 +672,7 @@ test('Linux: Vulkan when its renderer is a GPU and shows videos, read once; else
     async () => { throw new Error('page crashed'); },
   ]) {
     const software = reads(said);
-    l = launcher(); pick = vulkanFirst(software.renderer, always, linux);
+    l = launcher(); pick = firstWay(LINUX_WAYS, { renderer: software.renderer, presents: always, tiles });
     const [first, second] = await Promise.all([pick(l.open), pick(l.open)]);
     assert.deepEqual([first.angle, second.angle], [[], []]);
     assert.deepEqual(l.opened, [vulkan, [], []]);
@@ -290,7 +682,7 @@ test('Linux: Vulkan when its renderer is a GPU and shows videos, read once; else
 
   /* no Vulkan device at all (a sandbox with no GPU device nodes): the launch itself fails */
   const never = reads(async () => 'unused');
-  l = launcher(true); pick = vulkanFirst(never.renderer, always, linux);
+  l = launcher(true); pick = firstWay(LINUX_WAYS, { renderer: never.renderer, presents: always, tiles });
   assert.deepEqual((await pick(l.open)).angle, []);
   assert.deepEqual((await pick(l.open)).angle, []);
   assert.deepEqual(l.opened, [vulkan, [], []]);
@@ -299,77 +691,60 @@ test('Linux: Vulkan when its renderer is a GPU and shows videos, read once; else
   /* Vulkan on a GPU that never shows a video's frames: decoding on the CPU when that shows them, else the default */
   for (const [shown, way] of /** @type {[string[] | null, string[]][]} */ ([[decoded, decoded], [null, []]])) {
     l = launcher();
-    pick = vulkanFirst(gpu.renderer, async (/** @type {any} */ b) => shown != null && b.angle.join() === shown.join(), linux);
+    pick = firstWay(LINUX_WAYS, { renderer: gpu.renderer, presents: async (/** @type {any} */ b) => shown != null && b.angle.join() === shown.join(), tiles });
     assert.deepEqual((await pick(l.open)).angle, way);
     assert.deepEqual(l.opened, shown ? [vulkan, decoded] : [vulkan, decoded, []]);
   }
-});
 
-test('Windows: when Vulkan never shows a video frame, Direct3D on the same GPU, else Vulkan decoding on the CPU, else Direct3D on the other GPU, else the default', async () => {
-  const vulkan = ['--use-angle=vulkan'];
-  const d3d11 = ['--use-angle=d3d11'];
-  const cpu = [...vulkan, '--disable-accelerated-video-decode'];
-  const nvidia = 'ANGLE (NVIDIA, Vulkan 1.4.329 (NVIDIA GeForce RTX 4050 Laptop GPU (0x000028A1)), NVIDIA)';
-  const nvidiaD3d = 'ANGLE (NVIDIA, NVIDIA GeForce RTX 4050 Laptop GPU (0x000028A1) Direct3D11 vs_5_0 ps_5_0, D3D11)';
-  const intelD3d = 'ANGLE (Intel, Intel(R) UHD Graphics (0x0000A7A8) Direct3D11 vs_5_0 ps_5_0, D3D11)';
-  const swiftShader = 'ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)';
-  /** Browsers by what they are opened with: Direct3D's renderer, and which ones show a video's frames. */
-  const machine = (/** @type {string} */ direct, /** @type {string[][]} */ showing) => {
-    const opened = /** @type {string[][]} */ ([]), closed = /** @type {string[][]} */ ([]);
-    const open = async (/** @type {string[]} */ angle) => {
-      opened.push(angle);
-      return /** @type {any} */ ({ angle, close: async () => { closed.push(angle); } });
-    };
-    const renderer = async (/** @type {any} */ b) => (b.angle[0] === '--use-angle=vulkan' ? nvidia : b.angle.length ? direct : swiftShader);
-    const presents = async (/** @type {any} */ b) => showing.some((a) => a.join() === b.angle.join());
-    return { pick: vulkanFirst(renderer, presents), open, opened, closed };
-  };
-
-  /* one GPU: Direct3D reaches it and shows the frames */
-  let m = machine(nvidiaD3d, [d3d11]);
-  assert.deepEqual((await m.pick(m.open)).angle, d3d11);
-  assert.deepEqual((await m.pick(m.open)).angle, d3d11);
-  assert.deepEqual(m.opened, [vulkan, d3d11, d3d11]);
-  assert.deepEqual(m.closed, [vulkan]);
-
-  /* two GPUs (#64): Direct3D takes the integrated one, so Vulkan stays, its videos decoded on the CPU */
-  m = machine(intelD3d, [d3d11, cpu]);
-  assert.deepEqual((await m.pick(m.open)).angle, cpu);
-  assert.deepEqual((await m.pick(m.open)).angle, cpu);
-  assert.deepEqual(m.opened, [vulkan, d3d11, cpu, cpu]);
-  assert.deepEqual(m.closed, [vulkan, d3d11]);
-
-  /* only Direct3D on the integrated GPU shows them: that, rather than the CPU */
-  m = machine(intelD3d, [d3d11]);
-  assert.deepEqual((await m.pick(m.open)).angle, d3d11);
-  assert.deepEqual(m.opened, [vulkan, d3d11, cpu]);
-  assert.deepEqual(m.closed, [vulkan, cpu]);
-
-  /* nothing shows them: the default */
-  m = machine(intelD3d, []);
-  assert.deepEqual((await m.pick(m.open)).angle, []);
-  assert.deepEqual(m.opened, [vulkan, d3d11, cpu, []]);
-  assert.deepEqual(m.closed, [vulkan, cpu, d3d11]);
-});
-
-test('Windows: a film whose video Vulkan never showed, though its check passed, moves every later browser to the next way, once', async () => {
-  const vulkan = ['--use-angle=vulkan'];
-  const opened = /** @type {string[][]} */ ([]);
-  const open = async (/** @type {string[]} */ angle) => { opened.push(angle); return /** @type {any} */ ({ angle, close: async () => {} }); };
-  const renderer = async (/** @type {any} */ b) => (b.angle.length
-    ? 'ANGLE (NVIDIA, Vulkan 1.4.329 (NVIDIA GeForce RTX 4050 Laptop GPU (0x000028A1)), NVIDIA)'
-    : 'ANGLE (NVIDIA, NVIDIA GeForce RTX 4050 Laptop GPU (0x000028A1) Direct3D11 vs_5_0 ps_5_0, D3D11)');
-  const pick = vulkanFirst(renderer, async () => true);
-  assert.deepEqual((await pick(open)).angle, vulkan);
+  /* a film whose video Vulkan never showed: Vulkan decoding on the CPU from then on */
+  l = launcher();
+  pick = firstWay(LINUX_WAYS, { renderer: gpu.renderer, presents: always, tiles });
+  assert.deepEqual((await pick(l.open)).angle, vulkan);
   assert.equal(await pick.videoNotShown(), true);
-  /* Direct3D on the same GPU, its check not asked of Vulkan again */
-  assert.deepEqual((await pick(open)).angle, ['--use-angle=d3d11']);
-  assert.deepEqual((await pick(open)).angle, ['--use-angle=d3d11']);
-  assert.deepEqual(opened, [vulkan, vulkan, ['--use-angle=d3d11'], ['--use-angle=d3d11']]);
-  assert.equal(await pick.videoNotShown(), false, 'no other way left to move to');
+  assert.deepEqual((await pick(l.open)).angle, decoded);
+  assert.equal(await pick.videoNotShown(), false);
 });
 
-for (const angle of ['vulkan', 'swiftshader']) {
+test('a browser that draws a page whose layers change frame after frame where they are passes the tile check; one that copies a tile into the one below fails it', { timeout: 60_000 }, async () => {
+  const browser = await launch();
+  try {
+    assert.equal(await drawsTiles(browser), true);
+    /* the red mark's drawing again in the tile below, as Vulkan drew it */
+    const copied = `<!doctype html><style>html,body{margin:0;width:1920px;height:1080px;background:#04112a}
+      i{position:absolute;left:528px;width:120px;height:75px;background:#f00022}</style>
+      <i style="top:508px"></i><i style="top:764px"></i><script>window.drawAt = () => {};</script>`;
+    assert.equal(await drawsTiles(browser, copied), false);
+    /* nothing where the mark should be */
+    assert.equal(await drawsTiles(browser, '<!doctype html><body style="margin:0;background:#04112a"><script>window.drawAt = () => {};</script>'), false);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('a browser launch opened says how it draws: its backend, chip, raster and video decoding', { timeout: 60_000 }, async () => {
+  const browser = await launch();
+  try {
+    const switches = drawingOf(browser);
+    assert.ok(switches.includes('--enable-gpu-rasterization') || switches.includes('--disable-gpu-rasterization'), switches.join(' '));
+    if (process.platform === 'darwin') assert.ok(switches.includes('--use-angle=metal') && switches.includes('--force_high_performance_gpu'), switches.join(' '));
+    if (process.platform === 'win32') assert.ok(switches.includes('--disable-dawn-features=use_dxc'), switches.join(' '));
+    assert.ok(switches.every((s) => !s.startsWith('--openfilm-browser=')), 'not its marker');
+    assert.deepEqual(drawingOf(/** @type {any} */ ({})), [], 'none for a browser it did not open');
+  } finally {
+    await browser.close();
+  }
+});
+
+if (process.platform === 'win32') test('Windows headless respects explicit Dawn compiler switches without overriding or duplicating them', { timeout: 60_000 }, async () => {
+  for (const flag of ['--enable-dawn-features=use_dxc', '--disable-dawn-features=use_dxc']) {
+    const browser = await launch({ args: [flag] });
+    try {
+      assert.deepEqual(drawingOf(browser).filter(s => s.includes('dawn-features=')), [flag]);
+    } finally { await browser.close(); }
+  }
+});
+
+for (const angle of ['d3d11', 'vulkan', 'swiftshader']) {
   test(`Windows 无界面渲染不会把图形复制到下一块（${angle}）`, { skip: process.platform !== 'win32', timeout: 60_000 }, async (t) => {
     const site = await serve(join(import.meta.dirname, '..', 'test', 'gpu-raster-tiles'));
     t.after(() => site.close());
@@ -601,6 +976,22 @@ const flakyCapture = (fails, error) => {
   return page;
 };
 
+test('a revealed video with a seek listener gets a fresh picture without seeking again', async () => {
+  const page = flakyCapture(0, '');
+  page.pageReveals = true;
+  page.unobservedReveals = async () => false;
+  page.cdp.send = async () => ({ data: Buffer.from(++page.asked === 1 ? 'stale' : 'visible').toString('base64') });
+  page.page.evaluate = async (task) => {
+    assert.doesNotMatch(String(task), /__filmRefreshPageReveals/);
+    page.waited++;
+  };
+  assert.equal(String(await page.capture()), 'visible');
+  assert.equal(page.asked, 2);
+  assert.equal(String(await page.capture()), 'visible');
+  assert.equal(page.asked, 3);
+  assert.equal(page.waited, 1);
+});
+
 test('a frame whose picture Chromium could not give is asked for again after two frames', async () => {
   const empty = 'cdpSession.send: Protocol error (Page.captureScreenshot): Unable to capture screenshot';
   const page = flakyCapture(2, empty);
@@ -615,4 +1006,44 @@ test('a frame whose picture Chromium could not give is asked for again after two
   const other = flakyCapture(1, 'cdpSession.send: Target closed');
   await assert.rejects(other.capture(), /Target closed/);
   assert.equal(other.asked, 1);
+});
+
+test('empty Mac and Windows capture replies retry the current composited frame and stop at the existing bound', { skip: !['darwin', 'win32'].includes(process.platform) }, async () => {
+  for (const empties of [0, 1, 3, 4]) {
+    const frame = flakyCapture(0, '');
+    frame.cdp.send = async () => ({ data: ++frame.asked <= empties ? '' : Buffer.from('image').toString('base64') });
+    if (empties < 4) assert.equal(String(await frame.capture()), 'image');
+    else await assert.rejects(frame.capture(), /Unable to capture screenshot/);
+    assert.equal(frame.asked, Math.min(empties + 1, 4));
+    assert.equal(frame.waited, Math.min(empties, 3));
+  }
+});
+
+test('media preparation sees the same requester as byte range substitution', async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'of-media-reference-')));
+  writeFileSync(join(root, 'cut.mp4'), 'abcdefgh');
+  const prepared = [], served = [];
+  const site = await serve(root, {
+    prepare: (file, query, source, referer) => { prepared.push(referer); return Promise.resolve(); },
+    swap: (file, query, source, referer) => { served.push(referer); return null; },
+  });
+  try {
+    const sources = [site.url + '/film.html?x=1', site.url + '/child.html', undefined];
+    for (const referer of sources) {
+      const res = await fetch(site.url + '/cut.mp4', { headers: { range: 'bytes=1-3', ...(referer ? { referer } : {}) } });
+      assert.equal(res.status, 206);
+      assert.equal(await res.text(), 'bcd');
+    }
+    assert.deepEqual(prepared, sources);
+    assert.deepEqual(served, sources);
+    for (const flag of ['film-facts', 'of-original']) {
+      const res = await fetch(site.url + '/cut.mp4?' + flag);
+      await res.arrayBuffer();
+    }
+    assert.deepEqual(prepared, sources);
+    assert.deepEqual(served, sources);
+  } finally {
+    await site.close();
+    rmSync(root, { recursive: true, force: true });
+  }
 });

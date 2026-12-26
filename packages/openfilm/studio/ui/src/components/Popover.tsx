@@ -5,6 +5,7 @@
  */
 import React from 'react';
 import { createPortal } from 'react-dom';
+import { onFocusLeft } from '../lib/focus-left';
 
 function keepFocus(e: React.MouseEvent) {
   e.preventDefault();
@@ -135,6 +136,8 @@ export function Popover({
     const close = (e: Event) => {
       const t = e.target as Node;
       if (e.type === 'pointerdown' && (ref.current?.contains(t) || panelRef.current?.contains(t))) return;
+      /* a popup menu opened from the panel (globals.css .of-menu, portaled to body: a saved layout's ⋯) is the panel's own */
+      if (e.type === 'pointerdown' && t instanceof Element && t.closest('.of-menu')) return;
       latest.current(false);
     };
     /* first, and said to be handled: Esc closes the popover, not a dialog it is in */
@@ -146,11 +149,12 @@ export function Popover({
       }
     };
     window.addEventListener('pointerdown', close, true);
-    window.addEventListener('blur', close);
+    /* a click into a frame or the app's Browser; not another app (a screenshot tool takes the focus) */
+    const stopLeft = onFocusLeft(() => latest.current(false));
     window.addEventListener('keydown', onKey, true);
     return () => {
       window.removeEventListener('pointerdown', close, true);
-      window.removeEventListener('blur', close);
+      stopLeft();
       window.removeEventListener('keydown', onKey, true);
     };
   }, [open]);
@@ -166,12 +170,15 @@ export function Popover({
       </div>
     ) : null;
 
+  const portal = typeof document !== 'undefined' && panel ? createPortal(panel, document.body) : null;
+  /* no trigger of its own (a field's suggestions, under `anchorRef`, opened by typing): nothing in the layout */
+  if (trigger == null) return <div ref={ref} className="contents">{portal}</div>;
   return (
     <div ref={ref} className={block ? 'flex min-w-0 flex-1' : 'inline-flex w-fit'}>
       <div className={block ? 'flex min-w-0 flex-1' : 'inline-flex w-fit'} onMouseDown={keepFocus} onClick={() => onOpenChange(!open)}>
         {trigger}
       </div>
-      {typeof document !== 'undefined' && panel ? createPortal(panel, document.body) : null}
+      {portal}
     </div>
   );
 }

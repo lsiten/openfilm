@@ -31,9 +31,11 @@
  *
  * A connector is a plugin that links the agent to an outside service: its folder's `mcp.json` (Agent Plugins':
  * `{ "$schema": …, "mcpServers": { "<name>": { "type": "streamable-http", "url": "https://…" } } }`, or a program run
- * on this computer, `{ "type": "stdio", "command", "args", "env" }`) names its MCP servers, given to the agent's sessions while it is on
- * (connectorServers). Signing in to the service is the agent's own, as in its terminal. An editor is one with a
- * `workbench`.
+ * on this computer, `{ "type": "stdio", "command", "args", "env" }`) names its MCP servers (connectorServers). The
+ * person signs in to a remote one once in the desktop app, and every agent's session has it as a command, `openfilm
+ * <connector> <tool>`, through the app's door (src/connector-cli.mjs), never as tools; a program is an app's own on this
+ * computer (Blender's), connected there once too and run by the app while agents use it (`local`,
+ * src/local-connector.mjs). An editor is one with a `workbench`.
  *
  * A plugin is one thing OpenFilm can do, in its two halves: what an agent knows of it (its skills) and where the
  * person sees and adjusts it (its workbench, its part of the library), under one switch. No plugin is on for good, as
@@ -44,9 +46,10 @@
  * The choice is kept in the shared prefs.json (`plugins`: id → on), so the desktop app, Studio in a browser and the
  * CLI agree; only what the person chose is kept, so a plugin's default can change in a later version. Every plugin
  * can be off at once: no workbench is shown then, and the agent is a plain one in a folder with the person, given no
- * skill of OpenFilm's own and told which plugins there are to turn on (pluginsOffLine).
+ * skill of OpenFilm's own. A plugin that is off is never named to an agent: what the person turned off, or has not got,
+ * is not the agent's to use, and naming every plugin there is would grow without end.
  */
-import { readdirSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pluginsDir } from './plugins-dir.mjs';
 import { setSharedPref, sharedPref } from './locations.mjs';
@@ -55,6 +58,8 @@ import { readManifest, readMcpServers } from './plugin-manifest.mjs';
 import { NAME, namesOf } from './plugin-rules.mjs';
 import { actionsOf } from './actions.mjs';
 import { serviceOf } from './service-manifest.mjs';
+import { localOf } from './local-connector.mjs';
+import { signInOf, userConfigOf } from './user-config.mjs';
 
 export { readMcpServers };
 
@@ -78,7 +83,8 @@ const WORKBENCH = NAME;
  *   box of its own over the panes once the project has opened and the page is idle, and kept there hidden while
  *   another workbench is shown, so showing it never loads it again and the panes stay laid out under it (its
  *   arrangement places the box); `web`, Studio in a browser offers it too (without it, only the desktop app does);
- *   `fixedLayout`, its panels stay where it declares them (no layout presets or editing); `history`, the top bar has the
+ *   `fixedLayout`, its panels stay where it declares them, never rearranged by hand (its layout menu offers them as
+ *   declared, the vertical films' shapes and the saved layouts; the canvas says so, Cut no longer does); `history`, the top bar has the
  *   project's Version history while it is shown (the editor whose work the versions keep)
  */
 
@@ -110,20 +116,28 @@ export function placingOf(raw) {
 
 /**
  * @typedef {{
- *   id: string, title: Record<string, string>, summary: Record<string, string>, details?: Record<string, string>, examples?: Record<string, Example[]>, showcase?: Showcase, profile?: Profile, icon?: string, about: string,
- *   workbench?: string, blocks?: string | (import('./plugin-blocks.mjs').BlockDecl | string)[], tab?: PluginTab, opens?: readonly string[], skills: readonly string[], requires: readonly string[], on: boolean, beta?: true, soon?: true,
- *   mcpServers?: Record<string, McpServer>, version?: string, license?: string, repository?: string, library?: true, extends?: string[], actions?: import('./actions.mjs').Action[],
- *   shortcuts?: Shortcuts, formerly?: string[], service?: import('./service-manifest.mjs').ServiceDecl,
+ *   id: string, title: Record<string, string>, summary: Record<string, string>, details?: Record<string, string>, needs?: Record<string, string>, examples?: Record<string, Example[]>, showcase?: Showcase, profile?: Profile, icon?: string, about: string,
+ *   workbench?: string, chat?: true, blocks?: string | (import('./plugin-blocks.mjs').BlockDecl | string)[], tab?: PluginTab, opens?: readonly string[], skills: readonly string[], requires: readonly string[], on: boolean, beta?: true, soon?: true,
+ *   mcpServers?: Record<string, McpServer>, commandLine?: string, version?: string, license?: string, repository?: string, library?: true, extends?: string[], actions?: import('./actions.mjs').Action[],
+ *   shortcuts?: Shortcuts, formerly?: string[], service?: import('./service-manifest.mjs').ServiceDecl, program?: string, hooks?: PluginHooks,
+ *   local?: import('./local-connector.mjs').LocalDecl, userConfig?: Record<string, import('./user-config.mjs').Ask>, signIn?: false | import('./user-config.mjs').SignIn,
  * } & Placing} Plugin
+ * @typedef {{ merge?: string[], summary?: string[], made?: string[], notes?: true }} PluginHooks   the kernel's questions a
+ *   plugin's server code answers (hooksOf)
  * @typedef {import('./plugin-manifest.mjs').McpServer} McpServer
- *   `id`: its folder's name; `workbench`: the way of working it shows; `blocks`: the blocks its workbench is laid out in
+ *   `id`: its folder's name; `needs`: what it needs beyond OpenFilm (by language), as a skill says it;
+ *   `commandLine`: a connector with no server the app can sign in to works through the company's own command line on this
+ *   computer, which its skill teaches; this is that program's name (read for OpenFilm's own only);
+ *   `workbench`: the way of working it shows; `chat`: that one is what the app's Chat shows of
+ *   a project in place of Studio's editors, so it is in no list of them and nobody turns it on or off (read for
+ *   OpenFilm's own only); `blocks`: the blocks its workbench is laid out in
  *   (src/plugin-blocks.mjs); `tab`: the library's tab it shows; `opens`: the files its workbench shows, as patterns of
  *   paths in a project; `skills`: its own skills (by name), each a folder of its `skills/`; `requires`: the skills it
  *   builds on (by name); `on`: whether it is on until the person says; `formerly`: the ids it had before (its manifest's
  *   `formerly`), read as its own where one was kept (the person's order of the workbenches, a shared film's parts)
  * @typedef {string | { say: string, does?: string }} Example
  *   what a person could say to use it, and what the agent then does (its page shows them as a conversation)
- * @typedef {{ highlights?: Record<string, { icon: string, title: string, text: string }[]>, keys?: (string | { keys: string[], label: Record<string, string> })[], video?: { src: string, poster?: string } }} Showcase
+ * @typedef {{ highlights?: Record<string, { icon: string, title: string, text: string }[]>, keys?: (string | { keys: string[], label: Record<string, string> })[], video?: { src: string, poster?: string }, pictures?: string[] }} Showcase
  *   its page's highlights by language (a mark's name, a few words, a line), and the keys it is used with: a keymap
  *   action's id (its keys as the person set them), or keys of its own with what they do by language
  * @typedef {{ title?: Record<string, string>, icon?: string }} PluginTab
@@ -176,13 +190,29 @@ function exampleOf(w) {
 }
 
 /**
- * A plugin's page's highlights, keys and video (`showcase`): up to four highlights in each language, each a mark's name,
- * a title and a line; up to twelve keys; a recording of it at work (`video`: `src`, a poster, files in its folder). Anything not so is left out. @param {unknown} raw @returns {Showcase | undefined}
+ * What a person could say to use a plugin or a skill (`examples`), a few in each language: the page offers each to put
+ * in the chat. Anything not so is left out; none at all: undefined. @param {unknown} raw @returns {Record<string, Example[]> | undefined}
  */
-function showcaseOf(raw) {
+export function examplesOf(raw) {
   if (!raw || typeof raw !== 'object') return undefined;
-  const r = /** @type {{ highlights?: unknown, keys?: unknown, video?: unknown }} */ (raw);
-  const text = (/** @type {unknown} */ v, max = 160) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, max) : null);
+  const examples = Object.fromEntries(Object.entries(raw)
+    .filter(([lang, list]) => /^[a-z]{2}(-[A-Za-z]{2,4})?$/.test(lang) && Array.isArray(list))
+    .map(([lang, list]) => [lang, /** @type {unknown[]} */ (list).map(exampleOf).filter((/** @type {Example | null} */ e) => e != null).slice(0, 4)])
+    .filter(([, list]) => list.length));
+  return Object.keys(examples).length ? /** @type {Record<string, Example[]>} */ (examples) : undefined;
+}
+
+/**
+ * A plugin's or a skill's page's highlights, keys and video (`showcase`): up to four highlights in each language, each a
+ * mark's name, a title and a line; up to twelve keys; a recording of it at work (`video`: `src`, a poster, files in its
+ * folder); up to six pictures of it at work (`pictures`, files in its folder: the store shows the first large).
+ * Anything not so is left out. @param {unknown} raw @returns {Showcase | undefined}
+ */
+export function showcaseOf(raw) {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const r = /** @type {{ highlights?: unknown, keys?: unknown, video?: unknown, pictures?: unknown }} */ (raw);
+  /* as long as the standard lets them be (openfilm.schema.json: a title a line, a text 300), never cut shorter here */
+  const text = (/** @type {unknown} */ v, max = 300) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, max) : null);
   /** @type {Showcase} */
   const out = {};
   if (r.highlights && typeof r.highlights === 'object') {
@@ -190,7 +220,7 @@ function showcaseOf(raw) {
       .filter(([lang, list]) => /^[a-z]{2}(-[A-Za-z]{2,4})?$/.test(lang) && Array.isArray(list))
       .map(([lang, list]) => [lang, /** @type {unknown[]} */ (list).flatMap((h) => {
         const o = /** @type {{ icon?: unknown, title?: unknown, text?: unknown }} */ (h ?? {});
-        const icon = typeof o.icon === 'string' && ICON.test(o.icon) ? o.icon : null, title = text(o.title, 40), line = text(o.text);
+        const icon = typeof o.icon === 'string' && ICON.test(o.icon) ? o.icon : null, title = text(o.title, 200), line = text(o.text);
         return icon && title && line ? [{ icon, title, text: line }] : [];
       }).slice(0, 4)])
       .filter(([, list]) => list.length));
@@ -202,6 +232,11 @@ function showcaseOf(raw) {
     const file = (/** @type {unknown} */ n, /** @type {RegExp} */ ext) => (typeof n === 'string' && /^[\w-]+(\.[\w-]+)*$/.test(n) && ext.test(n) ? n : null);
     const src = file(v.src, /\.(mp4|webm)$/i), poster = file(v.poster, /\.(jpe?g|png|webp)$/i);
     if (src) out.video = { src, ...(poster ? { poster } : {}) };
+  }
+  /* pictures of it at work (its interface, what it made): files in its own folder too */
+  if (Array.isArray(r.pictures)) {
+    const pictures = r.pictures.filter((/** @type {unknown} */ n) => typeof n === 'string' && /^[\w-]+(\.[\w-]+)*$/.test(n) && /\.(jpe?g|png|webp)$/i.test(n)).slice(0, 6);
+    if (pictures.length) out.pictures = /** @type {string[]} */ (pictures);
   }
   if (Array.isArray(r.keys)) {
     const keys = r.keys.flatMap((/** @type {unknown} */ k) => /** @type {(string | { keys: string[], label: Record<string, string> })[]} */ ((() => {
@@ -220,13 +255,15 @@ function showcaseOf(raw) {
  * @typedef {readonly string[] | { mac: readonly string[], other: readonly string[] }} Binding
  * @typedef {{
  *   tabs?: { id: string, order: number, title: Record<string, string> }[],
- *   actions?: { id: string, tab: string, keys: string[], premiere?: Binding, fcp?: Binding, title: Record<string, string> }[],
+ *   actions?: { id: string, tab: string, keys: string[], premiere?: Binding, fcp?: Binding, formerly?: string[][], title: Record<string, string> }[],
  *   fixed?: { id: string, tab?: string, keys?: string[], held?: [string, string][], title: Record<string, string> }[],
  * }} Shortcuts
  *   a plugin's keyboard shortcuts (`shortcuts`): tabs of Settings › Keyboard shortcuts, each listed by its order (the
  *   editor's: player 20, basic 30, other 40); actions, each in a tab, with its keys in OpenFilm's scheme and in
- *   Premiere Pro's and Final Cut Pro X's where those apps have it (one list, or one for a Mac and one for the rest);
- *   keys that are always the same (`keys`, or `held`: one action's key held, then another's). Each named by language.
+ *   Premiere Pro's and Final Cut Pro X's where those apps have it (one list, or one for a Mac and one for the rest),
+ *   and the keys it had in OpenFilm's scheme before (`formerly`, up to 4 lists: a custom scheme copied then and still
+ *   holding one follows OpenFilm's keys now); keys that are always the same (`keys`, or `held`: one action's key held,
+ *   then another's). Each named by language.
  *   Studio's page reads them (studio/ui lib/keymap), so Settings lists them without loading the plugin's code.
  */
 
@@ -257,7 +294,8 @@ export function shortcutsOf(raw) {
     const title = byLanguage(a.title, 80), keys = combos(a.keys) ?? [];
     if (!ID.test(a.id) || typeof a.tab !== 'string' || !ID.test(a.tab) || !Object.keys(title).length) return [];
     const premiere = binding(a.premiere), fcp = binding(a.fcp);
-    return [{ id: a.id, tab: a.tab, keys, ...(premiere ? { premiere } : {}), ...(fcp ? { fcp } : {}), title }];
+    const formerly = Array.isArray(a.formerly) ? a.formerly.flatMap((/** @type {unknown} */ v) => { const k = combos(v); return k?.length ? [k] : []; }).slice(0, 4) : [];
+    return [{ id: a.id, tab: a.tab, keys, ...(premiere ? { premiere } : {}), ...(fcp ? { fcp } : {}), ...(formerly.length ? { formerly } : {}), title }];
   });
   if (actions.length) out.actions = actions;
   const fixed = list(r.fixed, 40).flatMap((/** @type {any} */ f) => {
@@ -272,6 +310,8 @@ export function shortcutsOf(raw) {
 
 /** A mark's name, as `icon` gives one. */
 const ICON = /^[a-z][a-z0-9-]{0,23}$/;
+/* a program as it is typed to run it */
+const PROGRAM = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 /**
  * The library's tab a plugin's (or a skill's) openfilm.json asks for: `tab` true, or `{ icon, title }`, each optional;
@@ -299,6 +339,44 @@ export const skillNames = (raw) => namesOf(raw);
 export const opensOf = (raw) => (Array.isArray(raw) ? raw.filter((p) => typeof p === 'string' && p.length <= 200 && /^[^/\\]/.test(p) && !p.split('/').includes('..')).slice(0, 20) : []);
 
 /**
+ * A plugin's server code: its folder's `server.mjs`, which the plugin host runs (studio/server/plugin-host.mjs;
+ * internal/plugin-spec.md §17.6), OpenFilm's own and anyone's alike: its routes, the kernel's questions it answers
+ * (`hooks`), what it does on this computer. A library's (the film
+ * library, the media library: the engine every editor builds on) runs in Studio's
+ * process instead (plugin-servers.mjs), and only one OpenFilm comes with is a library. None: undefined.
+ * @param {string} folder @returns {string | undefined}
+ */
+export function programIn(folder) {
+  return existsSync(join(folder, 'server.mjs')) ? 'server.mjs' : undefined;
+}
+
+/**
+ * The kernel's questions a plugin's server code answers in the plugin host (its manifest's `hooks`; internal/plugin-spec.md
+ * §17.3, §17.6), as the libraries' answer them in Studio (studio/server/plugin-hooks.mjs): `merge` and `summary` name the
+ * project's files, as patterns, whose three-way merge (an agent's turn undone) and whose changes said in its terms (a
+ * version's summary) are its; `made` names the files it keeps its record of what it made in, also as patterns, and is
+ * asked only of a project holding one; `notes` is `true`: what the person did by hand in it since an agent last wrote,
+ * told to that agent. A file it merges is one it may write (`permissions.files`, `writes`;
+ * an OpenFilm plugin's, the files its workbench `opens`):
+ * a pattern that is not one of those is left out, as an unknown hook is. None: undefined.
+ * @param {unknown} raw @param {readonly string[]} writes @returns {PluginHooks | undefined}
+ */
+export function hooksOf(raw, writes) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const given = /** @type {Record<string, unknown>} */ (raw);
+  /** @type {PluginHooks} */
+  const out = {};
+  const merge = opensOf(given.merge).filter((p) => writes.includes(p));
+  if (merge.length) out.merge = merge;
+  const summary = opensOf(given.summary);
+  if (summary.length) out.summary = summary;
+  const made = opensOf(given.made);
+  if (made.length) out.made = made;
+  if (given.notes === true) out.notes = true;
+  return Object.keys(out).length ? out : undefined;
+}
+
+/**
  * The plugin in one folder of `dir` (its plugin.json, src/plugin-manifest.mjs), or null when it has none, its name is
  * not its folder's, or OpenFilm's part of it has no title. @param {string} dir @param {string} id
  */
@@ -319,14 +397,14 @@ function readPlugin(dir, id) {
     ...(manifest.repository ? { repository: manifest.repository } : {}),
   };
   if (typeof raw.icon === 'string' && ICON.test(raw.icon)) plugin.icon = raw.icon;
-  const details = byLanguage(raw.details, 1000);
+  /* as long as its author needs: the page reads it whole */
+  const details = byLanguage(raw.details, Infinity);
   if (Object.keys(details).length) plugin.details = details;
+  const needs = byLanguage(raw.needs, 300);
+  if (Object.keys(needs).length) plugin.needs = needs;
   /* what a person could say to use it, a few in each language: the page offers each to put in the chat */
-  const examples = raw.examples && typeof raw.examples === 'object' ? Object.fromEntries(Object.entries(raw.examples)
-    .filter(([lang, list]) => /^[a-z]{2}(-[A-Za-z]{2,4})?$/.test(lang) && Array.isArray(list))
-    .map(([lang, list]) => [lang, list.map(exampleOf).filter((/** @type {Example | null} */ e) => e != null).slice(0, 4)])
-    .filter(([, list]) => list.length)) : {};
-  if (Object.keys(examples).length) plugin.examples = /** @type {Record<string, Example[]>} */ (examples);
+  const examples = examplesOf(raw.examples);
+  if (examples) plugin.examples = examples;
   const showcase = showcaseOf(raw.showcase);
   if (showcase) plugin.showcase = showcase;
   const shortcuts = soon ? undefined : shortcutsOf(raw.shortcuts);
@@ -349,10 +427,31 @@ function readPlugin(dir, id) {
   const opens = plugin.workbench && !soon ? opensOf(raw.opens) : [];
   if (opens.length) plugin.opens = opens;
   if (plugin.workbench && !soon) Object.assign(plugin, placingOf(raw));
+  if (plugin.workbench && !soon && raw.chat === true) { plugin.chat = true; plugin.on = false; }
   const extend = soon ? [] : extendsOf(raw);
   if (extend.length) plugin.extends = extend;
-  const servers = soon ? null : readMcpServers(join(dir, id));
+  const servers = soon ? null : readMcpServers(join(dir, id), { here: true });
   if (servers) plugin.mcpServers = servers;
+  /* a connector through a company's own command line: its skill is all it brings */
+  if (!soon && !servers && plugin.skills.length && typeof raw.commandLine === 'string' && PROGRAM.test(raw.commandLine)) plugin.commandLine = raw.commandLine;
+  /* a connector on this computer: how Connect finds and readies its app (src/local-connector.mjs) */
+  const local = servers && Object.values(servers).some((s) => s.type === 'stdio') ? localOf(raw.local, join(dir, id)) : undefined;
+  if (local) plugin.local = local;
+  /* what a remote one asks for in place of a sign-in (a key the service gives: src/user-config.mjs) */
+  const userConfig = servers && Object.values(servers).some((s) => s.type === 'http') ? userConfigOf(raw.userConfig) : undefined;
+  if (userConfig) plugin.userConfig = userConfig;
+  /* a remote one signed in to otherwise than its server says: not at all (`false`, so its page says so before it is
+     connected), for some of the permissions it offers (`scopes`), or by OpenFilm's client document (`document`) */
+  const signIn = servers && !userConfig && Object.values(servers).some((s) => s.type === 'http') ? signInOf(raw.signIn) : undefined;
+  if (signIn !== undefined) plugin.signIn = signIn;
+  /* its server code, which the plugin host runs as anyone's (a library's runs in Studio: plugin-servers.mjs), and the
+     kernel's questions it answers by it (`hooks`: what it merges, among the files it opens) */
+  const program = soon || raw.library === true ? undefined : programIn(join(dir, id));
+  if (program) {
+    plugin.program = program;
+    const hooks = hooksOf(raw.hooks, plugin.opens ?? []);
+    if (hooks) plugin.hooks = hooks;
+  }
   /* what it does for others (src/actions.mjs): run here, as OpenFilm's own */
   const actions = soon ? [] : actionsOf(raw.actions, id, join(dir, id), { own: true });
   if (actions.length) plugin.actions = actions;
@@ -361,7 +460,7 @@ function readPlugin(dir, id) {
   /* a library: what others build on, with no workbench, tab or switch of its own */
   if (raw.library === true && !soon) {
     plugin.library = true;
-    delete plugin.workbench; delete plugin.blocks; delete plugin.tab; delete plugin.opens;
+    delete plugin.workbench; delete plugin.chat; delete plugin.blocks; delete plugin.tab; delete plugin.opens;
     delete plugin.start; delete plugin.view; delete plugin.kept; delete plugin.web; delete plugin.fixedLayout; delete plugin.history;
     plugin.on = false;
   }
@@ -381,8 +480,8 @@ export function readPlugins(dir = pluginsDir()) {
 export const PLUGINS = readPlugins();
 
 const known = (/** @type {string} */ id) => PLUGINS.find((p) => p.id === id);
-/** One the person turns on and off: it is made, and not a library (on while a plugin needs it). */
-const chosenBy = (/** @type {Plugin} */ p) => !p.soon && !p.library;
+/** One the person turns on and off: it is made, and neither a library (on while a plugin needs it) nor Chat's own. */
+const chosenBy = (/** @type {Plugin} */ p) => !p.soon && !p.library && !p.chat;
 
 /** What the person chose, by id (only plugins they can turn, only true or false). @param {string} [home] @returns {Record<string, boolean>} */
 function chosen(home) {
@@ -411,7 +510,9 @@ export function pluginStates(home) {
     installed: chosenBy(p) && (p.on || said[p.id] !== undefined), builtIn: chosenBy(p) && p.on }));
   /* a library is on while a plugin on requires it, as a package is there while one needs it, and comes with OpenFilm */
   const needed = librariesNeeded(states.filter((p) => p.on));
-  return states.map((p) => (p.library ? { ...p, on: needed.has(p.id), installed: true, builtIn: true } : p));
+  /* Chat's own comes with OpenFilm and is on while the libraries it builds on are: it needs them, and turns none on */
+  return states.map((p) => (p.library ? { ...p, on: needed.has(p.id), installed: true, builtIn: true }
+    : p.chat ? { ...p, on: p.requires.every((id) => needed.has(id)), installed: true, builtIn: true } : p));
 }
 
 /**
@@ -444,6 +545,7 @@ export function setPluginOn(id, on, home) {
   if (!state) throw new Error(`There is no plugin "${id}".`);
   if (state.soon) throw new Error(`The ${id} plugin is not made yet.`);
   if (state.library) throw new Error(`The ${id} plugin is a library: it is on while a plugin that needs it is.`);
+  if (state.chat) throw new Error(`The ${id} plugin is what Chat shows of a project: it is never turned on or off.`);
   setSharedPref('plugins', { ...chosen(home), [id]: on }, home);
 }
 
@@ -456,6 +558,7 @@ export function removePlugin(id, home) {
   const state = pluginStates(home).find((p) => p.id === id);
   if (!state) throw new Error(`There is no plugin "${id}".`);
   if (state.library) throw new Error(`The ${id} plugin is a library: it goes when nothing needs it.`);
+  if (state.chat) throw new Error(`The ${id} plugin is what Chat shows of a project: it comes with OpenFilm.`);
   if (state.builtIn) throw new Error(`The ${id} plugin comes with OpenFilm: turn it off instead.`);
   const { [id]: _gone, ...rest } = chosen(home);
   setSharedPref('plugins', rest, home);
@@ -482,9 +585,20 @@ export function setWorkbenchOrder(ids, home) {
   setSharedPref('workbenchOrder', orderOf(ids), home);
 }
 
-/** The editor to open when a project has no remembered choice. Null follows the plugin defaults. @param {string} [home] */
+/**
+ * The default startup editor of one who never picked one: the first workbench that comes with OpenFilm, in its
+ * manifests' order, which is Cut (River, 2026-12-10: "make the first default plugin Cut again instead of none"). Read
+ * from the manifests, as the kernel names no workbench (scripts/plugin-boundary.mjs).
+ */
+export const WORKBENCH_START = PLUGINS.find((p) => p.workbench && !p.chat)?.workbench ?? null;
+
+/**
+ * The editor to open when a project has no remembered choice: the one the person picked, null when they picked none
+ * (无, kept as null), Cut when they never picked (no key in prefs.json). @param {string} [home]
+ */
 export function workbenchStart(home) {
   const name = sharedPref('workbenchStart', home);
+  if (name === undefined) return WORKBENCH_START;
   return workbenchId(name) ? name : null;
 }
 
@@ -506,22 +620,8 @@ export const inPersonsOrder = (list, order) => {
 /** The plugin one of OpenFilm's own skills goes with (its id), or undefined. @param {string} skill its name */
 export const pluginOfSkill = (skill) => PLUGINS.find((p) => p.skills.includes(skill))?.id;
 
-/** The workbenches on, in the person's order. @param {string} [home] */
-export const workbenchesOn = (home) => inPersonsOrder(pluginStates(home), workbenchOrder(home)).flatMap((p) => (p.workbench && p.on ? [p.workbench] : []));
-
-/**
- * The line the system prompt's list of skills ends with when plugins are off: which, and what each is for, so an agent can say what turning
- * one on would give instead of working around it. Null when all there are to turn on are on.
- * @param {string} [home]
- */
-export function pluginsOffLine(home) {
-  /* those with a workbench or a tab of the library, where the person could be sent (a connector off is simply not
-     given to the agent: nothing of it to send them to) */
-  const off = pluginStates(home).filter((p) => !p.on && !p.soon && !p.library && (p.workbench || p.tab));
-  if (!off.length) return null;
-  return `OpenFilm plugins not on here, not got yet or turned off (the person gets one, or turns it on, from its page in the Community: Community › Plugins): ${off.map((p) => `${p.id} (${p.about})`).join('; ')}. `
-    + 'Their workbenches are not shown, so do not send the person to one; when a task would be better done there, say so in a line, naming the plugin to get.';
-}
+/** Studio's workbenches on, in the person's order (Chat's own is none of them). @param {string} [home] */
+export const workbenchesOn = (home) => inPersonsOrder(pluginStates(home), workbenchOrder(home)).flatMap((p) => (p.workbench && p.on && !p.chat ? [p.workbench] : []));
 
 /**
  * The MCP servers of the connectors on, for an agent's session: each by its name (a second of a name, by its plugin's

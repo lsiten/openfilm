@@ -1,4 +1,8 @@
 /** film.html, as read by film-doc.mjs: the types of a project's edit (the value its file says). */
+import type { ClipAudio } from './clip-audio.mjs';
+
+/** How a clip's sound is changed (clip-audio.mjs). */
+export * from './clip-audio.mjs';
 
 /** What a clip is, from its file: a web page (.html), a video, a still picture or a sound. */
 export type FilmClipKind = 'page' | 'video' | 'still' | 'sound';
@@ -37,13 +41,28 @@ export type FilmOverride = {
   /** The element's text (only where it holds text alone). */
   text?: string;
   /**
+   * Stretches of `text` in a look of their own: characters `from` (counted from 0, a line break one) up to `to`, each
+   * drawn in a span with `style` (camelCase CSS or --custom). In order and apart.
+   */
+  runs?: FilmTextRun[];
+  /**
    * Its words animated part by part: each character, word or line wrapped and given `animation` (the film's own
    * @keyframes), starting `start` + its place in `order` × `stagger` seconds into the page.
    */
   split?: { by: 'char' | 'word' | 'line'; animation: string; stagger: number; start?: number; order?: 'forward' | 'reverse' | 'center' | 'random' };
   /** The clip's own entry only: seconds its picture and sound ramp up from 0 at its start, and down to 0 at its end. */
   fade?: [number, number];
+  /** The clip's own entry only (a video's or a sound's): its volume over its time (see clipVolumeKeys). */
+  volume?: VolumePoint[];
+  /** The clip's own entry only (a video's or a sound's): how its sound is changed. */
+  audio?: ClipAudio;
+  voiceClean?: number;
+  /** Full-length file on the same source clock as the original recording. */
+  audioRepair?: AudioRepair;
 }
+
+/** A stretch of an override's words in a look of its own. */
+export type FilmTextRun = { from: number; to: number; style: Record<string, string | number> };
 
 /** A clip. Which fields it takes follows what its file is (film-doc.mjs CLIP_FIELDS). */
 export type FilmClip = {
@@ -59,9 +78,11 @@ export type FilmClip = {
   size?: { w: number; h: number };
   /** videos and sounds */
   volume?: number;
-  /** videos and sounds */
+  /** videos and sounds: how fast it plays, on average when it has a curve */
   speed?: number;
-  /** videos: play the source span end to start */
+  /** videos and sounds: seconds of the file and the speed at each, bent round its `speed` (speed-curve.mjs) */
+  speedCurve?: [number, number][];
+  /** videos and their detached sounds: play the source span end to start */
   reverse?: true;
   /** pictures: class names, for the film's styles */
   class?: string;
@@ -98,6 +119,8 @@ export type FilmCaptions = { src: string; kind: 'captions' | 'subtitles'; srclan
 export type FilmDoc = {
   stage: { w: number; h: number };
   tracks: FilmTrack[];
+  /** The `@keyframes` its clips move by, each name its body; none: not there. */
+  keyframes?: Record<string, string>;
 }
 
 export declare const FILM_FILE: 'film.html';
@@ -137,13 +160,27 @@ export declare const EFFECTS: Readonly<{
   ax: { unit: 'px'; rest: 0; syntax: '<length>'; filter: null };
   ay: { unit: 'px'; rest: 0; syntax: '<length>'; filter: null };
 }>;
-/** The effects' custom properties registered in a window, so their keyframes ease. */
+/** A picture's finish, each a number in a custom property `--of-<name>`, 0 when it does nothing: its least and its most. */
+export declare const FINISH: Readonly<Record<'sharpen' | 'clarity' | 'grain' | 'vignette', { min: number; max: number }>>;
+/** The numbers of a clip's mask, each said by a custom property `--mask-<name>` in the place of the mask's own. */
+export declare const MASK_NUMBERS: readonly ['x', 'y', 'w', 'h', 'rotate', 'feather', 'radius'];
+/** The parts of a clip's color its keyframes move (`--color-<name>`), and how many numbers each is (0: a curve, its points' x and y in turn). */
+export declare const COLOR_NUMBERS: Readonly<Record<
+  | 'temperature' | 'tint' | 'exposure' | 'contrast' | 'highlights' | 'shadows' | 'whites' | 'blacks' | 'brilliance' | 'saturation' | 'vibrance' | 'fade'
+  | `${'red' | 'orange' | 'yellow' | 'green' | 'cyan' | 'blue' | 'purple' | 'magenta'}-${'hue' | 'saturation' | 'lightness'}`
+  | 'lift' | 'gamma' | 'gain' | `wheel-${'shadows' | 'midtones' | 'highlights'}` | 'curve' | `curve-${'red' | 'green' | 'blue'}` | 'filter' | 'lut', 0 | 1 | 3 | 4>>;
+/** The effects', the finish's and a mask's custom properties registered in a window, so their keyframes ease. */
 export declare function registerEffects(win: unknown): void;
 
 export declare function readFilm(value: unknown): { doc: FilmDoc | null; problems: string[]; whole?: boolean };
 /** A film.html: the value it says (`value`, clips named), checked (`doc`), or every problem, each with its line. */
-export declare function readFilmFile(text: string): { value: FilmDoc | null; doc: FilmDoc | null; problems: string[]; layout: unknown };
+export declare function readFilmFile(text: string, sourceStarts?: Map<string, number>): { value: FilmDoc | null; doc: FilmDoc | null; problems: string[]; layout: unknown };
+/** What a film.html in other letters than UTF-8 is refused with. */
+export declare const NOT_UTF8: string;
+/** A film.html from its bytes, read only as strict UTF-8 (`utf8` false: it is in other letters). */
+export declare function readFilmUtf8(bytes: Uint8Array): { text: string; value: FilmDoc | null; doc: FilmDoc | null; problems: string[]; utf8: boolean };
 /** The part of a film.html that is not its tracks: its head (stage, styles, fonts), as text. */
+export declare function rewriteFilmResources(text: string, url: (value: string) => string, css: (value: string) => string): string;
 export declare function filmHead(text: string): string;
 /** The film.html that says `value`, written over `before` (what did not change keeps its text). */
 export declare function filmHtml(value: { stage?: { w: number; h: number }; tracks: readonly unknown[] }, before?: string): string;
@@ -151,11 +188,24 @@ export declare function filmHtml(value: { stage?: { w: number; h: number }; trac
 export declare function clipTag(clip: FilmClip): string;
 export declare function parseFilm(value: unknown): FilmDoc;
 
+export declare function frameCutRate(clip: Pick<FilmClip, "attrs">): number;
 export declare function clipSpeed(clip: { src: string; speed?: unknown }): number;
 export declare function clipOutsideRanges(clip: FilmClip, ranges?: readonly [number, number][]): boolean;
-export type FilmClipSpan = { from: number; to: number; speed: number; length: number }
-export declare function clipSpan(clip: { src: string; time?: FilmTimeSpan; speed?: unknown }, native: number | undefined, where?: string): FilmClipSpan;
-export declare function sourceAt(span: FilmClipSpan, localSec: number, clip: { src: string; reverse?: true }, native?: number): number;
+export declare const MEDIA_END_TOLERANCE: number;
+export declare class MediaTrimError extends RangeError {}
+export declare function lastMediaSeek(from: number, end: number): number;
+/** `clock`: a speed curve on the clip's own time, `[second into it, second of the file, speed there]` (speed-curve.mjs) */
+export type FilmClipSpan = { from: number; to: number; speed: number; length: number; clock?: [number, number, number][]; lastSeek?: number }
+export declare function clipSpan(clip: { src: string; time?: FilmTimeSpan; speed?: unknown; speedCurve?: [number, number][] }, native: number | undefined, where?: string): FilmClipSpan;
+/** How far into its span on the film a clip shows a second of its file. */
+export declare function filmSecondOf(span: Pick<FilmClipSpan, 'from' | 'to' | 'speed' | 'clock'>, sourceSec: number, reverse?: boolean): number;
+/** The second of its file a clip shows so far into its span. */
+export declare function playedAt(span: Pick<FilmClipSpan, 'from' | 'to' | 'speed' | 'clock'> & { length?: number }, localSec: number, reverse?: boolean): number;
+/** The speed a clip plays at so far into its span. */
+export declare function speedAt(span: Pick<FilmClipSpan, 'speed' | 'length' | 'clock'>, localSec: number, reverse?: boolean): number;
+/** The mark of a page clip that goes round: past the page's own end it begins again, for as long as the clip shows. */
+export declare const LOOP_ATTR: 'data-openfilm-loop';
+export declare function sourceAt(span: FilmClipSpan, localSec: number, clip: { src: string; reverse?: true; attrs?: Record<string, string> }, native?: number): number;
 
 /** A clip's fades `[in, out]` in seconds, or null. */
 export declare function clipFade(clip: { overrides?: readonly unknown[] } | null | undefined): [number, number] | null;
@@ -163,10 +213,46 @@ export declare function clipFade(clip: { overrides?: readonly unknown[] } | null
 export declare function fadeGain(local: number, length: number, fade: readonly [number, number] | null | undefined): number;
 /** Fades shortened alike to fit in `length`, or null. */
 export declare function fittedFade(fade: readonly [number, number] | null | undefined, length: number): [number, number] | null;
+/** The easings a keyframe offers, by name, as CSS. */
+export declare const EASES: { linear: string; 'ease-in': string; 'ease-out': string; 'ease-in-out': string; hold: string };
+/** How far an easing (a name of EASES, or CSS) has gone at x (0–1). */
+export declare function eased(ease: string | undefined, x: number): number;
+export declare const VOLUME_KEYS_MAX: number;
+/** The curves a volume point's stretch to the next takes: linear (written as nothing), ease-in, ease-out, ease-in-out. */
+export declare const VOLUME_EASES: readonly ['linear', 'ease-in', 'ease-out', 'ease-in-out'];
+/** A curve a volume point names (linear is none). */
+export type VolumeEase = 'ease-in' | 'ease-out' | 'ease-in-out';
+/** A volume point: `[second, level]`, and the curve of its stretch to the next when it is not linear. */
+export type VolumePoint = [number, number, VolumeEase?];
+/** A curve heard backwards: ease-in and ease-out trade places. */
+export declare function backwardsEase(ease: VolumeEase | undefined): VolumeEase | undefined;
+export declare function backwardsEase(ease: string | undefined): string | undefined;
+export declare function clipVolumeKeys(clip: { overrides?: readonly unknown[] } | null | undefined): VolumePoint[] | null;
+export declare function levelAt(points: readonly (readonly [number, number, (string | undefined)?])[] | null | undefined, x: number): number;
+export declare function volumeKeysWithin(keys: readonly VolumePoint[], time: unknown): VolumePoint[];
+export declare function clipLevels(clip: { overrides?: readonly unknown[]; reverse?: boolean } | null | undefined, span: { from: number; to: number; speed: number; clock?: [number, number, number][] }): VolumePoint[] | null;
+export declare function clipMix(clip: { attrs?: Record<string, string>; overrides?: readonly unknown[] }): { role?: 'music' | 'voice' | 'sfx' | 'footage'; chain?: { name: 'voice-clean'; amount: number }[] };
+export type AudioRepair = { src: string; source: string; stream: number; settings?: Partial<Record<'denoise' | 'wind' | 'room' | 'declip', number>> };
+export declare function isAudioRepair(value: unknown): value is AudioRepair;
+export declare function audioRepairOf(clip: unknown): AudioRepair | null;
+export declare function mapClipSources<T extends { src: string }>(clip: T, move: (src: string) => string): T;
 
 export declare function pictureRect(kind: FilmClipKind | null, own: { w: number; h: number } | null | undefined, stage: { w: number; h: number }, box?: FilmBox | null): { x: number; y: number; w: number; h: number; r: number };
 /** A style attribute's declarations, in order: `[property, value]`, the property in lower case. */
 export declare function declarations(style: string): [string, string][];
 /** The LUT files a video clip's picture is graded by, in order: its style's `--of-lut` `url(…)`s, as written. */
 export declare function lutsOf(clip: { src?: unknown; sound?: unknown; style?: unknown } | null | undefined): string[];
+export declare function steadyOf(clip: { src?: unknown; sound?: unknown; style?: unknown } | null | undefined): { strength: number; crop: boolean } | null;
+/** What is done to a video clip's picture in the copy the host makes of it (SPEC.md): steadied, its noise out, its light evened, smeared by its motion, given frames in between. */
+export type Treat = { steady?: { strength: number; crop: boolean }; denoise?: number; deflicker?: boolean; blur?: number; slow?: 'flow' | 'blend'; speed?: number; curve?: [number, number][] };
+export declare function treatOf(clip: { src?: unknown; sound?: unknown; style?: unknown; speed?: number; speedCurve?: [number, number][]; time?: number[] } | null | undefined): Treat | null;
+/** Whether any part of a clip plays slower than it was shot: where frames in between have a place (SPEC.md --of-slow-motion). */
+export declare function clipSlowed(clip: { speed?: number; speedCurve?: [number, number][]; time?: number[] }): boolean;
+export declare function treatAsk(treat: Treat | null): [string, string][];
+export declare function treatAsked(query: { get(name: string): string | null } | null | undefined): Treat | null;
+/** The ways `--of-flip` says a picture is turned over: across (`x`), down (`y`); null: neither. */
+export declare function flipWays(value: string | undefined): { x: boolean; y: boolean } | null;
+export declare function flipOf(style: unknown): { x: boolean; y: boolean } | null;
+/** What `--of-fill` says the stage behind a picture is filled with: the picture blurred (0–100), or a color, as written; null: nothing. */
+export declare function stageFill(value: string | undefined): { blur: number } | { color: string } | null;
 export declare function pictureLutsOf(clip: { src?: unknown; sound?: unknown; style?: unknown } | null | undefined): string[];

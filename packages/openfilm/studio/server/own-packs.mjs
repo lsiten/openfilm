@@ -32,12 +32,15 @@ async function readMeta(/** @type {string} */ dir) {
   try { return JSON.parse(await readFile(join(dir, META), 'utf8')); } catch { return null; }
 }
 
+/* The first path is the cover. Keep it the same when the system language changes. */
+const coverOrder = new Intl.Collator('en');
+
 /** The media files under a folder, any depth (its hidden ones left out), by their paths from it. */
 async function filesUnder(/** @type {string} */ dir, rel = '') {
   /** @type {string[]} */
   const found = [];
   const entries = await readdir(join(dir, rel), { withFileTypes: true }).catch(() => []);
-  for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+  for (const entry of entries.sort((a, b) => coverOrder.compare(a.name, b.name))) {
     if (entry.name.startsWith('.')) continue;
     const path = rel ? `${rel}/${entry.name}` : entry.name;
     if (entry.isDirectory()) found.push(...await filesUnder(dir, path));
@@ -70,15 +73,34 @@ export async function ownPacks() {
     packs.push({
       id: entry.name, path: at, name: meta.name ?? {}, about: meta.about ?? '', kind: OWN_KINDS.includes(meta.kind) ? meta.kind : 'media',
       version: Number(meta.version) || 1, count: files.length, cover: files[0] ? `${at}/${files[0]}` : null, parts, createdAt: meta.createdAt ?? '',
+      ...(meta.presets === true ? { presets: true } : {}),
     });
   }
   packs.sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)) || a.id.localeCompare(b.id));
   return { packs };
 }
 
-/** A pack made (`create`: its name and kind; answered with its folder), or renamed (`rename`). */
+/**
+ * A pack made (`create`: its name and kind; answered with its folder), renamed (`rename`), or the one the person's
+ * presets of a kind are kept in (`presets`: its kind, and the name it gets if it is made now): the pack of that kind
+ * marked so (`presets: true` in what it is), made the first time, found again however it was renamed since.
+ * @returns {Promise<{ id: string, path?: string }>}
+ */
 export async function editOwnPack(/** @type {unknown} */ body) {
   const { op, id, name, kind } = /** @type {{ op?: unknown, id?: unknown, name?: unknown, kind?: unknown }} */ (body ?? {});
+  if (op === 'presets') {
+    if (typeof kind !== 'string' || !OWN_KINDS.includes(kind)) throw new HttpError(400, 'Say what kind of presets.');
+    const root = join(await libraryRoot(), PACKS);
+    for (const entry of await readdir(root, { withFileTypes: true }).catch(() => [])) {
+      if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+      const meta = await readMeta(join(root, entry.name));
+      if (meta?.presets === true && meta.kind === kind) return { id: entry.name, path: `saved/${PACKS}/${entry.name}` };
+    }
+    const made = /** @type {{ id: string, path: string }} */ (await editOwnPack({ op: 'create', name, kind }));
+    const dir = join(root, made.id);
+    await writeAtomic(join(dir, META), `${JSON.stringify({ ...await readMeta(dir), presets: true }, null, 2)}\n`);
+    return made;
+  }
   if (op === 'create') {
     if (typeof kind !== 'string' || !OWN_KINDS.includes(kind)) throw new HttpError(400, 'Say what kind of things the pack holds.');
     const root = join(await libraryRoot(), PACKS);
@@ -104,7 +126,7 @@ export async function editOwnPack(/** @type {unknown} */ body) {
     meta.name = Object.fromEntries(LANGUAGES.map((lang) => [lang, text]));
     meta.version = (Number(meta.version) || 1) + 1;
     await writeAtomic(join(dir, META), `${JSON.stringify(meta, null, 2)}\n`);
-    return { id };
+    return { id: String(id) };
   }
   throw new HttpError(400, 'Say what to do with the pack.');
 }

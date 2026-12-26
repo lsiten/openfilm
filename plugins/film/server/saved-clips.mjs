@@ -8,11 +8,12 @@
  */
 import { posix, join } from 'node:path';
 import { animationsOf, withAnimations } from '../lib/clip-motion.mjs';
-import { FILM_FILE, filmHtml } from '../lib/film-doc.mjs';
+import { FILM_FILE, filmHtml, isAudioRepair, mapClipSources } from '../lib/film-doc.mjs';
 import { clipKind } from 'openfilm/kernel/media-kind';
 import { STUDIO_STATE, filmClosure, folderView } from './closure.mjs';
-import { playedBy } from './compound.mjs';
+import { compoundFolder, playedBy, srcOutOf } from './compound.mjs';
 import { readProjectFilm } from './film.mjs';
+import { readPartFilm } from './parts.mjs';
 import { cleanName } from 'openfilm/kernel/server/files';
 import { LIBRARY, SavedError, bundleSizes, copyIn, keepBundle, libraryRel, placeName } from 'openfilm/kernel/server/saved';
 
@@ -105,14 +106,28 @@ export async function saveClip(root, clipId, o = {}) {
  * Saves the clips `clipIds` of the project at `root` together, as they are laid out: each one's track counted from the
  * top one among them, its time from the first of them. Links among them are kept (they are made anew where they go),
  * links to clips left out are not. The picture is the top one's that draws one. Returns its path.
+ *
+ * `o.whole` (a preset: what goes in as one where it is taken): a compound clip alone is saved as the clips of its film,
+ * named as this film names them, so it goes in as one again and its clips stay what they are (its words, its looks).
  * @param {string} root @param {string[]} clipIds @param {SaveOptions} [o]
  */
 export async function saveGroup(root, clipIds, o = {}) {
-  const { value } = await readProjectFilm(root);
+  let { value } = await readProjectFilm(root);
   /** @type {{ track: number, clip: Record<string, unknown> & { src: string, at?: number, attrs?: Record<string, string> } }[]} */
-  const found = [];
+  let found = [];
   value?.tracks.forEach((track, t) => track.clips.forEach((clip) => { if (clipIds.includes(clip.id)) found.push({ track: t, clip: structuredClone(clip) }); }));
   if (!found.length || found.length !== new Set(clipIds).size) throw new SavedError('Those clips are not all in the film any more.', 404);
+  const folder = o.whole && found.length === 1 ? compoundFolder(found[0].clip.src) : null;
+  if (folder) {
+    const inner = await readPartFilm(root, folder).catch(() => null);
+    if (!inner?.tracks.some((t) => t.clips.length)) throw new SavedError('That compound clip has nothing in it.', 404);
+    found = [];
+    inner.tracks.forEach((track, t) => track.clips.forEach((clip) => {
+      const own = /** @type {Record<string, unknown> & { src: string, at?: number, attrs?: Record<string, string> }} */ (structuredClone(clip));
+      found.push({ track: t, clip: mapClipSources(own, src => srcOutOf(src, folder)) });
+    }));
+    value = /** @type {any} */ (inner);
+  }
   const tracks = [...new Set(found.map((f) => f.track))].sort((a, b) => a - b);
   const first = Math.min(...found.map((f) => f.clip.at ?? 0));
   const links = new Map();
@@ -135,7 +150,7 @@ export async function saveGroup(root, clipIds, o = {}) {
   }
   const top = clips.find(({ clip }) => clipKind(clip.src) !== 'sound' && clip.sound !== true)?.clip ?? null;
   const name = o.name?.trim() || `${clips.length} clips`;
-  return keepBundle(root, [...files], { kind: 'group', clips, ...keptKeyframes(value, clips.map((c) => c.clip)), ...bundleSizes(o) }, name, libraryRel(o.into ?? LIBRARY), top && o.poster ? () => /** @type {NonNullable<typeof o.poster>} */ (o.poster)(top) : null);
+  return keepBundle(root, [...files], { kind: 'group', clips, ...keptKeyframes(value, clips.map((c) => c.clip)), ...bundleSizes(o), ...(o.whole ? { whole: true } : {}) }, name, libraryRel(o.into ?? LIBRARY), top && o.poster ? () => /** @type {NonNullable<typeof o.poster>} */ (o.poster)(top) : null);
 }
 
 /**
@@ -144,11 +159,20 @@ export async function saveGroup(root, clipIds, o = {}) {
  * @template {{ keyframes?: Record<string, string> }} T @param {string} root @param {T} taken @returns {Promise<T>}
  */
 export async function fitTaken(root, taken) {
-  if (!taken || typeof taken !== 'object' || !taken.keyframes) return taken;
-  const fitted = fittedKeyframes(taken.keyframes, /** @type {any} */ ((await readProjectFilm(root).catch(() => null))?.value)?.keyframes);
+  if (!taken || typeof taken !== 'object') return taken;
+  const fitted = taken.keyframes && fittedKeyframes(taken.keyframes, /** @type {any} */ ((await readProjectFilm(root).catch(() => null))?.value)?.keyframes);
+  const keyframes = fitted ? { keyframes: fitted.keyframes } : {};
+  const fit = (/** @type {import('../lib/film-doc.mjs').FilmClip} */ clip) => {
+    const named = fitted ? fitted.named(clip) : clip;
+    // Saved has prefixed the clip's src with its new folder. Its repair is in the same bundle.
+    const repair = Array.isArray(clip.overrides) && clip.overrides.find(o => o?.at === undefined)?.audioRepair;
+    if (!isAudioRepair(repair) || !clip.src.startsWith('saved/') || !clip.src.endsWith('/' + repair.source)) return named;
+    const prefix = clip.src.slice(0, -repair.source.length);
+    return mapClipSources({ ...named, src: repair.source }, src => prefix + src);
+  };
   const t = /** @type {any} */ (taken);
-  if (Array.isArray(t.clips)) return /** @type {T} */ ({ ...t, clips: t.clips.map((/** @type {any} */ c) => ({ ...c, clip: fitted.named(c.clip) })), keyframes: fitted.keyframes });
-  if (t.clip) return /** @type {T} */ ({ ...t, clip: fitted.named(t.clip), keyframes: fitted.keyframes });
+  if (Array.isArray(t.clips)) return /** @type {T} */ ({ ...t, clips: t.clips.map((/** @type {any} */ c) => ({ ...c, clip: fit(c.clip) })), ...keyframes });
+  if (t.clip) return /** @type {T} */ ({ ...t, clip: fit(t.clip), ...keyframes });
   return taken;
 }
 
@@ -165,5 +189,5 @@ export async function bringClip(root, fromRoot, clip, name) {
   if (!files.includes(clip.src)) throw new SavedError('That clip’s file is not in its project any more.', 404);
   const base = `pasted/${placeName(cleanName(name) || 'project')}`;
   await copyIn(fromRoot, files, join(root, base));
-  return { clip: { ...clip, src: `${base}/${clip.src}` } };
+  return { clip: mapClipSources(clip, src => `${base}/${src}`) };
 }

@@ -12,24 +12,86 @@ export function speedStep(speed) {
     }
     return best;
 }
-import { MEDIA_RATE_MAX, MEDIA_RATE_MIN, mediaPlays } from './film-doc.mjs';
-import { RATE, limiterLatency } from './sound-engine.mjs';
-const FETCHES = 3;
+import { MEDIA_RATE_MAX, MEDIA_RATE_MIN, clipLevels, levelAt, mediaPlays } from './film-doc.mjs';
+import { curveClock, curveText } from './speed-curve.mjs';
+import { RATE, chainReach, clipChain, limiterHistory, limiterLatency, packChain } from './sound-engine.mjs';
+const PREFETCH = 20;
+const BEHIND = 8;
+const SEEK_MS = 80;
+const CUE_MS = 350;
 const AHEAD = 8;
 const CHECK_MS = 250;
 const LEAD = 0.03;
+const MOVING = 0.5;
+const STALLED = 2;
 const DRIFT = 0.12;
 const SETTLE_MS = 1000;
 const WARM = 1;
 const GAIN_RAMP = 0.02;
+const HANDOVER = 0.03;
+const SWAP = 0.03;
+const SWAP_EVERY = 90;
+const WARM_BLOCK = 4096;
 export const LONG_SOUND = 30 * 60;
+const PCM_BUDGET = 768 * 1024 * 1024;
+let pageSoundBytes = 0;
 const SOUND_LENGTH = 'x-sound-length';
 export function decodes(length) {
-    return length == null || !Number.isFinite(length) || length <= LONG_SOUND;
+    return length != null && length > 0 && length <= LONG_SOUND;
+}
+export function asMade(s) {
+    if (!s.curve)
+        return s;
+    const { curve, reverse, preservesPitch, ...rest } = s;
+    return { ...rest, from: 0, to: (s.to - s.from) / s.speed, speed: 1, bent: `${reverseBounds(s)},${s.speed}${reverse ? ',r' : ''}${preservesPitch === false ? ',p' : ''};${curveText(curve)}` };
+}
+function chainFor(s) {
+    try {
+        return clipChain(s.chain, RATE);
+    }
+    catch {
+        return null;
+    }
+}
+function reachOf(s, rate, heard) {
+    const frames = (filmS) => Math.round((filmS / rate) * RATE);
+    const place = s.reverse ? 0 : Math.round((s.from / (s.speed * rate)) * RATE);
+    try {
+        return s.chain?.length ? chainReach(s.chain, { place, ...(heard ?? { stretched: true }), length: frames(lengthOf(s)), joined: [frames(s.joined?.[0] ?? 0), frames(s.joined?.[1] ?? 0)] }) : null;
+    }
+    catch {
+        return null;
+    }
+}
+const HEARD = new Set(['volume', 'fade', 'levels', 'chain', 'joined']);
+const timed = (sounds) => JSON.stringify(sounds, (key, value) => (HEARD.has(key) ? undefined : value));
+function sameKeys(a, b) {
+    return a === b || Boolean(a && b && a.length === b.length && a.every(([t, v, ease], i) => t === b[i][0] && v === b[i][1] && ease === b[i][2]));
+}
+function audition(s, draft, original = s) {
+    const change = s.clip && draft?.get(s.clip);
+    if (!change)
+        return s;
+    const next = { ...s };
+    if (change.volume !== undefined)
+        next.volume = change.volume;
+    if (change.volumeKeys !== undefined) {
+        const span = original.curve
+            ? { ...original, clock: curveClock(original.curve, original.from, original.to, original.speed) } : original;
+        next.levels = clipLevels({ overrides: [{ volume: change.volumeKeys }], reverse: original.reverse }, span) ?? undefined;
+    }
+    if (change.voiceClean !== undefined) {
+        next.chain = s.chain?.filter((step) => step.name !== 'voice-clean') ?? [];
+        if (change.voiceClean > 0)
+            next.chain.unshift({ name: 'voice-clean', amount: change.voiceClean });
+    }
+    return next;
 }
 const reverseBounds = (s) => `${s.from.toFixed(3)},${s.to.toFixed(3)}`;
 export const soundKey = (s) => {
     const key = s.stream && s.stream > 1 ? `${s.src}#track=${s.stream}` : s.src;
+    if (s.bent)
+        return `${key}|curve=${s.bent}`;
     return s.reverse && s.from !== undefined && s.to !== undefined ? `${key}|reverse=${reverseBounds({ from: s.from, to: s.to })}` : key;
 };
 export function anchorTime(a, now) {
@@ -42,12 +104,26 @@ export function easedLead(current, measured) {
         return measured;
     return current + Math.max(-EASE_STEP, Math.min(EASE_STEP, measured - current));
 }
-export function fadeSteps(local, length, fade) {
-    const gain = (u) => fadeAt(u, length, fade);
+const LEVEL_STEPS = 32;
+export function fadeSteps(local, length, fade, levels) {
+    const gain = (u) => fadeAt(u, length, fade) * (levels?.length ? levelAt(levels, u) : 1);
+    const at = new Set();
+    if (fade)
+        for (const u of [fade[0], length - fade[1], length])
+            at.add(u);
+    if (levels?.length) {
+        at.add(length);
+        for (let i = 0; i < levels.length; i++) {
+            at.add(levels[i][0]);
+            const next = levels[i + 1];
+            if (!next || next[1] === levels[i][1])
+                continue;
+            for (let k = 1; k < LEVEL_STEPS; k++)
+                at.add(levels[i][0] + ((next[0] - levels[i][0]) * k) / LEVEL_STEPS);
+        }
+    }
     const steps = [[local, gain(local)]];
-    if (!fade)
-        return steps;
-    for (const u of [fade[0], length - fade[1], length])
+    for (const u of [...at].sort((a, b) => a - b))
         if (u > local + 1e-6 && u <= length)
             steps.push([u, gain(u)]);
     return steps;
@@ -67,6 +143,36 @@ export function stretchRate(speed, rate) {
     const v = Math.round(speed * rate * 1e4) / 1e4;
     return v === 1 ? null : Math.max(MEDIA_RATE_MIN, Math.min(MEDIA_RATE_MAX, v));
 }
+const BED_WINDOW = 12;
+export function playbackParts(s, rate) {
+    const span = s.to - s.from;
+    if (s.speed !== 1 || rate !== 1 || s.reverse || s.bent || s.chain?.length || !/\.wav$/i.test(s.src) ||
+        !(span >= 60 && s.to <= LONG_SOUND))
+        return [s];
+    const parts = [];
+    for (let offset = 0; offset < span; offset += BED_WINDOW) {
+        parts.push({ ...s, bed: s, at: s.at + offset, from: s.from + offset, to: Math.min(s.to, s.from + offset + BED_WINDOW) });
+    }
+    return parts;
+}
+export function decodePlan(s, rate) {
+    const speed = s.speed * rate;
+    if (asRecorded(s, rate))
+        return { key: soundKey(s) };
+    const span = s.to - s.from;
+    if (s.reverse || s.bent || !(speed >= 0.125 && speed <= 8 && span > 0 && span <= 30 && span / speed <= 30))
+        return null;
+    const reach = reachOf(s, rate);
+    const from = Math.max(0, s.from - ((reach?.before ?? 0) / RATE) * speed), to = s.to + ((reach?.after ?? 0) / RATE) * speed;
+    const tempo = [from, to, speed].map((v) => v.toFixed(6)).join(',');
+    const pitch = retuned(s) ? s.speed.toFixed(6) : undefined;
+    return { key: soundKey(s) + '|tempo=' + tempo + (pitch ? '|pitch=' + pitch : ''), tempo, ...(pitch ? { pitch } : {}), head: from };
+}
+const retuned = (s) => s.preservesPitch === false && s.speed !== 1;
+const asRecorded = (s, rate) => s.speed * rate === 1 && !s.bed && !retuned(s);
+export function bufferTime(s, rate, t, head = s.from) {
+    return asRecorded(s, rate) ? fileTime(s, t) : (s.from - head) / (s.speed * rate) + (t - s.at) / rate;
+}
 export function fileTime(s, t) {
     return (s.reverse ? 0 : s.from) + (t - s.at) * s.speed;
 }
@@ -77,6 +183,27 @@ export function joinAt(s, heard, ctxNow, rate, from) {
 function awayFrom(s, t) {
     const end = s.at + lengthOf(s);
     return t < s.at ? s.at - t : t < end ? 0 : 1e6 + t - end;
+}
+export function nextSoundFetch(sounds, queued, t, plans) {
+    if (queued.length <= 1)
+        return queued.length - 1;
+    const nearest = new Map();
+    for (const sound of sounds) {
+        const key = plans ? plans.get(sound)?.key : soundKey(sound);
+        if (!key)
+            continue;
+        nearest.set(key, Math.min(nearest.get(key) ?? Infinity, awayFrom(sound, t)));
+    }
+    let best = 0;
+    let distance = nearest.get(queued[0].src) ?? Infinity;
+    for (let i = 1; i < queued.length; i++) {
+        const away = nearest.get(queued[i].src) ?? Infinity;
+        if (away < distance) {
+            best = i;
+            distance = away;
+        }
+    }
+    return best;
 }
 export function soundsDue(sounds, from, until, started, heard) {
     const due = [];
@@ -103,39 +230,85 @@ export function limiter(ctx) {
     c.connect(back);
     return { in: c, out: back };
 }
-async function soundOf(url) {
-    const r = await fetch(url);
+async function soundOf(url, signal, reserve, tempo) {
+    let r = await fetch(url, { signal });
+    if (tempo && (r.status === 429 || r.status >= 500)) {
+        void r.body?.cancel().catch(() => { });
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        signal.throwIfAborted();
+        r = await fetch(url, { signal });
+    }
     if (r.status === 204)
         return null;
-    if (!r.ok)
-        throw new Error(String(r.status));
-    const told = r.headers.get(SOUND_LENGTH);
-    if (decodes(told == null ? null : Number(told)))
+    if (!r.ok || (tempo && r.headers.get('x-sound-tempo') !== '1')) {
+        void r.body?.cancel().catch(() => { });
+        throw new Error('Preview sound unavailable');
+    }
+    const seconds = Number(r.headers.get(SOUND_LENGTH));
+    const encoded = Number(r.headers.get('content-length'));
+    const pcm = Math.ceil(seconds * RATE) * 2 * Float32Array.BYTES_PER_ELEMENT;
+    if (decodes(seconds) && encoded >= 0 && pcm + encoded <= PCM_BUDGET
+        && reserve(Math.min(PCM_BUDGET, pcm * 2 + encoded)))
         return r.arrayBuffer();
     void r.body?.cancel().catch(() => { });
     return 'stream';
+}
+export function soundClockMoves(audioS, pageMs) {
+    return audioS * 1000 >= pageMs * MOVING;
+}
+let pageAudio = null;
+const engineLoaded = new WeakMap();
+function takeAudio() {
+    if (!pageAudio || pageAudio.ctx.state === 'closed')
+        pageAudio = { ctx: new AudioContext({ latencyHint: 'interactive', sampleRate: RATE }), users: 0 };
+    pageAudio.users += 1;
+    return pageAudio.ctx;
+}
+function giveAudio(ctx) {
+    if (pageAudio?.ctx !== ctx)
+        return;
+    pageAudio.users -= 1;
+    if (pageAudio.users > 0)
+        return;
+    pageAudio = null;
+    void ctx.close().catch(() => { });
 }
 function copyOf(url) {
     const copy = new URL(url);
     copy.searchParams.set('sound-copy', '1');
     return copy.href;
 }
+function releaseSound(entry) {
+    pageSoundBytes -= entry.bytes;
+    entry.bytes = 0;
+}
 export class Player {
     ctx = null;
     decoder = null;
     closed = false;
     buffers = new Map();
+    plans = new Map();
+    pendingSeek = 0;
     origin = '';
     versionOf = () => undefined;
     sounds = [];
-    playingNodes = [];
+    played = [];
+    parts = [];
+    draft = null;
+    originals = new WeakMap();
+    heads = new WeakMap();
+    live = [];
     chainNodes = [];
+    warmed = new Map();
+    swap = null;
+    swapped = { at: -Infinity, every: SWAP_EVERY };
     voices = [];
     line = { t: 0, at: 0, rate: 1 };
     heardLine = null;
     lead = null;
     pausedT = 0;
     started = new Set();
+    waiting = new Set();
     starts = 0;
     master = null;
     mix = null;
@@ -145,9 +318,13 @@ export class Player {
     analysers = null;
     samples = null;
     heard = null;
-    fetching = 0;
-    queued = [];
+    files = { free: 3, waiting: [] };
+    tempo = { free: 2, waiting: [] };
     checks = 0;
+    clock = null;
+    stalls = 0;
+    moves = 0;
+    onState = null;
     playing = false;
     duration = 0;
     volume = 1;
@@ -155,87 +332,291 @@ export class Player {
     rate = 1;
     onAnchor = null;
     load(origin, sounds, duration) {
+        const same = this.playing && this.origin === origin;
+        this.duration = duration;
+        if (this.swap) {
+            window.clearTimeout(this.swap.timer);
+            this.swap = null;
+        }
+        if (same && JSON.stringify(this.sounds) === JSON.stringify(sounds))
+            return;
+        if (same && this.heardLine && timed(this.sounds) === timed(sounds)) {
+            const wait = this.swapped.at + this.swapped.every - performance.now();
+            if (wait <= 0)
+                this.retune(sounds);
+            else
+                this.swap = { sounds, timer: window.setTimeout(() => { this.swap = null; if (this.playing)
+                        this.load(origin, sounds, duration); }, wait) };
+            return;
+        }
+        if (this.origin !== origin) {
+            if (this.origin)
+                this.draft = null;
+            this.forgetSounds();
+        }
         this.origin = origin;
         this.sounds = sounds;
-        this.duration = duration;
+        this.planSounds();
         this.fetchSounds();
         if (this.playing)
             this.restart();
+    }
+    retune(sounds) {
+        const began = performance.now(), heard = this.heardLine;
+        const before = this.parts;
+        this.sounds = sounds;
+        this.planSounds();
+        this.fetchSounds();
+        this.warmed.clear();
+        if (!heard || before.length !== this.parts.length || before.some((p, i) => p.at !== this.parts[i].at || p.to !== this.parts[i].to || !p.bed !== !this.parts[i].bed)) {
+            if (this.playing)
+                this.restart();
+            return;
+        }
+        before.forEach((was, i) => {
+            const now = this.parts[i];
+            const same = JSON.stringify(was) === JSON.stringify(now);
+            const playing = this.live.filter((p) => p.part === was), voices = this.voices.filter((v) => v.sound === was);
+            if (same) {
+                for (const p of playing)
+                    p.part = now;
+                for (const v of voices)
+                    v.sound = now;
+                return;
+            }
+            for (const v of voices) {
+                this.dropVoice(v);
+                this.voice(now, heard);
+            }
+            if (!playing.length)
+                return;
+            const buffer = playing[playing.length - 1].source?.buffer ?? this.buffers.get(this.plans.get(now)?.key ?? '')?.decoded;
+            const next = buffer && buffer !== 'stream' ? this.schedule(buffer, now, heard, true) : null;
+            for (const p of playing)
+                if (next)
+                    this.fadeOut(p, next.when);
+                else
+                    p.part = now;
+        });
+        this.swapped = { at: performance.now(), every: Math.max(SWAP_EVERY, 3 * (performance.now() - began)) };
+    }
+    fadeOut(p, when) {
+        if (p.when >= when) {
+            this.drop(p);
+            return;
+        }
+        p.fading = true;
+        const g = p.gain.gain;
+        if (typeof g.cancelAndHoldAtTime === 'function')
+            g.cancelAndHoldAtTime(when);
+        else {
+            g.cancelScheduledValues(when);
+            g.setValueAtTime(g.value, when);
+        }
+        g.linearRampToValueAtTime(0, when + SWAP);
+        p.part = { ...p.part };
+        window.setTimeout(() => this.drop(p), Math.max(0, when + SWAP - this.context().currentTime) * 1000 + 50);
+    }
+    drop(p) {
+        const i = this.live.indexOf(p);
+        if (i < 0)
+            return;
+        this.live.splice(i, 1);
+        if (p.source) {
+            p.source.onended = null;
+            try {
+                p.source.stop();
+            }
+            catch { }
+        }
+        try {
+            p.gain.disconnect();
+        }
+        catch { }
+        this.dropChain(p.chain);
     }
     setVersions(versionOf) {
         this.versionOf = versionOf;
         if (this.fetchSounds() && this.playing)
             this.restart();
     }
-    fetchSounds() {
-        if (!this.origin)
-            return false;
-        const ctx = this.decoding();
-        let fetched = false;
-        const t = this.time();
-        for (const s of [...this.sounds].filter((x) => x.speed === 1).sort((a, b) => awayFrom(a, t) - awayFrom(b, t))) {
-            const version = this.versionOf(s.src);
-            const key = soundKey(s);
-            const had = this.buffers.get(key);
-            if (had && (had.version === version || had.version === undefined || version === undefined)) {
-                had.version ??= version;
-                continue;
-            }
-            const url = this.soundUrl(s);
-            const entry = { version, buffer: (async () => {
-                    const done = await this.slot(key);
-                    const got = await soundOf(url).finally(done);
-                    if (!(got instanceof ArrayBuffer))
-                        return got;
-                    try {
-                        return await ctx.decodeAudioData(got);
-                    }
-                    catch {
-                        const again = await this.slot(key);
-                        const copy = await soundOf(copyOf(url)).finally(again);
-                        return copy instanceof ArrayBuffer ? ctx.decodeAudioData(copy) : copy;
-                    }
-                })()
-                    .catch(() => null)
-                    .then((got) => { entry.decoded = got === 'stream' ? null : got; return got; }) };
-            this.buffers.set(key, entry);
-            fetched = true;
+    planSounds() {
+        this.plans.clear();
+        this.warmed.clear();
+        this.played = this.sounds.map((sound) => {
+            const made = asMade(sound);
+            if (made !== sound)
+                this.originals.set(made, sound);
+            return made;
+        });
+        this.parts = this.played.flatMap((s) => playbackParts(s, this.rate));
+        for (const s of this.parts) {
+            const plan = decodePlan(s, this.rate);
+            if (plan)
+                this.plans.set(s, plan);
         }
-        return fetched;
+    }
+    forgetSound(key, entry) {
+        entry.controller.abort();
+        if (entry.decoded !== undefined)
+            releaseSound(entry);
+        this.buffers.delete(key);
+    }
+    forgetSounds(keep) {
+        for (const [key, entry] of this.buffers)
+            if (!keep?.has(key))
+                this.forgetSound(key, entry);
+    }
+    fetchSounds(t = this.time()) {
+        if (this.closed || !this.origin)
+            return false;
+        const keep = new Set();
+        const due = new Map();
+        let changed = false;
+        for (const [s, plan] of this.plans) {
+            if (s.at > t + PREFETCH * this.rate || s.at + lengthOf(s) < t - BEHIND)
+                continue;
+            keep.add(plan.key);
+            const had = this.buffers.get(plan.key);
+            const version = this.versionOf(s.src);
+            if (had) {
+                if (had.version === version || had.version === undefined || version === undefined) {
+                    had.version ??= version;
+                    continue;
+                }
+                this.forgetSound(plan.key, had);
+                changed = true;
+            }
+            if (s.at + lengthOf(s) <= t - WARM)
+                continue;
+            const first = due.get(plan.key);
+            if (!first || awayFrom(s, t) < awayFrom(first, t)) {
+                if (first)
+                    due.delete(plan.key);
+                due.set(plan.key, s);
+            }
+        }
+        this.forgetSounds(keep);
+        for (const s of [...due.values()].sort((a, b) => awayFrom(a, t) - awayFrom(b, t))) {
+            const plan = this.plans.get(s);
+            const controller = new AbortController();
+            const reserve = (bytes) => {
+                if (controller.signal.aborted || pageSoundBytes - entry.bytes + bytes > PCM_BUDGET)
+                    return false;
+                pageSoundBytes += bytes - entry.bytes;
+                entry.bytes = bytes;
+                return true;
+            };
+            const entry = {
+                version: this.versionOf(s.src), controller, bytes: 0,
+                buffer: this.decode(s, plan, controller.signal, reserve).catch(() => 'stream')
+                    .then((got) => {
+                    const actual = got && got !== 'stream' ? got.length * got.numberOfChannels * Float32Array.BYTES_PER_ELEMENT : 0;
+                    if (!reserve(actual)) {
+                        releaseSound(entry);
+                        got = 'stream';
+                    }
+                    if (got && got !== 'stream' && plan.head !== undefined)
+                        this.heads.set(got, plan.head);
+                    entry.decoded = got;
+                    return got;
+                }),
+            };
+            this.buffers.set(plan.key, entry);
+        }
+        return changed;
+    }
+    async decode(s, plan, signal, reserve) {
+        const ctx = this.decoding();
+        const url = new URL(this.soundUrl(s));
+        if (plan.tempo)
+            url.searchParams.set('sound-tempo', plan.tempo);
+        if (plan.pitch)
+            url.searchParams.set('sound-pitch', plan.pitch);
+        const done = await this.slot(plan.tempo && !s.bed ? this.tempo : this.files, plan.key, signal);
+        try {
+            signal.throwIfAborted();
+            const got = await soundOf(url.href, signal, reserve, plan.tempo);
+            if (!(got instanceof ArrayBuffer))
+                return got;
+            signal.throwIfAborted();
+            try {
+                return await ctx.decodeAudioData(got);
+            }
+            catch (error) {
+                if (signal.aborted || plan.tempo)
+                    throw error;
+                const copy = await soundOf(copyOf(url.href), signal, reserve);
+                signal.throwIfAborted();
+                return copy instanceof ArrayBuffer ? await ctx.decodeAudioData(copy) : copy;
+            }
+        }
+        finally {
+            done();
+        }
+    }
+    cue(t) {
+        if (this.closed || !this.sounds.length)
+            return;
+        window.clearTimeout(this.pendingSeek);
+        this.context();
+        this.wake();
+        this.fetchSounds(t);
+        const waiting = new Set();
+        for (const [s, plan] of this.plans) {
+            if (s.at >= t + 0.75 * this.rate || s.at + lengthOf(s) <= t)
+                continue;
+            if (this.heard && !(s.clip && this.heard.has(s.clip)))
+                continue;
+            const entry = this.buffers.get(plan.key);
+            if (entry && entry.decoded === undefined)
+                waiting.add(entry.buffer);
+        }
+        if (!waiting.size)
+            return;
+        return new Promise((resolve) => {
+            const timer = window.setTimeout(resolve, CUE_MS);
+            void Promise.all(waiting).then(() => { window.clearTimeout(timer); resolve(); });
+        });
     }
     soundUrl(s) {
         const url = new URL(s.src, this.origin);
         url.searchParams.set('sound', String(s.stream && s.stream > 1 ? s.stream : 1));
         if (s.reverse)
             url.searchParams.set('sound-reverse', reverseBounds(s));
+        if (s.bent)
+            url.searchParams.set('sound-curve', s.bent);
         const version = this.versionOf(s.src);
         if (version !== undefined)
             url.searchParams.set('v', String(version));
         return url.href;
     }
-    slot(src) {
-        return new Promise((resolve) => {
-            const go = () => {
-                this.fetching += 1;
-                resolve(() => { this.fetching -= 1; this.next(); });
+    slot(queue, src, signal) {
+        return new Promise((resolve, reject) => {
+            const cancel = () => {
+                const i = queue.waiting.indexOf(item);
+                if (i >= 0)
+                    queue.waiting.splice(i, 1);
+                reject(signal.reason);
             };
-            if (this.fetching < FETCHES)
-                go();
-            else
-                this.queued.push({ src, go });
+            const item = { src, go: () => {
+                    signal.removeEventListener('abort', cancel);
+                    queue.free--;
+                    resolve(() => {
+                        queue.free++;
+                        if (!queue.waiting.length)
+                            return;
+                        const best = nextSoundFetch(this.parts, queue.waiting, this.time(), this.plans);
+                        queue.waiting.splice(best, 1)[0].go();
+                    });
+                } };
+            if (queue.free)
+                item.go();
+            else {
+                queue.waiting.push(item);
+                signal.addEventListener('abort', cancel, { once: true });
+            }
         });
-    }
-    next() {
-        if (!this.queued.length || this.fetching >= FETCHES)
-            return;
-        const t = this.time();
-        const away = (key) => Math.min(...this.sounds.filter((s) => soundKey(s) === key).map((s) => awayFrom(s, t)));
-        let best = 0;
-        for (let i = 1; i < this.queued.length; i++)
-            if (away(this.queued[i].src) < away(this.queued[best].src))
-                best = i;
-        const [pick] = this.queued.splice(best, 1);
-        pick.go();
     }
     decoding() {
         if (this.ctx)
@@ -253,7 +634,7 @@ export class Player {
     }
     context() {
         if (!this.ctx) {
-            this.ctx = new AudioContext({ latencyHint: 'interactive', sampleRate: RATE });
+            this.ctx = takeAudio();
             this.master = this.ctx.createGain();
             this.master.gain.value = this.muted ? 0 : this.volume;
             this.master.connect(this.ctx.destination);
@@ -274,8 +655,15 @@ export class Player {
             };
             this.analysers = [meter(0), meter(1)];
             const ctx = this.ctx;
-            ctx.addEventListener('statechange', () => { if (ctx.state === 'running' && this.playing && !this.heardLine)
-                this.join(); });
+            this.onState = () => {
+                if (!this.playing)
+                    return;
+                if (ctx.state !== 'running' && this.heardLine)
+                    this.restart();
+                else if (ctx.state === 'running' && !this.heardLine)
+                    this.join();
+            };
+            ctx.addEventListener('statechange', this.onState);
         }
         return this.ctx;
     }
@@ -284,9 +672,13 @@ export class Player {
             if (!ctx.audioWorklet)
                 return;
             const url = new URL('./player-worklet.mjs', import.meta.url).href;
-            await ctx.audioWorklet.addModule(url);
-            if (this.ctx !== ctx || !this.mix || !this.master)
+            let loaded = engineLoaded.get(ctx);
+            if (!loaded)
+                engineLoaded.set(ctx, loaded = ctx.audioWorklet.addModule(url));
+            await loaded;
+            if (this.ctx !== ctx || !this.mix || !this.master || !this.delivery)
                 return;
+            const delivery = this.delivery;
             const bus = new AudioWorkletNode(ctx, 'openfilm-bus', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [2], channelCount: 2,
                 channelCountMode: 'explicit', channelInterpretation: 'speakers', processorOptions: { gainDb: this.deliveryDb } });
             this.mix.disconnect();
@@ -296,6 +688,23 @@ export class Player {
             bus.connect(split);
             this.bus = bus;
             this.delivery = null;
+            bus.addEventListener('processorerror', () => {
+                if (this.bus !== bus || !this.mix || !this.master)
+                    return;
+                bus.disconnect();
+                this.mix.disconnect();
+                this.bus = null;
+                this.delivery = delivery;
+                delivery.gain.cancelScheduledValues(ctx.currentTime);
+                delivery.gain.value = 10 ** (this.deliveryDb / 20);
+                this.mix.connect(delivery);
+                fallback.connect(this.master);
+                fallback.connect(split);
+            }, { once: true });
+            for (const node of [...this.live, ...this.voices]) {
+                if (!node.chain && !node.fading)
+                    this.updateChain(node, this.envelope('part' in node ? node.part : node.sound));
+            }
         }
         catch {
         }
@@ -310,58 +719,106 @@ export class Player {
             return stamp.contextTime - late - stamp.performanceTime / 1000;
         return ctx.currentTime - late - (ctx.baseLatency || 0) - (ctx.outputLatency || 0) - performance.now() / 1000;
     }
-    warmBus(heard) {
+    warmBus(heard, history) {
         const ctx = this.ctx;
         if (!this.bus || !ctx)
             return;
-        const message = { start: Math.round(heard.at * ctx.sampleRate), warm: this.warmMix(heard.t, ctx.sampleRate) };
-        this.bus.port.postMessage(message, message.warm ? message.warm.map((c) => c.buffer) : []);
+        const message = { start: Math.round(heard.at * ctx.sampleRate), history };
+        this.bus.port.postMessage(message, history ? [history.l.buffer, history.r.buffer, history.peak.buffer, history.need.buffer] : []);
     }
     warmMix(t, rate) {
         const n = Math.round(Math.min(t, WARM) * rate);
         if (!n || this.rate !== 1)
             return null;
         const from = t - n / rate;
-        const l = new Float32Array(n), r = new Float32Array(n);
-        for (const s of this.sounds) {
-            const buffer = this.buffers.get(soundKey(s))?.decoded;
-            if (!buffer || s.speed !== 1 || s.chain?.length || (this.heard && !(s.clip && this.heard.has(s.clip))))
+        let mix = null;
+        let channels = null;
+        for (const [s, plan] of this.plans) {
+            if (s.at >= t || s.at + lengthOf(s) <= from || (this.heard && !(s.clip && this.heard.has(s.clip))))
                 continue;
-            const length = lengthOf(s);
-            const a = Math.max(0, Math.ceil((s.at - from) * rate)), b = Math.min(n, Math.ceil((s.at + length - from) * rate));
-            const left = buffer.getChannelData(0), right = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : left;
+            const buffer = this.buffers.get(plan.key)?.decoded;
+            if (!buffer || buffer === 'stream')
+                continue;
+            const envelope = this.envelope(s);
+            if (envelope.chain?.length)
+                continue;
+            const length = lengthOf(envelope);
+            const a = Math.max(0, Math.ceil((s.at - from) * rate));
+            const start = Math.max(0, Math.round(bufferTime(s, 1, from + a / rate, this.heads.get(buffer)) * rate));
+            const b = Math.min(n, Math.ceil((s.at + lengthOf(s) - from) * rate), a + buffer.length - start);
+            if (b <= a)
+                continue;
+            const [l, r] = mix ??= [new Float32Array(n), new Float32Array(n)];
+            const [left, right] = channels ??= [new Float32Array(n), new Float32Array(n)];
+            buffer.copyFromChannel(left, 0, start);
+            const other = buffer.numberOfChannels > 1 ? right : left;
+            if (buffer.numberOfChannels > 1)
+                buffer.copyFromChannel(right, 1, start);
             for (let i = a; i < b; i++) {
-                const u = from + i / rate - s.at;
-                const k = Math.round((s.from + u) * buffer.sampleRate);
-                if (k < 0 || k >= left.length)
-                    continue;
-                const g = s.volume * fadeAt(u, length, s.fade);
-                l[i] += left[k] * g;
-                r[i] += right[k] * g;
+                const u = from + i / rate - envelope.at;
+                const g = envelope.volume * fadeAt(u, length, envelope.fade) * (envelope.levels?.length ? levelAt(envelope.levels, u) : 1);
+                l[i] += left[i - a] * g;
+                r[i] += other[i - a] * g;
             }
         }
-        return [l, r];
+        return mix && limiterHistory(mix[0], mix[1], this.deliveryDb, rate);
     }
-    clipNode(s, startFilm, buffer) {
-        const ctx = this.ctx;
-        if (!s.chain?.length || !this.bus || !ctx)
-            return null;
-        let warm = null;
-        if (buffer && startFilm > s.at) {
-            const end = Math.round(fileTime(s, startFilm) * buffer.sampleRate);
-            const start = Math.max(0, end - Math.round(WARM * buffer.sampleRate), Math.round(s.from * buffer.sampleRate));
-            const part = (c) => buffer.getChannelData(Math.min(c, buffer.numberOfChannels - 1)).slice(start, end);
-            if (end > start)
-                warm = [part(0), part(1)];
+    framesOf(s, buffer) {
+        return { all: Math.round((lengthOf(s) / this.rate) * RATE), first: Math.round(bufferTime(s, this.rate, s.at, this.heads.get(buffer)) * RATE) };
+    }
+    warm(s, buffer, from) {
+        const { first } = this.framesOf(s, buffer);
+        let ready = this.warmed.get(s) ?? null;
+        this.warmed.delete(s);
+        if (ready && ready.given - ready.chain.latency > from)
+            ready = null;
+        if (!ready) {
+            const chain = this.envelope(s).chain;
+            const reach = reachOf({ ...s, chain }, this.rate, { from, had: first });
+            if (!reach)
+                return null;
+            ready = { chain: clipChain(chain, RATE, reach.at, reach.film), given: from - reach.before };
         }
-        const node = new AudioWorkletNode(ctx, 'openfilm-clip', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [2], channelCount: 2,
-            channelCountMode: 'explicit', channelInterpretation: 'speakers', processorOptions: { chain: s.chain, warm } });
+        const l = new Float32Array(WARM_BLOCK), r = new Float32Array(WARM_BLOCK);
+        for (const to = from + ready.chain.latency; ready.given < to;) {
+            const n = Math.min(WARM_BLOCK, to - ready.given);
+            const left = l.subarray(0, n), right = r.subarray(0, n);
+            left.fill(0);
+            right.fill(0);
+            const here = Math.min(n, buffer.length - first - ready.given);
+            if (here > 0) {
+                buffer.copyFromChannel(left.subarray(0, here), 0, first + ready.given);
+                buffer.copyFromChannel(right.subarray(0, here), Math.min(1, buffer.numberOfChannels - 1), first + ready.given);
+            }
+            ready.chain.process(left, right, left, right);
+            ready.given += n;
+        }
+        return ready;
+    }
+    warmChains(t) {
+        if (!this.bus)
+            return;
+        for (const [s, plan] of this.plans) {
+            if (!this.envelope(s).chain?.length || s.at >= t || s.at + lengthOf(s) <= t || (this.heard && !(s.clip && this.heard.has(s.clip))))
+                continue;
+            const buffer = this.buffers.get(plan.key)?.decoded;
+            if (!buffer || buffer === 'stream')
+                continue;
+            const ready = this.warm(s, buffer, Math.round(((t - s.at) / this.rate) * RATE));
+            if (ready)
+                this.warmed.set(s, ready);
+        }
+    }
+    clipNode(start) {
+        const node = new AudioWorkletNode(this.context(), 'openfilm-clip', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [2], channelCount: 2,
+            channelCountMode: 'explicit', channelInterpretation: 'speakers', processorOptions: start });
         this.chainNodes.push(node);
         return node;
     }
     dropChain(node) {
         if (!node)
             return;
+        node.port.onmessage = null;
         node.port.postMessage('end');
         try {
             node.disconnect();
@@ -370,6 +827,64 @@ export class Player {
         const i = this.chainNodes.indexOf(node);
         if (i >= 0)
             this.chainNodes.splice(i, 1);
+    }
+    envelope(part) {
+        const s = part.bed ?? part;
+        return audition(s, this.draft, this.originals.get(s));
+    }
+    updateChain(node, sound) {
+        if (node.chain) {
+            const clean = sound.chain?.find((step) => step.name === 'voice-clean');
+            node.chain.port.postMessage({ voiceClean: Number(clean?.amount ?? 0) });
+            return;
+        }
+        if (!this.bus || !node.source || !sound.chain?.length || !chainFor(sound))
+            return;
+        const start = Math.ceil(Math.max(this.context().currentTime, node.when) * RATE);
+        const chain = this.clipNode({ chain: null, steps: sound.chain, start, end: null, fadeIn: true });
+        node.source.disconnect(node.gain);
+        node.source.connect(chain).connect(node.gain);
+        node.chain = chain;
+    }
+    previewAudio(draft) {
+        const previous = this.draft;
+        this.draft = draft;
+        const ctx = this.ctx, heard = this.heardLine;
+        if (!ctx || !heard || previous === draft)
+            return;
+        const ctxAt = (filmT) => heard.at + (filmT - heard.t) / this.rate;
+        for (const node of [...this.live, ...this.voices]) {
+            const { gain, when } = node;
+            const sound = 'part' in node ? node.part : node.sound;
+            if (node.fading || !sound.clip)
+                continue;
+            const before = previous?.get(sound.clip), after = draft?.get(sound.clip);
+            if (before === after)
+                continue;
+            const levelsChanged = before?.volume !== after?.volume || !sameKeys(before?.volumeKeys, after?.volumeKeys);
+            const chainChanged = before?.voiceClean !== after?.voiceClean;
+            if (!chainChanged && !levelsChanged)
+                continue;
+            const next = this.envelope(sound);
+            if (chainChanged)
+                this.updateChain(node, next);
+            if (!levelsChanged)
+                continue;
+            const now = ctx.currentTime, end = ctxAt(sound.at + lengthOf(sound));
+            if (end <= now)
+                continue;
+            const live = when <= now;
+            const at = live ? Math.min(end, now + GAIN_RAMP) : when;
+            const from = Math.max(sound.at, heard.t + (at - heard.at) * this.rate);
+            const param = gain.gain;
+            const level = param.value;
+            param.cancelScheduledValues(now);
+            if (live)
+                param.setValueAtTime(level, now);
+            this.ramps(param, next, from, at, ctxAt, live, sound);
+            if ('el' in node)
+                param.setValueAtTime(0, end);
+        }
     }
     levels() {
         if (!this.analysers || !this.playing || !this.heardLine)
@@ -420,6 +935,8 @@ export class Player {
         if (next === this.rate)
             return;
         this.rate = next;
+        this.planSounds();
+        this.fetchSounds(t);
         if (this.playing)
             this.restart(t);
     }
@@ -432,19 +949,23 @@ export class Player {
         return this.playing ? { ...this.line } : null;
     }
     play(t = this.time()) {
+        window.clearTimeout(this.pendingSeek);
         this.stopNodes();
         if (t >= this.duration - 1e-3)
             t = 0;
         const go = ++this.starts;
         this.playing = true;
         const ctx = this.context();
+        const warm = this.bus && ctx.state === 'running' ? this.warmMix(t, ctx.sampleRate) : null;
+        if (ctx.state === 'running')
+            this.warmChains(t);
         const lead = ctx.state === 'running' ? this.measuredLead() : null;
         if (lead != null) {
             this.lead = easedLead(null, lead);
             const at = ctx.currentTime + LEAD;
             this.heardLine = { t, at };
             this.line = { t, at: (at - this.lead) * 1000, rate: this.rate };
-            this.warmBus(this.heardLine);
+            this.warmBus(this.heardLine, warm);
             this.startDue();
         }
         else {
@@ -465,6 +986,8 @@ export class Player {
         this.onAnchor?.(this.anchor());
     }
     join() {
+        const warm = this.bus && this.ctx ? this.warmMix(this.time(), this.ctx.sampleRate) : null;
+        this.warmChains(this.time());
         const lead = this.measuredLead();
         if (lead == null || !this.playing)
             return;
@@ -472,16 +995,22 @@ export class Player {
         const at = this.ctx.currentTime + LEAD;
         this.heardLine = { t: anchorTime(this.line, (at - this.lead) * 1000), at };
         this.started.clear();
-        this.warmBus(this.heardLine);
+        this.waiting.clear();
+        this.warmBus(this.heardLine, warm);
         this.startDue();
     }
     watch() {
         window.clearInterval(this.checks);
+        this.clock = null;
+        this.stalls = 0;
+        this.moves = 0;
         this.checks = window.setInterval(() => {
             if (!this.playing) {
                 window.clearInterval(this.checks);
                 return;
             }
+            if (this.soundStopped())
+                return;
             if (!this.heardLine)
                 return;
             const measured = this.measuredLead();
@@ -497,65 +1026,171 @@ export class Player {
             this.keepVoices();
         }, CHECK_MS);
     }
+    soundStopped() {
+        const ctx = this.ctx;
+        const page = performance.now();
+        const seen = this.clock;
+        this.clock = ctx && ctx.state === 'running' ? { audio: ctx.currentTime, page } : null;
+        if (!ctx || !seen || !this.clock) {
+            this.stalls = 0;
+            this.moves = 0;
+            return false;
+        }
+        const moves = soundClockMoves(this.clock.audio - seen.audio, page - seen.page);
+        this.stalls = moves ? 0 : this.stalls + 1;
+        this.moves = moves ? this.moves + 1 : 0;
+        if (this.heardLine && this.stalls >= STALLED) {
+            const t = this.time();
+            this.stopNodes();
+            this.heardLine = null;
+            this.line = { t, at: page, rate: this.rate };
+            this.onAnchor?.(this.anchor());
+            return true;
+        }
+        if (!this.heardLine && this.moves >= STALLED)
+            this.join();
+        return false;
+    }
     startDue() {
         const heard = this.heardLine;
         if (!heard || !this.ctx)
             return;
-        const now = anchorTime({ t: heard.t, at: heard.at * 1000, rate: this.rate }, (this.ctx.currentTime + LEAD) * 1000);
-        for (const i of soundsDue(this.sounds, now, now + AHEAD * this.rate, this.started, this.heard)) {
-            this.started.add(i);
-            const s = this.sounds[i];
-            if (!mediaPlays(s.speed * this.rate))
+        const now = anchorTime({ t: heard.t, at: heard.at * 1000, rate: this.rate }, this.ctx.currentTime * 1000);
+        this.fetchSounds(now);
+        for (const i of soundsDue(this.parts, now, now + AHEAD * this.rate, this.started, this.heard)) {
+            const s = this.parts[i];
+            if (!mediaPlays(s.speed * this.rate)) {
+                this.started.add(i);
                 continue;
-            if (s.speed !== 1 || stretchRate(s.speed, this.rate) != null) {
+            }
+            const plan = this.plans.get(s);
+            const entry = plan && this.buffers.get(plan.key);
+            if (entry && entry.decoded === undefined && s.at > now + this.rate) {
+                if (!this.waiting.has(i)) {
+                    this.waiting.add(i);
+                    void entry.buffer.then((buffer) => {
+                        if (this.heardLine !== heard || !this.waiting.delete(i))
+                            return;
+                        this.started.add(i);
+                        if (buffer === 'stream')
+                            this.voice(this.parts[i], heard);
+                        else if (buffer)
+                            this.schedule(buffer, this.parts[i], heard);
+                    });
+                }
+                continue;
+            }
+            this.waiting.delete(i);
+            this.started.add(i);
+            if (!entry || entry.decoded === 'stream') {
                 this.voice(s, heard);
                 continue;
             }
-            void this.buffers.get(soundKey(s))?.buffer.then((buffer) => {
-                if (!buffer || !this.playing || this.heardLine !== heard)
+            if (entry.decoded === null)
+                continue;
+            if (entry.decoded) {
+                this.schedule(entry.decoded, s, heard);
+                continue;
+            }
+            this.voice(s, heard);
+            void entry.buffer.then((buffer) => {
+                if (!this.playing || this.heardLine !== heard)
                     return;
-                if (buffer === 'stream')
-                    this.voice(s, heard);
+                const now = this.parts[i], early = this.voices.find((v) => v.sound === now);
+                if (buffer === 'stream') {
+                    if (!early)
+                        this.voice(now, heard);
+                    return;
+                }
+                if (!buffer) {
+                    if (early)
+                        this.dropVoice(early);
+                    return;
+                }
+                if (early)
+                    this.handOver(early, buffer, now, heard);
                 else
-                    this.schedule(buffer, s, heard);
+                    this.schedule(buffer, now, heard);
             });
         }
     }
-    schedule(buffer, s, heard) {
+    schedule(buffer, s, heard, over = false) {
         const ctx = this.context();
         const r = this.rate;
         const ctxAt = (filmT) => heard.at + (filmT - heard.t) / r;
         const end = s.at + lengthOf(s);
-        const soonest = ctx.currentTime + LEAD;
+        if (this.bus && this.envelope(s).chain?.length && !this.warmed.has(s)) {
+            const film = Math.max(s.at, heard.t + (Math.max(heard.at, ctx.currentTime + LEAD) - heard.at) * r);
+            const ready = film < end ? this.warm(s, buffer, Math.round(((film - s.at) / r) * RATE)) : null;
+            if (ready)
+                this.warmed.set(s, ready);
+        }
+        const now = ctx.currentTime;
+        const soonest = heard.at > now ? heard.at : now + LEAD;
         const startFilm = Math.max(s.at, heard.t + Math.max(0, soonest - heard.at) * r);
-        if (startFilm >= end)
-            return;
+        if (startFilm >= end) {
+            this.warmed.delete(s);
+            return null;
+        }
         const when = Math.max(soonest, ctxAt(startFilm));
+        const gain = this.fades(s, startFilm, when, ctxAt);
+        let out = gain;
+        if (over && when - now < 2 * LEAD) {
+            const up = ctx.createGain();
+            up.gain.setValueAtTime(0, when);
+            up.gain.linearRampToValueAtTime(1, when + SWAP);
+            out = gain.connect(up);
+        }
+        out.connect(this.mix ?? ctx.destination);
         const source = ctx.createBufferSource();
         source.buffer = buffer;
-        const gain = this.fades(s, startFilm, when, ctxAt);
-        const chain = this.clipNode(s, startFilm, buffer);
-        (chain ? source.connect(chain) : source).connect(gain).connect(this.mix ?? ctx.destination);
-        source.start(when, fileTime(s, startFilm), end - startFilm);
-        source.onended = () => {
-            const i = this.playingNodes.indexOf(source);
-            if (i >= 0)
-                this.playingNodes.splice(i, 1);
-            this.dropChain(chain);
-        };
-        this.playingNodes.push(source);
-    }
-    fades(s, startFilm, when, ctxAt) {
-        const gain = this.context().createGain();
-        if (s.fade) {
-            const [[, first], ...rest] = fadeSteps(startFilm - s.at, lengthOf(s), s.fade);
-            gain.gain.setValueAtTime(s.volume * first, when);
-            for (const [u, g] of rest)
-                gain.gain.linearRampToValueAtTime(s.volume * g, Math.max(when, ctxAt(s.at + u)));
+        const playing = { part: s, source, gain, chain: null, when };
+        this.live.push(playing);
+        if (this.warmed.has(s)) {
+            const { all, first } = this.framesOf(s, buffer);
+            const start = Math.ceil(when * RATE - 1e-3), from = Math.min(all, Math.max(0, Math.round(((startFilm - s.at) / r - when) * RATE + start)));
+            const ready = this.warm(s, buffer, from);
+            if (ready) {
+                playing.chain = this.clipNode({ chain: packChain(ready.chain), steps: this.envelope(s).chain ?? [], start, end: start + all - from });
+                playing.chain.port.onmessage = () => this.drop(playing);
+                playing.chain.connect(gain);
+                const rest = Math.min(all + ready.chain.latency, buffer.length - first) - ready.given;
+                if (rest > 0) {
+                    source.connect(playing.chain);
+                    source.start(start / RATE, (first + ready.given) / RATE, rest / RATE);
+                }
+                else
+                    playing.source = null;
+                return playing;
+            }
         }
-        else
-            gain.gain.value = s.volume;
+        source.connect(gain);
+        source.start(when, bufferTime(s, r, startFilm, this.heads.get(buffer)), (end - startFilm) / r);
+        source.onended = () => this.drop(playing);
+        return playing;
+    }
+    fades(sound, startFilm, when, ctxAt) {
+        const gain = this.context().createGain();
+        const s = this.envelope(sound), u = startFilm - s.at;
+        gain.gain.value = s.volume * fadeAt(u, lengthOf(s), s.fade) * (s.levels?.length ? levelAt(s.levels, u) : 1);
+        this.ramps(gain.gain, s, startFilm, when, ctxAt, false, sound);
         return gain;
+    }
+    ramps(param, s, startFilm, when, ctxAt, live, part) {
+        const [[, first], ...rest] = fadeSteps(startFilm - s.at, lengthOf(s), s.fade, s.levels);
+        if (live)
+            param.linearRampToValueAtTime(s.volume * first, when);
+        else
+            param.setValueAtTime(s.volume * first, when);
+        const end = part.at + lengthOf(part) - s.at;
+        for (const [u, g] of rest) {
+            if (part.bed && u > end) {
+                const last = fadeAt(end, lengthOf(s), s.fade) * (s.levels?.length ? levelAt(s.levels, end) : 1);
+                param.linearRampToValueAtTime(s.volume * last, Math.max(when, ctxAt(s.at + end)));
+                break;
+            }
+            param.linearRampToValueAtTime(s.volume * g, Math.max(when, ctxAt(s.at + u)));
+        }
     }
     voice(s, heard) {
         const ctx = this.context();
@@ -565,33 +1200,39 @@ export class Player {
         const soonest = ctx.currentTime + LEAD;
         const startFilm = Math.max(s.at, heard.t + Math.max(0, soonest - heard.at) * r);
         if (startFilm >= end)
-            return;
+            return null;
         const when = Math.max(soonest, ctxAt(startFilm));
+        const envelope = this.envelope(s);
+        const steps = this.bus ? chainFor(envelope) : null;
+        const ahead = steps ? (steps.latency / RATE) * r : 0;
+        const early = Math.min(ahead / r, Math.max(0, when - soonest));
         const el = new Audio();
         el.crossOrigin = 'anonymous';
         el.preload = 'auto';
-        el.preservesPitch = true;
+        el.preservesPitch = !retuned(s);
         el.src = this.soundUrl(s);
         el.defaultPlaybackRate = el.playbackRate = stretchRate(s.speed, r) ?? 1;
-        el.currentTime = fileTime(s, startFilm);
+        el.currentTime = fileTime(s, startFilm + ahead - early * r);
         const source = ctx.createMediaElementSource(el);
         const gain = this.fades(s, startFilm, when, ctxAt);
-        const chain = this.clipNode(s, startFilm, null);
+        gain.gain.setValueAtTime(0, ctxAt(end));
+        const chain = steps ? this.clipNode({ chain: null, steps: envelope.chain ?? [], start: null, end: null }) : null;
         (chain ? source.connect(chain) : source).connect(gain).connect(this.mix ?? ctx.destination);
-        const voice = { el, source, gain, chain, sound: s, settled: 0, timer: 0 };
+        const voice = { el, source, gain, chain, sound: s, ahead, when, settled: 0, timer: 0 };
         const start = () => {
             if (!this.voices.includes(voice) || voice.ready !== start)
                 return;
             el.removeEventListener('loadeddata', start);
             el.removeEventListener('canplay', start);
             voice.ready = undefined;
-            const now = joinAt(s, heard, ctx.currentTime, r, startFilm);
+            const now = joinAt(s, heard, ctx.currentTime + early, r, startFilm);
             if (now == null) {
                 this.dropVoice(voice);
                 return;
             }
-            if (Math.abs(el.currentTime - fileTime(s, now)) > DRIFT)
-                el.currentTime = fileTime(s, now);
+            const want = fileTime(s, now + ahead - early * r);
+            if (Math.abs(el.currentTime - want) > DRIFT)
+                el.currentTime = want;
             el.playbackRate = stretchRate(s.speed, this.rate) ?? 1;
             void el.play().catch(() => { });
         };
@@ -605,8 +1246,33 @@ export class Player {
             }
             el.addEventListener('loadeddata', start);
             el.addEventListener('canplay', start);
-        }, Math.max(0, (when - ctx.currentTime) * 1000));
+        }, Math.max(0, (when - early - ctx.currentTime) * 1000));
         this.voices.push(voice);
+        return voice;
+    }
+    handOver(v, buffer, s, heard) {
+        const ctx = this.ctx;
+        const heardNow = Boolean(ctx) && this.voices.includes(v) && !v.el.paused;
+        if (!heardNow) {
+            if (this.voices.includes(v))
+                this.dropVoice(v);
+            this.schedule(buffer, s, heard);
+            return;
+        }
+        this.schedule(buffer, s, heard);
+        const when = ctx.currentTime + LEAD;
+        const g = v.gain.gain;
+        v.fading = true;
+        if (typeof g.cancelAndHoldAtTime === 'function')
+            g.cancelAndHoldAtTime(when);
+        else {
+            g.cancelScheduledValues(when);
+            g.setValueAtTime(g.value, when);
+        }
+        g.linearRampToValueAtTime(0, when + HANDOVER);
+        window.clearTimeout(v.timer);
+        v.timer = window.setTimeout(() => { if (this.voices.includes(v))
+            this.dropVoice(v); }, (when + HANDOVER - ctx.currentTime) * 1000 + 50);
     }
     keepVoices() {
         const heard = this.heardLine;
@@ -623,7 +1289,7 @@ export class Player {
             }
             if (film < s.at || v.el.paused || v.el.seeking || v.el.readyState < 2 || now - v.settled < SETTLE_MS)
                 continue;
-            const want = fileTime(s, film);
+            const want = fileTime(s, film + v.ahead);
             if (Math.abs(v.el.currentTime - want) > DRIFT) {
                 v.el.currentTime = want;
                 v.settled = now;
@@ -662,28 +1328,55 @@ export class Player {
         const clamped = Math.max(0, Math.min(t, this.duration));
         if (this.playing)
             this.play(clamped);
-        else
+        else {
             this.pausedT = clamped;
+            window.clearTimeout(this.pendingSeek);
+            this.pendingSeek = window.setTimeout(() => this.fetchSounds(), SEEK_MS);
+        }
     }
     stopNodes() {
-        for (const node of this.playingNodes) {
-            try {
-                node.onended = null;
-                node.stop();
-            }
-            catch { }
-        }
-        this.playingNodes = [];
+        for (const p of [...this.live])
+            this.drop(p);
         for (const node of [...this.chainNodes])
             this.dropChain(node);
         for (const v of [...this.voices])
             this.dropVoice(v);
         this.started.clear();
+        this.waiting.clear();
+        this.warmed.clear();
+        if (this.swap) {
+            window.clearTimeout(this.swap.timer);
+            const { sounds } = this.swap;
+            this.swap = null;
+            this.sounds = sounds;
+            this.planSounds();
+        }
     }
     close() {
         this.closed = true;
+        window.clearTimeout(this.pendingSeek);
+        this.forgetSounds();
+        this.plans.clear();
         this.pause();
-        void this.ctx?.close();
+        this.origin = '';
+        this.sounds = [];
+        this.played = [];
+        this.parts = [];
+        this.draft = null;
+        const ctx = this.ctx;
+        if (ctx) {
+            if (this.onState)
+                ctx.removeEventListener('statechange', this.onState);
+            this.bus?.port.postMessage({ end: true });
+            for (const node of [this.master, this.bus, this.mix, this.delivery]) {
+                try {
+                    node?.disconnect();
+                }
+                catch { }
+            }
+            giveAudio(ctx);
+        }
+        this.onState = null;
         this.ctx = null;
         this.decoder = null;
         this.master = null;

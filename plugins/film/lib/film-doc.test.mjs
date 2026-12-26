@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { clipFade, clipIdFor, clipKind, clipSpan, fadeGain, filmHtml, kindOf, lutsOf, parseFilm, pictureRect, readFilm, readFilmFile, soundOnly, soundRole, sourceAt, srcHref } from './film-doc.mjs';
+import { clipTag, clipEnd, clipFade, clipIdFor, clipKind, clipLevels, clipSpan, clipVolumeKeys, eased, fadeGain, filmHtml, flipOf, flipWays, kindOf, levelAt, lutsOf, parseFilm, pictureRect, readFilm, readFilmFile, soundOnly, soundRole, sourceAt, srcHref, stageFill } from './film-doc.mjs';
 
 const film = (clip) => ({ stage: { w: 1920, h: 1080 }, tracks: [{ clips: [clip] }] });
 const problems = (value) => readFilm(value).problems.join('\n');
@@ -250,9 +250,10 @@ test('a valid edit comes back with its fields in their written order', () => {
   assert.equal(clip.id, 'a');
 });
 
-test('a page has no sound and no speed: its clip takes neither, a video or a sound clip does', () => {
+test('a page has no sound, but a speed: its clip takes no volume; a speed as a video or a sound clip does', () => {
   assert.match(problems(film({ src: 'scenes/a.html', volume: 0.5 })), /"scenes\/a.html": unrecognised field: volume/);
-  assert.match(problems(film({ src: 'scenes/a.html', speed: 2 })), /unrecognised field: speed/);
+  assert.equal(problems(film({ src: 'scenes/a.html', speed: 2 })), '');
+  assert.match(problems(film({ src: 'scenes/a.html', speed: 200 })), /speed has to be a number from 0.1 to 100/);
   assert.equal(problems(film({ src: 'a.mp4', volume: 0.5 })), '');
   assert.equal(problems(film({ src: 'c.mp3', volume: 0.5, speed: 2 })), '');
   assert.match(problems(film({ src: 'c.mp3', class: 'x' })), /unrecognised field: class/, 'a sound has no look');
@@ -282,6 +283,29 @@ test('a place (its box) is checked', () => {
   assert.equal(problems(film({ src: 'a.mp4', box: { x: -20, y: 30.5, h: 200, r: -15 } })), '');
 });
 
+test('caption paths round trip URL metacharacters exactly once, like clip paths', () => {
+  for (const src of ['captions/cut #1.vtt', '100%? yes.vtt', 'literal%23.vtt', 'https://example.org/a.vtt?v=1']) {
+    const text = filmHtml({ tracks: [{ clips: [], captions: { kind: 'captions', src } }] });
+    const { doc, problems } = readFilmFile(text);
+    assert.deepEqual(problems, []);
+    assert.equal(doc.tracks[0].captions.src, src);
+  }
+});
+
+test('clipSpan identifies a trim past the measured file end beyond the supported 50 ms allowance', () => {
+  for (const src of ['a.mp4', 'b.wav']) {
+    const clip = { id: 'cut$&', src };
+    for (const time of [[0, 1.051], [1.5]]) {
+      assert.throws(() => clipSpan({ ...clip, time }, 1), { filmTrimPastEndClip: clip.id });
+    }
+    assert.equal(clipSpan({ ...clip, time: [0, 1.001] }, 1).to, 1.001);
+    assert.equal(clipSpan({ ...clip, time: [0, 2] }, undefined).to, 2);
+    assert.throws(() => clipSpan({ ...clip, time: [0.75, 0.5] }, 1), (error) => !('filmTrimPastEndClip' in error));
+    assert.throws(() => clipSpan({ ...clip, time: [2] }, undefined), (error) => !('filmTrimPastEndClip' in error));
+  }
+  assert.equal(clipSpan({ id: 'page', src: 'card.html', time: [0, 2] }, 1).to, 2);
+});
+
 test('clipSpan: trims, speed, stills and pages', () => {
   assert.deepEqual(clipSpan({ src: 'a.mp4', time: [2, 8], speed: 2 }, 10), { from: 2, to: 8, speed: 2, length: 3 });
   assert.deepEqual(clipSpan({ src: 'a.mp4' }, 10), { from: 0, to: 10, speed: 1, length: 10 });
@@ -289,9 +313,9 @@ test('clipSpan: trims, speed, stills and pages', () => {
   assert.throws(() => clipSpan({ src: 'a.png', time: [4] }, undefined, 'w'), /a still has no length of its own/);
   assert.throws(() => clipSpan({ src: 'a.mp4', time: [2, 12] }, 10, 'w'), /#t=2,12 ends past the file's length of 10 s/);
   /* a trim to the end, written to the millisecond (65 frames at 30 fps): the file's end, not past it */
-  assert.deepEqual(clipSpan({ src: 'a.mp4', time: [0, 2.167] }, 65 / 30), { from: 0, to: 2.167, speed: 1, length: 2.167 });
+  assert.deepEqual(clipSpan({ src: 'a.mp4', time: [0, 2.167] }, 65 / 30), { from: 0, to: 2.167, speed: 1, length: 2.167, lastSeek: 65 / 30 - 0.0021 });
   assert.equal(clipSpan({ src: 'a.mp4', time: [2.167, 2.167] }, 65 / 30).length, 0);
-  assert.throws(() => clipSpan({ src: 'a.mp4', time: [0, 2.168] }, 65 / 30, 'w'), /#t=0,2.168 ends past the file's length/);
+  assert.equal(clipSpan({ src: 'a.mp4', time: [0, 2.168] }, 65 / 30).lastSeek, 65 / 30 - 0.0021);
   /* a length the timeline reads as 8.063 (whole milliseconds, rounded down), its end written 8.064: 0.8 ms past, the file's end */
   assert.equal(clipSpan({ src: 'a.mp4', time: [0, 8.064] }, 8.0632).to, 8.064);
   assert.equal(clipSpan({ src: 'a.mp4', time: [0, 8.064] }, 8.063991).to, 8.064);
@@ -299,13 +323,48 @@ test('clipSpan: trims, speed, stills and pages', () => {
   assert.deepEqual(clipSpan({ src: 'p.html', time: [1, 5] }, undefined), { from: 1, to: 5, speed: 1, length: 4 });
   assert.throws(() => clipSpan({ src: 'p.html', time: [1] }, undefined, 'clip "p" (p.html)'), /clip "p" \(p\.html\): this page has no duration, so it has no end of its own/);
   assert.deepEqual(clipSpan({ src: 'p.html' }, 6), { from: 0, to: 6, speed: 1, length: 6 });
-  /* a page may run past its end (it holds its last frame), and ignores speed */
-  assert.deepEqual(clipSpan({ src: 'p.html', time: [0, 9], speed: 2 }, 6), { from: 0, to: 9, speed: 1, length: 9 });
+  /* a page may run past its end (it holds its last frame) */
   assert.equal(sourceAt({ from: 0, to: 9, speed: 1, length: 9 }, 8, { src: 'p.html' }, 6), 6 - 1e-3);
+  /* at a speed, its seconds asked for that much faster: 2 s of the film are 4 of the page, from its in point */
+  assert.deepEqual(clipSpan({ src: 'p.html', time: [1, 9], speed: 2 }, 6), { from: 1, to: 9, speed: 2, length: 4 });
+  assert.equal(sourceAt({ from: 1, to: 9, speed: 2, length: 4 }, 1.5, { src: 'p.html' }, 6), 4);
+  assert.equal(sourceAt({ from: 1, to: 9, speed: 2, length: 4 }, 3.5, { src: 'p.html' }, 6), 6 - 1e-3, 'past its end it holds');
+  /* or goes round, when its clip says so: from its start again at its end, as often as the clip is long */
+  const round = (/** @type {number} */ at, span = { from: 0, to: 20, speed: 1, length: 20 }) => sourceAt(span, at, { src: 'p.html', attrs: { 'data-openfilm-loop': '' } }, 6);
+  assert.deepEqual([0, 5.5, 6, 7.5, 12, 19].map((at) => round(at)), [0, 5.5, 0, 1.5, 0, 1]);
+  assert.equal(round(6 - 1e-9), 0, 'a sum a hair short of the end is the end');
+  assert.equal(round(5.9995), 6 - 1e-3, 'its last millisecond is its last frame');
+  assert.equal(round(3, { from: 1, to: 21, speed: 2, length: 10 }), 1, 'at a speed, from its in point');
+  assert.equal(sourceAt({ from: 0, to: 9, speed: 1, length: 9 }, 8, { src: 'p.html', attrs: { 'data-openfilm-loop': '' } }, undefined), 8, 'a page without an end has none to go round at');
+  assert.deepEqual(clipSpan({ src: 'parts/a/film.html', speed: 0.5 }, 3), { from: 0, to: 3, speed: 0.5, length: 6 }, 'a film in the film');
+  /* a still has none */
+  assert.deepEqual(clipSpan({ src: 'a.png', time: [0, 4], speed: 2 }, undefined), { from: 0, to: 4, speed: 1, length: 4 });
   assert.equal(sourceAt({ from: 2, to: 8, speed: 2, length: 3 }, 1.5, { src: 'a.mp4' }), 5);
   assert.deepEqual(['s/a.html', 'a.mp4', 'b.png', 'c.mp3', 'x.txt'].map(clipKind), ['page', 'video', 'still', 'sound', null]);
   /* Voice Memos' QuickTime Audio (iOS 26) and Core Audio's CAF are sounds too */
   assert.deepEqual(['memo.qta', 'take.caf', 'say.aifc'].map(clipKind), ['sound', 'sound', 'sound']);
+});
+
+test('a small difference between the edit and playable duration holds the last frame without moving the cut', () => {
+  const native = 73.955011;
+  const video = { id: 'episode-1', src: 'episode.mp4', time: [0, 73.967] };
+  const span = clipSpan(video, native);
+  assert.equal(span.length, 73.967);
+  assert.equal(span.lastSeek, native - 0.0021);
+  assert.equal(sourceAt(span, 50, video), 50);
+  assert.ok(sourceAt(span, 73.966, video) < native);
+  assert.ok(sourceAt(span, 0, { ...video, reverse: true }) < native);
+  const slow = clipSpan({ ...video, time: [73.94, 73.967], speed: 0.1 }, native);
+  assert.ok(Math.abs(slow.length - 0.27) < 1e-9);
+  assert.ok(sourceAt(slow, 0.26, video) >= slow.from && sourceAt(slow, 0.26, video) < native);
+  assert.deepEqual(video.time, [0, 73.967]);
+  for (const src of ['a.mp4', 'a.wav']) {
+    assert.equal(clipSpan({ src, time: [0, 1.05] }, 1).length, 1.05);
+    assert.throws(() => clipSpan({ src, time: [0, 1.051] }, 1), /ends past/);
+    assert.throws(() => clipSpan({ src, time: [1, 1.01] }, 1), /starts past/);
+    assert.throws(() => clipSpan({ src, time: [1.001, 1.01] }, 1), /starts past/);
+    assert.throws(() => clipSpan({ src, time: [1.1] }, 1), /starts past/);
+  }
 });
 
 test('pictureRect: a video or still is its box; a page is fitted whole inside its box, centered', () => {
@@ -357,7 +416,10 @@ test('fades are checked: seconds 0 or more, one entry of the clip\'s own, in + o
   assert.equal(v([{ fade: [0, 0] }]), '');
   assert.match(v([{ fade: [-1, 0] }]), /fade has to be \[in, out\]: seconds, 0 or more/);
   assert.match(v([{ fade: [1] }]), /fade has to be \[in, out\]/);
-  assert.match(v([{ fade: [1, 0], style: { opacity: 0.5 } }]), /holds fade only: unrecognised field: style/);
+  assert.match(v([{ fade: [1, 0], style: { opacity: 0.5 } }]), /holds fade, volume, audio, voiceClean and audioRepair only: unrecognised field: style/);
+  assert.equal(v([{ voiceClean: 0.35, fade: [0, 1], volume: [[0, 0.8]] }]), '');
+  for (const voiceClean of [-1, 1.2, '0.4', null]) assert.match(v([{ voiceClean }]), /voiceClean must be a number/);
+  assert.match(problems(film({ src: 'p.html', time: [0, 3], overrides: [{ at: '#t', voiceClean: 0.5 }] })), /unrecognised field: voiceClean/);
   assert.match(v([{ fade: [1.5, 1] }]), /fade \[1\.5, 1\] is longer than the clip \(2 s\)/);
   /* the length is on the film: at speed 2 a clip of 2 source seconds lasts 1 */
   assert.match(v([{ fade: [0.6, 0.6] }], { speed: 2 }), /longer than the clip \(1 s\)/);
@@ -387,6 +449,119 @@ test('fadeGain: a straight ramp in and out, fitted to the clip when longer than 
   assert.equal(fadeGain(1, 2, [3, 3]), 1);
 });
 
+test('volume over time: a video\'s or a sound\'s own entry holds its points, to the millisecond and the ten-thousandth, written back alike', () => {
+  const text = page([[
+    `<audio id="bed" src="bed.mp3#t=2,12" overrides='[{"fade":[0.5,1],"volume":[[3,1],[4.0004,0.25],[8,0.123456],[9,1]]}]'></audio>`,
+    `<video id="v" src="a.mp4#t=0,4" overrides='[{"volume":[[1,0]]}]'></video>`,
+  ]]);
+  const { doc, value, problems: found } = readFilmFile(text);
+  assert.deepEqual(found, []);
+  const [bed, v] = doc.tracks[0].clips;
+  assert.deepEqual(bed.overrides, [{ fade: [0.5, 1], volume: [[3, 1], [4, 0.25], [8, 0.1235], [9, 1]] }]);
+  assert.deepEqual(clipVolumeKeys(bed), [[3, 1], [4, 0.25], [8, 0.1235], [9, 1]]);
+  assert.deepEqual(clipFade(bed), [0.5, 1], 'its fades are read as before');
+  assert.deepEqual(clipVolumeKeys(v), [[1, 0]], 'a video without fades: its points alone');
+  assert.equal(clipFade(v), null);
+  assert.equal(clipVolumeKeys({ src: 'a.mp4' }), null);
+  /* unchanged, the same text */
+  assert.equal(filmHtml(value, text), text);
+});
+
+test('volume points are checked: [second, level] pairs in order of time, levels 0 or more; a still or a page has none', () => {
+  const s = (volume) => problems(film({ src: 'b.mp3', time: [0, 10], overrides: [{ volume }] }));
+  assert.equal(s([[0, 1], [2, 0.5]]), '');
+  assert.equal(s([[20, 2]]), '', 'a point past the part it plays is kept: the line through its edges is its');
+  assert.match(s([[2, 1], [1, 0.5]]), /volume's points go in order of time, each later than the one before \(2 s, then 1 s\)/);
+  assert.match(s([[1, 1], [1, 0.5]]), /each later than the one before/);
+  assert.match(s([[1, -0.5]]), /volume is its level over its time/);
+  assert.match(s([[1]]), /volume is its level over its time/);
+  assert.match(s([]), /from 1 to 1000 points/);
+  assert.match(s(Array.from({ length: 1001 }, (_, i) => [i, 1])), /from 1 to 1000 points/);
+  assert.match(problems(film({ src: 'c.png', time: [0, 2], overrides: [{ volume: [[0, 1]] }] })), /holds fade only: unrecognised field: volume/);
+  assert.match(problems(film({ src: 'p.html', time: [0, 2], overrides: [{ volume: [[0, 1]] }] })), /holds fade only/);
+  assert.match(problems(film({ src: 'a.mp4', time: [0, 2], overrides: [{}] })), /holds its fades, \{ "fade": \[in, out\] \}, its volume over its time/);
+});
+
+test('clipLevels: a clip\'s points at seconds into it on the film, from its file\'s seconds, at its speed, backwards when reversed', () => {
+  const overrides = [{ volume: [[3, 1], [4, 0.25], [9, 1]] }];
+  assert.deepEqual(clipLevels({ overrides }, { from: 2, to: 12, speed: 1 }), [[1, 1], [2, 0.25], [7, 1]]);
+  /* twice as fast: a second of the file is half a second on the film */
+  assert.deepEqual(clipLevels({ overrides }, { from: 2, to: 12, speed: 2 }), [[0.5, 1], [1, 0.25], [3.5, 1]]);
+  /* reversed: its file's end first */
+  assert.deepEqual(clipLevels({ overrides, reverse: true }, { from: 2, to: 12, speed: 1 }), [[3, 1], [8, 0.25], [9, 1]]);
+  assert.equal(clipLevels({}, { from: 0, to: 1, speed: 1 }), null);
+});
+
+test('levelAt: the first point\'s level before it, the last one\'s after it, its cube root straight between two', () => {
+  const line = [[1, 1], [2, 0.125], [4, 0.125]];
+  assert.equal(levelAt(line, 0), 1);
+  assert.equal(levelAt(line, 1), 1);
+  /* half way from 1 to 1/8: the cube roots 1 and 1/2 meet at 3/4, a level of 27/64 */
+  assert.equal(levelAt(line, 1.5), 27 / 64);
+  assert.equal(levelAt(line, 3), 0.125);
+  assert.equal(levelAt(line, 9), 0.125);
+  /* down to silence: smooth, an eighth of the way at half way */
+  assert.equal(levelAt([[0, 1], [1, 0]], 0.5), 0.125);
+  assert.equal(levelAt([], 3), 1);
+  assert.equal(levelAt(null, 3), 1);
+});
+
+test('volume points may name the curve of their stretch to the next: kept as a third, written back alike, linear\'s name dropped', () => {
+  const text = page([[
+    `<audio id="bed" src="bed.mp3#t=0,12" overrides='[{"volume":[[1,1,"ease-in"],[2.0004,0.25,"ease-in-out"],[4,0.5,"linear"],[6,1,"ease-out"]]}]'></audio>`,
+  ]]);
+  const { doc, value, problems: found } = readFilmFile(text);
+  assert.deepEqual(found, []);
+  const [bed] = doc.tracks[0].clips;
+  assert.deepEqual(clipVolumeKeys(bed), [[1, 1, 'ease-in'], [2, 0.25, 'ease-in-out'], [4, 0.5], [6, 1, 'ease-out']]);
+  assert.equal(filmHtml(value, text), text, 'unchanged, the same text');
+  /* a curve set: written as the third of its point */
+  value.tracks[0].clips[0].overrides = [{ volume: [[1, 1], [2, 0.25, 'ease-out'], [6, 1]] }];
+  const written = filmHtml(value, text);
+  assert.match(written, /"volume":\[\[1,1\],\[2,0\.25,"ease-out"\],\[6,1\]\]/);
+  assert.deepEqual(clipVolumeKeys(readFilmFile(written).doc.tracks[0].clips[0]), [[1, 1], [2, 0.25, 'ease-out'], [6, 1]]);
+});
+
+test('a volume point\'s curve is checked: one of ease-in, ease-out, ease-in-out (or linear), as its third', () => {
+  const s = (volume) => problems(film({ src: 'b.mp3', time: [0, 10], overrides: [{ volume }] }));
+  assert.equal(s([[0, 1, 'ease-in'], [2, 0.5, 'ease-out'], [3, 1, 'ease-in-out'], [4, 1, 'linear']]), '');
+  assert.match(s([[0, 1, 'hold'], [2, 0.5]]), /a point may name the curve to the next as a third: "ease-in", "ease-out", "ease-in-out" \(none: linear\)/);
+  assert.match(s([[0, 1, 'cubic-bezier(0.1, 0.7, 1, 0.1)'], [2, 0.5]]), /the curve to the next/);
+  assert.match(s([[0, 1, 2], [2, 0.5]]), /volume is its level over its time/);
+  assert.match(s([[0, 1, 'ease-in', 'x'], [2, 0.5]]), /volume is its level over its time/);
+  assert.equal(clipVolumeKeys({ overrides: [{ volume: [[0, 1, 'hold']] }] }), null, 'a curve it does not know: no points read');
+});
+
+test('levelAt: a stretch with a curve goes its cube root from one level to the next as that easing goes', () => {
+  const half = (ease) => levelAt([[0, 1, ease], [1, 0.125]], 0.5);
+  /* linear: 27/64, as before */
+  assert.equal(half(undefined), 27 / 64);
+  assert.equal(half('linear'), 27 / 64);
+  /* ease-in starts slow (louder half way), ease-out ends slow (quieter), ease-in-out is half way at half way */
+  const cube = (k) => (1 - 0.5 * k) ** 3;
+  assert.ok(Math.abs(half('ease-in') - cube(eased('ease-in', 0.5))) < 1e-12);
+  assert.ok(half('ease-in') > 27 / 64 && half('ease-out') < 27 / 64, `${half('ease-in')} ${half('ease-out')}`);
+  assert.ok(Math.abs(half('ease-in-out') - 27 / 64) < 1e-9);
+  /* the ends are the points' own; a curve on a last point says nothing */
+  for (const ease of ['ease-in', 'ease-out', 'ease-in-out']) {
+    assert.equal(levelAt([[0, 1, ease], [1, 0.125]], 0), 1);
+    assert.equal(levelAt([[0, 1, ease], [1, 0.125]], 1), 0.125);
+    assert.equal(levelAt([[0, 1], [1, 0.125, ease]], 3), 0.125);
+  }
+  /* the curve belongs to the stretch after its point only */
+  assert.equal(levelAt([[0, 1], [1, 0.125, 'ease-in'], [2, 1]], 0.5), 27 / 64);
+});
+
+test('clipLevels: each point\'s curve goes with it; reversed, each stretch is heard backwards, its curve the one of the stretch it plays, turned', () => {
+  const overrides = [{ volume: [[3, 1, 'ease-in'], [4, 0.25, 'ease-in-out'], [6, 0.5, 'ease-out'], [9, 1]] }];
+  assert.deepEqual(clipLevels({ overrides }, { from: 2, to: 12, speed: 2 }), [[0.5, 1, 'ease-in'], [1, 0.25, 'ease-in-out'], [2, 0.5, 'ease-out'], [3.5, 1]]);
+  const back = clipLevels({ overrides, reverse: true }, { from: 2, to: 12, speed: 1 });
+  assert.deepEqual(back, [[3, 1, 'ease-in'], [6, 0.5, 'ease-in-out'], [8, 0.25, 'ease-out'], [9, 1]]);
+  /* heard backwards: the level at a moment of the film is the file's at the second it plays */
+  const file = clipVolumeKeys({ overrides });
+  for (const t of [3.4, 4.5, 7, 8.3, 8.9]) assert.ok(Math.abs(levelAt(back, t) - levelAt(file, 12 - t)) < 1e-6, `at ${t}`);
+});
+
 test('a page\'s size is the px it is laid out at: read from size="WxH", written back as it was, a page\'s alone', () => {
   const text = page([['<iframe id="title" src="title.html#t=0,3" size="1920x1080" style="left: 0px; top: 416px; width: 1080px; height: 608px"></iframe>']]);
   const { doc, value, problems: found } = readFilmFile(text);
@@ -398,7 +573,8 @@ test('a page\'s size is the px it is laid out at: read from size="WxH", written 
   assert.match(said(page([['<iframe src="t.html#t=0,3" size="wide"></iframe>']])), /size="1920x1080"/);
   assert.match(said(page([['<video src="a.mp4" size="1920x1080"></video>']])), /a file has its own size/);
   assert.match(problems(film({ src: 't.html', id: 't', time: [0, 3], size: { w: 0, h: 1080 } })), /size is the px/);
-  assert.match(problems(film({ src: 't.html', id: 't', time: [0, 3], size: { w: 9000, h: 1080 } })), /up to 8192/);
+  assert.match(problems(film({ src: 't.html', id: 't', time: [0, 3], size: { w: 17000, h: 1080 } })), /up to 16384/);
+  assert.equal(problems(film({ src: 't.html', id: 't', time: [0, 3], size: { w: 10800, h: 1080 } })), '', 'a wall of screens (#723)');
 });
 
 test('soundRole: the nearest folder named for a role decides, then the name, else a voice', () => {
@@ -410,6 +586,9 @@ test('soundRole: the nearest folder named for a role decides, then the name, els
   assert.equal(soundRole('assets/audio/whoosh.wav'), 'sfx');
   assert.equal(soundRole('assets/audio/bed.mp3'), 'music');
   assert.equal(soundRole('assets/audio/pop.wav'), 'voice');
+  /* one of the Library's says what it is, whatever the rest of its name says */
+  assert.equal(soundRole('assets/community-music-morning-v1-1a2b.mp3'), 'music');
+  assert.equal(soundRole('assets/community-sound-music-box-v1-1a2b.mp3'), 'sfx');
   assert.equal(soundRole('assets/effective/line.wav'), 'voice');
 });
 
@@ -504,4 +683,103 @@ test('#track= is a sound\'s: a video\'s own sound is its file\'s first, and a tr
   assert.match(problems(film({ src: 'a.mp4', sound: true, stream: 1.5 })), /stream is which of its file's sounds it plays, a whole number from 1 to 64/);
   assert.match(problems(film({ src: 'a.mp4', stream: 2 })), /unrecognised field: stream/);
   assert.deepEqual(readFilm(film({ src: 'a.mp4', id: 'a', sound: true, stream: 1 })).doc.tracks[0].clips[0], { src: 'a.mp4', id: 'a', sound: true }, 'the first sound is no stream');
+});
+
+
+test('a millisecond-authored trim leaves the exact following display sample clear', () => {
+  const clip = { src: 'camera.mp4', at: 0.1, time: [1.4, 1.5] };
+  assert.equal(clipEnd(clip, clip.time[1] - clip.time[0]), 0.2);
+  const subframe = { ...clip, at: 0.100004 };
+  assert.equal(clipEnd(subframe, 0.1), subframe.at + 0.1);
+  assert.equal(clipEnd(clip, 0.0575), clip.at + 0.0575);
+  assert.equal(clipEnd({ ...clip, speed: 2 }, 0.05), clip.at + 0.05);
+});
+
+test('explicit physical media fragments survive read, save and another edit; retain neighbouring and non-media millisecond times', () => {
+  const parse = (tag, ext, start) => readFilmFile(`<meta name="viewport" content="width=320,height=180"><body><section><${tag} id="g" at="0.123456" src="take.${ext}#t=${start},3"></${tag}></section></body>`).value;
+  for (const [tag, ext] of [['video', 'mp4'], ['audio', 'wav']]) {
+    for (const [token, expected] of [
+      ['1.933333333', 116 / 60], ['1.9333333333333333', 116 / 60], ['1.933', 1.933],
+      ['1.933000000', 1.933], ['1.933333332', 1.933], ['1.933333334', 1.933],
+      ['1.93328', 1.933], ['1.501499', 1.501], ['0.041708333', 1001 / 24000],
+    ]) {
+      const film = parse(tag, ext, token);
+      const clip = film.tracks[0].clips[0];
+      assert.equal(clip.time[0], expected, token);
+      assert.equal(clip.at, 0.123);
+      clip.id = 'renamed';
+      assert.equal(readFilmFile(filmHtml(film)).value.tracks[0].clips[0].time[0], expected);
+    }
+  }
+  assert.match(clipTag({id:'v',src:'take.mp4',time:[1.0025,3]}), /#t=1\.002,3/);
+  assert.equal(parse('iframe', 'html', '1.933333333').tracks[0].clips[0].time[0], 1.933);
+});
+
+test('Mac marked decimal edits have one active picture at each cut', { skip: process.platform !== 'darwin' }, () => {
+  for (const fps of [24, 30, 60, 30000 / 1001]) {
+    for (const seconds of [t => t.toFixed(9), t => t.toFixed(10), t => String(Math.floor(t * 1e10) / 1e10)]) {
+      const clips = [0, 2, 1, 2].map((id, i) => '<video id="c' + i + '" data-openfilm-frame-cut="' + fps +
+        '" at="' + seconds(i / fps) + '" src="source.mov#t=' + seconds(id / fps) + ',' + seconds((id + 1) / fps) + '"></video>');
+      const html = page([clips]);
+      const { doc, value, problems } = readFilmFile(html);
+      assert.deepEqual(problems, []);
+      const rows = doc.tracks[0].clips;
+      for (let i = 0; i < rows.length; i++) {
+        const t = i / fps;
+        const active = rows.filter(c => t >= c.at && t < clipEnd(c, clipSpan(c, 5).length));
+        assert.deepEqual(active.map(c => c.id), ['c' + i]);
+        assert.equal(active[0].time[0], [0, 2, 1, 2][i] / fps);
+      }
+      assert.equal(filmHtml(value, html), html);
+    }
+  }
+});
+
+test('Mac marked decimal zero keeps the source origin and still rejects malformed fragments', { skip: process.platform !== 'darwin' }, () => {
+  const parse = (s, marker = 'data-openfilm-frame-cut="30"') =>
+    readFilmFile(page([['<video id="v" src="source.mov#t=' + s + ',1" ' + marker + '></video>']]));
+  assert.ok(parse('0E-10', 'data-openfilm-frame-cut="30" data-openfilm-frame-cut="0"').problems.length);
+  assert.ok(parse('0E-10', 'data-openfilm-frame-cut="0" data-openfilm-frame-cut="30"').doc);
+  for (const s of ['0E-10', '0e-8', '0.00E-4']) assert.equal(parse(s).doc.tracks[0].clips[0].time[0], 0);
+  for (const s of ['-0E-10', '1E-999', '0E-', '0E-2s', 'NaN', '0E-10/2']) assert.ok(parse(s).problems.length);
+  for (const m of ['', 'data-openfilm-frame-cut="0"', 'data-openfilm-frame-cut="999"']) assert.ok(parse('0E-10', m).problems.length);
+});
+
+test('Mac marked decimal edits preserve intentional offsets, tiny spans and other clocks', { skip: process.platform !== 'darwin' }, () => {
+  const read = (at, time, fps = 30) => parseFilm(film({ id: 'c', src: 'v.mp4', at, time,
+    attrs: { 'data-openfilm-frame-cut': String(fps) } })).tracks[0].clips[0];
+  for (const v of [0.066, 0.067, 0.0666666665, 0.0666666671, 0.06666666668, 1e-10]) {
+    const row = read(v, [v, 2]);
+    assert.equal(row.at, v);
+    assert.equal(row.time[0], v);
+  }
+  const tiny = [0.0666666666, 0.0666666667];
+  assert.deepEqual(read(0, tiny).time, tiny);
+  assert.equal(read(0.0666666667, [0, 1], 24).at, 0.0666666667);
+  assert.equal(parseFilm(film({ id: 'v', src: 'v.mp4', at: 0.0666666667, time: [0, 1] })).tracks[0].clips[0].at, 0.067);
+});
+
+test('Mac marked decimal audio and picture share the same grid without rewriting the edit', { skip: process.platform !== 'darwin' }, () => {
+  const time = Object.freeze([0.0333333333, 0.0666666667]);
+  for (const src of ['v.mp4', 'a.wav']) {
+    const original = Object.freeze({ id: 'c', src, time, at: 0.0666666667, attrs: { 'data-openfilm-frame-cut': '30' } });
+    const row = parseFilm(film(original)).tracks[0].clips[0];
+    assert.deepEqual(row.time, [1 / 30, 2 / 30]);
+    assert.equal(row.at, 2 / 30);
+    assert.equal(original.at, 0.0666666667);
+    assert.equal(original.time, time);
+  }
+});
+
+test('which ways a picture is turned over, and what the stage behind it is filled with', () => {
+  assert.deepEqual(flipWays('x'), { x: true, y: false });
+  assert.deepEqual(flipWays(' y  x '), { x: true, y: true });
+  for (const none of ['none', '', undefined, 'z']) assert.equal(flipWays(none), null, String(none));
+  assert.deepEqual(flipOf('opacity: 0.5; --of-flip: y'), { x: false, y: true });
+  assert.equal(flipOf('opacity: 0.5'), null);
+  assert.deepEqual(stageFill('blur'), { blur: 50 });
+  assert.deepEqual(stageFill('blur 80'), { blur: 80 });
+  assert.deepEqual(stageFill('blur 900'), { blur: 100 });
+  assert.deepEqual(stageFill('#ff8800'), { color: '#ff8800' });
+  for (const none of ['none', '', undefined]) assert.equal(stageFill(none), null, String(none));
 });

@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { BrowserPool, PAGES_PER_BROWSER, browserFailed } from './browser-pool.mjs';
+import { PageFrameError } from './host.mjs';
 
 /** A stand-in browser: connected until it is closed or `crash()`ed. */
 function fakes() {
@@ -27,6 +28,22 @@ test('a pool lends its idle browsers again and starts only what it lacks', async
   await pool.close();
   assert.ok(started.every((b) => b.closed), 'every browser closed, lent or not');
   await assert.rejects(pool.take(1), /cancelled/);
+});
+
+test('idle browsers closed (their way stopped answering): those lent kept, new ones started when next asked for (#705)', async () => {
+  const { start, started } = fakes();
+  const pool = new BrowserPool({ start });
+  const [a, b, c] = await pool.take(3);
+  await pool.give([a, b]);
+  await pool.closeIdle();
+  assert.deepEqual(started.map((x) => x.closed), [true, true, false]);
+  assert.equal(pool.size, 1, 'the one lent kept');
+  const [d] = await pool.take(1);
+  assert.equal(started.length, 4, 'a new one started, none of the closed lent');
+  assert.ok(d !== a && d !== b);
+  await pool.give([c, d]);
+  assert.equal(pool.size, 2);
+  await pool.close();
 });
 
 test('a browser that crashed, one that failed a render, and one that drew many pages are not lent again', async () => {
@@ -72,6 +89,9 @@ test('a render is drawn again in new browsers only when its browser failed it', 
   assert.ok(browserFailed(new Error('frame(1.2, sample 3 of 8) did not finish within 60 s of its last filmHost.progress()')), 'a frame that went quiet: its GPU may have stopped');
   assert.ok(browserFailed(new Error('the picture did not come within 30 s')));
   assert.ok(browserFailed(new Error('cdpSession.send: Protocol error (Page.captureScreenshot): Unable to capture screenshot')));
+  for (const message of ['Target closed', 'Unable to capture screenshot']) {
+    assert.equal(browserFailed(new PageFrameError(message)), process.platform !== 'darwin');
+  }
   assert.ok(browserFailed(new Error('page.goto: net::ERR_NO_BUFFER_SPACE at http://127.0.0.1:59165/film.html')));
   assert.ok(browserFailed(new Error('window.film with a frame() function did not appear within 10 s; failed to load: net::ERR_NO_BUFFER_SPACE __film/overrides.mjs')));
   assert.ok(!browserFailed(new Error('window.film with a frame() function did not appear within 10 s; failed to load: net::ERR_FILE_NOT_FOUND lib.js')), 'a missing file would be missing again');

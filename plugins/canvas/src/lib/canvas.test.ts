@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  canvasId, canvasKey, copyOf, emptyHistory, inputsChanged, inputsKey, inputsOf, isStale, makeName, makeRequest, modesFor, nextOrder, readCanvasDoc, receiptOf, redo, remember, reorder, undo, withVersion,
+  askedNode, canvasId, canvasKey, copyOf, emptyHistory, inputsChanged, inputsKey, inputsOf, isStale, makeName, makeRequest, mergeCanvasDocs, modesFor, nextOrder, readCanvasDoc, receiptOf, redo, remember, reorder, separateGroupEdges, wireSources, undo, withVersion,
+  type CanvasDoc,
 } from './canvas.ts';
 
 test('a first-frame model with mixed references can send a lone reference video from canvas', () => {
@@ -165,6 +166,13 @@ test('what is wired into a node comes in its edges\' order; words and pictures, 
   assert.equal(makeRequest({ ...v, opts: { mode: 'text' } }, inputs, 'push').unused, 2, 'from the words alone, the pictures are left');
   assert.deepEqual(modesFor(heygen), ['text', 'first', 'firstLast']);
   assert.deepEqual(modesFor({ refs: 9, frames: true, voice: true }), ['text', 'omni', 'first', 'firstLast', 'refs']);
+  /* Muse Video 2 takes no frames: words, its pictures as references, and clips and recordings through OpenFilm's service */
+  const muse = { ratios: ['16:9', '9:16', '4:3', '3:4', '1:1', '21:9'], seconds: [4, 30] as [number, number], refs: 20, frames: false, voice: 5, clip: 5, sizes: ['720p'] };
+  assert.deepEqual(modesFor(muse), ['text', 'omni', 'refs']);
+  assert.deepEqual(modesFor({ ...muse, voice: undefined, clip: undefined }), ['text', 'refs'], 'with your own key, no clip or recording');
+  assert.deepEqual(makeRequest({ ...v, opts: { mode: 'firstLast', sec: 45, ratio: '21:9' } }, inputs, 'push', muse).args,
+    { out: 'push', prompt: 'cold blue dawn\n\na slow push in', duration: '30', 'aspect-ratio': '21:9', 'input-reference': ['assets/a.png', 'assets/image/b.png'] },
+    'a board that asked for two frames gives them as references');
   assert.deepEqual(makeRequest({ ...v, opts: { frames: true } }, inputs, 'push', { refs: 1, frames: false }).args['input-reference'], ['assets/a.png'], 'one that takes no frames, references, as many as it takes');
   assert.equal(makeRequest({ ...v, opts: { sec: 7 } }, inputs, 'push', { only: [5, 10] }).args.duration, '5');
   assert.deepEqual(makeRequest({ ...v, make: 'image', opts: { quality: 'high' } }, inputs, 'still', { refs: 1, qualities: ['low', 'high'] }).args,
@@ -204,6 +212,40 @@ test('a node is stale when what it would be asked is not what it made the one sh
   assert.equal(isStale({ ...node }, []), false, 'nothing known it was made from');
 });
 
+test('a node made and left as it is is not stale, whatever its service was asked in its place', () => {
+  const still = { from: 'p', path: 'assets/a.png', media: 'image' as const };
+  const now = { nameOf: () => 'Mia', sizeOf: () => ({ w: 1080, h: 1920 }), spec: { frames: true, refs: 4 }, voice: 'anna' };
+  const node = { id: 'v', x: 0, y: 0, prompt: 'dawn', path: 'assets/v', versions: ['assets/v'] };
+  const clip = { ...node, make: 'video' as const, opts: { sec: 5, mode: 'first' as const } };
+  const named = { ...node, make: 'image' as const, prompt: '@Mia at dawn' };
+  const voice = { ...node, make: 'tts' as const };
+  assert.deepEqual(askedNode(clip, [still], now).opts, { sec: 5, mode: 'first', ratio: '9:16' });
+  assert.equal(askedNode(named, [still], now).prompt, 'Mia (reference picture 1) at dawn');
+  assert.deepEqual(askedNode(voice, [], now).opts, { voice: 'anna' });
+  assert.deepEqual(askedNode({ ...clip, opts: { ...clip.opts, ratio: '1:1' } }, [still], now).opts, { sec: 5, mode: 'first', ratio: '1:1' }, 'a shape picked is kept');
+  for (const [n, inputs, old] of [
+    [clip, [still], '17wl81c-wre0cn'], [named, [still], '8wzvht-wre0cn'], [voice, [], '1a7jxsm-w7k42t'],
+  ] as const) {
+    const stale = (x: CanvasDoc['nodes'][number], into: Parameters<typeof isStale>[1] = inputs) => isStale(x, into, askedNode(x, into, now));
+    /* the key kept now, and the one 0.5.5 kept */
+    for (const made of [inputsKey(n, inputs), old]) {
+      const kept = { ...n, made };
+      assert.equal(stale(kept), false);
+      assert.equal(stale({ ...kept, prompt: 'dusk' }), true, 'its words changed');
+      assert.equal(stale({ ...kept, model: 'other' }), true, 'its model changed');
+      assert.equal(stale(kept, [{ ...still, path: 'assets/b.png' }]), true, 'what is wired in changed');
+    }
+  }
+});
+
+test('a node is not stale for its board being saved and opened again', () => {
+  /* the settings in the order they were picked, one of them off again */
+  const node = { id: 'v', x: 0, y: 0, make: 'video' as const, prompt: 'dawn', path: 'v.mp4', versions: ['v.mp4'], opts: { mode: 'first' as const, ratio: '9:16', count: 1, transparent: false } };
+  const [opened] = readCanvasDoc({ nodes: [{ ...node, made: inputsKey(node, []) }], edges: [] }).nodes;
+  assert.equal(isStale(opened!, []), false);
+  assert.equal(isStale({ ...opened!, opts: { ...opened!.opts, ratio: '1:1' } }, []), true);
+});
+
 test('a new edge goes after the others into its node; one can be put first', () => {
   const doc = { nodes: [], edges: [{ id: 'a', from: 'x', to: 'v', order: 0 }, { id: 'b', from: 'y', to: 'v', order: 1 }, { id: 'c', from: 'z', to: 'w' }] };
   assert.equal(nextOrder(doc, 'v'), 2);
@@ -224,4 +266,67 @@ test('a receipt is read past the lines a service says while it works', () => {
 test('a node read back keeps the style, the camera move and the camera picked for it', () => {
   const doc = readCanvasDoc({ nodes: [{ id: 'a', x: 0, y: 0, make: 'image', prompt: '', opts: { ratio: '1:1', style: 'anime', effect: 'orbit', camera: 'film35|auto|18|2_8' } }], edges: [] });
   assert.deepEqual(doc.nodes[0]!.opts, { ratio: '1:1', style: 'anime', effect: 'orbit', camera: 'film35|auto|18|2_8' });
+});
+
+test('a board changed here and by an agent meanwhile merges by node: each side keeps what only it changed, the person\'s stands where both did', () => {
+  const base: CanvasDoc = { nodes: [{ id: 'a', x: 0, y: 0, text: 'one' }, { id: 'b', x: 400, y: 0, text: 'two' }, { id: 'g', x: 0, y: 400, group: 'Shots', color: 'gray' }, { id: 'c', x: 10, y: 10, parent: 'g', text: 'in it' }], edges: [{ id: 'e', from: 'a', to: 'b' }] };
+  /* the person moved a, rewrote b and took the group away (and what was in it with it) */
+  const ours: CanvasDoc = { nodes: [{ id: 'a', x: 50, y: 0, text: 'one' }, { id: 'b', x: 400, y: 0, text: 'two, again' }], edges: [{ id: 'e', from: 'a', to: 'b' }] };
+  /* an agent rewrote b too, added a note wired from a, and put a node in the group */
+  const theirs: CanvasDoc = { nodes: [...base.nodes.map((n) => (n.id === 'b' ? { ...n, text: 'the agent\'s' } : n)), { id: 'n', x: 0, y: 800, text: 'new' }, { id: 'd', x: 20, y: 20, parent: 'g', text: 'also in it' }],
+    edges: [...base.edges, { id: 'f', from: 'a', to: 'n' }] };
+  const merged = mergeCanvasDocs(base, ours, theirs);
+  assert.deepEqual(merged.nodes.map((n) => n.id), ['a', 'b', 'n', 'd']);
+  assert.equal(merged.nodes[0]!.x, 50);
+  assert.equal(merged.nodes[1]!.text, 'two, again', 'both changed it: the person\'s');
+  assert.equal(merged.nodes[3]!.parent, undefined, 'its group is gone: in none');
+  assert.deepEqual(merged.edges.map((e) => e.id), ['e', 'f']);
+  /* nothing changed on one side: the other's whole */
+  assert.equal(canvasKey(mergeCanvasDocs(base, base, theirs)), canvasKey(readCanvasDoc(theirs)));
+  assert.equal(canvasKey(mergeCanvasDocs(base, ours, base)), canvasKey(readCanvasDoc(ours)));
+});
+
+test('a single group wire follows member changes, preserves explicit inputs and survives ungrouping', () => {
+  const target = { id: 'v', x: 500, y: 0, make: 'video' as const, path: 'video.mp4' };
+  const doc: CanvasDoc = { nodes: [
+    { id: 'g', x: 0, y: 0, group: 'References' },
+    { id: 'a', x: 200, y: 0, parent: 'g', path: 'a.png' },
+    { id: 'b', x: 0, y: 0, parent: 'g', path: 'b.png' },
+    { id: 'c', x: 0, y: 200, parent: 'g', text: 'a quiet street' },
+    target,
+  ], edges: [{ id: 'group', from: 'g', to: 'v', order: 0 }] };
+  const inputs = () => inputsOf(doc, 'v', () => 'image');
+  assert.deepEqual(inputs().map((i) => i.from), ['a', 'b', 'c']);
+  const made = { ...target, made: inputsKey(target, inputs()) };
+  doc.nodes.push({ id: 'd', x: 0, y: 400, parent: 'g', make: 'image' });
+  assert.deepEqual(wireSources(doc, 'v').map(({ node }) => node.id), ['a', 'b', 'c', 'd']);
+  doc.nodes.at(-1)!.path = 'd.png';
+  assert.ok(inputsChanged(made, inputs()));
+  delete doc.nodes[2]!.parent;
+  assert.deepEqual(inputs().map((i) => i.from), ['a', 'c', 'd']);
+  doc.edges.push({ id: 'single', from: 'a', to: 'v', order: 1 });
+  const before = inputs();
+  assert.deepEqual(before.map((i) => i.from), ['c', 'd', 'a']);
+  assert.deepEqual(makeRequest(target, before, 'take', { refs: 3 }).args['input-reference'], ['d.png', 'a.png']);
+  doc.edges = separateGroupEdges(doc, new Set(['g']));
+  doc.nodes.shift();
+  assert.deepEqual(inputs(), before);
+  assert.equal(doc.edges.length, 3);
+  assert.equal(doc.edges[2]!.id, 'single');
+});
+
+test('a group cannot feed its destination back into itself, even on an imported board', () => {
+  const doc = readCanvasDoc({ nodes: [
+    { id: 'g', x: 0, y: 0, group: 'References' },
+    { id: 't', x: 0, y: 0, parent: 'g', text: 'target' },
+  ], edges: [{ id: 'e', from: 'g', to: 't' }] });
+  assert.deepEqual(wireSources(doc, 't'), []);
+});
+
+test('ComfyUI audio keeps the workflow voice and duration when switching models', () => {
+  const base = { id: 'sound', x: 0, y: 0, prompt: 'Welcome', opts: { sec: 30, voice: 'other-service' } };
+  const speech = { ...base, make: 'tts' as const };
+  assert.deepEqual(makeRequest(speech, [], 'intro', { workflowAudio: true }).args, { out: 'intro', text: 'Welcome' });
+  assert.equal(makeRequest(speech, [], 'intro').args.voice, 'other-service');
+  assert.deepEqual(makeRequest({ ...base, make: 'music' }, [], 'theme', { workflowAudio: true }).args, { out: 'theme', prompt: 'Welcome' });
 });

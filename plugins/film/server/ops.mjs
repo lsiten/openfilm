@@ -4,11 +4,11 @@
  * (which shows the change at once, before the server has written it) apply, so the two never disagree. Pure: no file,
  * no clock, nothing but the film's value.
  */
-import { FILM_FILE, clipFade, clipIdFor, clipKind, clipSpeed, kindOf } from '../lib/film-doc.mjs';
+import { FILM_FILE, VOLUME_EASES, VOLUME_KEYS_MAX, audioRepairOf, checkAudio, clipFade, clipIdFor, clipKind, clipSpeed, clipVolumeKeys, isAudioRepair, kindOf, tidyAudio, volumeKeysWithin } from '../lib/film-doc.mjs';
 import { KEYED_PROPS, animationsOf, motionName, readMotion, shiftMotion, withAnimations, writeMotion } from '../lib/clip-motion.mjs';
 import { plainTrack } from './track-layout.mjs';
 
-/** @typedef {{ src: string, id: string, [field: string]: unknown }} Clip */
+/** @typedef {{ src: string, id: string, attrs?: Record<string, string>, [field: string]: unknown }} Clip */
 /** @typedef {{ src: string, kind?: 'captions' | 'subtitles', srclang?: string, label?: string }} TrackCaptions */
 /** @typedef {{ clips: Clip[], locked?: boolean, hidden?: boolean, muted?: boolean, attrs?: Record<string, string>, captions?: TrackCaptions }} Track */
 /** @typedef {{ stage?: { w: number, h: number }, tracks: Track[], keyframes?: Record<string, string> }} FilmValue */
@@ -19,7 +19,7 @@ import { plainTrack } from './track-layout.mjs';
  *   | { op: 'insert', clip?: Partial<Clip> & { src: string }, from?: string, at?: number, after?: string, track?: number | { insert: number }, newTrack?: number, newTrackAttrs?: Track['attrs'], link?: string | null }
  *   | { op: 'remove', clip: string }
  *   | { op: 'split', clip: string, at: number, time: [number, number], restTime: [number, number], restId?: string }
- *   | { op: 'split', clip: string, left: Record<string, PropValue>, right: Record<string, PropValue>, rightId?: string }
+ *   | { op: 'split', clip: string, left: Record<string, PropValue>, right: Record<string, PropValue>, rightId?: string, frameCut?: number }
  *   | { op: 'props', edits: PropEdit[] }
  *   | { op: 'stage', w: number, h: number }
  *   | { op: 'fields', clip: string, fields: Record<string, unknown> }
@@ -31,11 +31,13 @@ import { plainTrack } from './track-layout.mjs';
  *   | { op: 'keyframes', set: Record<string, string | null> }
  * )} Op
  */
-/** @typedef {number | string | boolean | readonly number[] | Record<string, unknown> | null} PropValue */
+/** @typedef {number | string | boolean | readonly number[] | readonly (readonly (number | string)[])[] | Record<string, unknown> | null} PropValue */
 /**
  * One property of one clip, as the timeline, the inspector and the picture write it: a field of the clip (`at`,
  * `start` / `end` = its trim in source seconds, `volume`, `speed`, `box`, `overrides`, `link` = its `data-link`, `fade` = its
- * fades `[in, out]` in seconds, kept in its `overrides`, `motion` = its keyframes by property (plugins/film/lib/clip-motion.mjs), …), a flag of
+ * fades `[in, out]` in seconds, kept in its `overrides`, `volumeKeys` = its volume over its time, `[[second of its file,
+ * level, curve to the next?], …]`, and `audio` = how its sound is changed (plugins/film/lib/clip-audio.mjs), kept there
+ * too, `motion` = its keyframes by property (plugins/film/lib/clip-motion.mjs), …), a flag of
  * its track (`locked` / `hidden` / `muted`), the track it goes to (`track`: an index, or `{ insert: index }` for a
  * new track there), or the order of the tracks (`trackOrder`: `{ from, to }`). `null` removes the field.
  * @typedef {{ clip: string, prop: string, value: PropValue }} PropEdit
@@ -95,11 +97,22 @@ function applyTrackLayout(value, { at, from, to }) {
   value.tracks.splice(at, from.length, ...to.map((row) => ({ clips: row.map((id) => /** @type {Clip} */ (clips.get(id))) })));
 }
 
-/** Fields a person sets from Studio, by kind of clip (the rest of a clip is the agent's to write). */
-const SETTABLE = new Set(['at', 'time', 'box', 'size', 'volume', 'speed', 'reverse', 'overrides', 'src']);
+/** The colors a clip is labelled with on the timeline (`data-label`; src/lib/timeline-layout.ts CLIP_LABELS, #574). */
+const CLIP_LABELS = ['red', 'orange', 'yellow', 'green', 'teal', 'blue', 'purple', 'pink'];
 
-/** @param {FilmValue} value @param {Op[]} ops */
-export function applyOps(value, ops) {
+/** A stage's largest side and most pixels (the editor's lib/canvas-fit.ts CANVAS_SIDE and CANVAS_AREA_MAX). */
+const STAGE_SIDE_MAX = 16384;
+const STAGE_AREA_MAX = 8192 * 8192;
+
+/** Fields a person sets from Studio, by kind of clip (the rest of a clip is the agent's to write). */
+const SETTABLE = new Set(['at', 'time', 'box', 'size', 'volume', 'speed', 'speedCurve', 'reverse', 'overrides', 'src']);
+
+/**
+ * `keepEmpty`: tracks the edit leaves empty stay, so more operations planned on what comes out name the tracks this
+ * same edit has (an edit planned in steps: src/lib/film-now.ts).
+ * @param {FilmValue} value @param {Op[]} ops @param {{ keepEmpty?: boolean }} [options]
+ */
+export function applyOps(value, ops, { keepEmpty = false } = {}) {
   if (!Array.isArray(ops) || !ops.length) throw new EditError('an edit needs at least one operation', 'invalid');
   /* a film that had no keyframes keeps none said when the edit leaves it none (an empty set says: take them away) */
   const hadKeyframes = value.keyframes !== undefined;
@@ -186,8 +199,14 @@ export function applyOps(value, ops) {
           right.id = asked ?? mintClipId(usedIds(value), clip.id);
           /* a fade belongs to the end it is at: the left half keeps the fade in, the right one the fade out */
           splitFades(left, right);
-          for (const [prop, v] of Object.entries(op.left ?? {})) setField(left, prop, snapTime(prop, v));
-          for (const [prop, v] of Object.entries(op.right ?? {})) setField(right, prop, snapTime(prop, v));
+          const frameCut = typeof op.frameCut === 'number' && Number.isFinite(op.frameCut) && op.frameCut >= 1 && op.frameCut <= 120;
+          if (frameCut) {
+            left.attrs = { ...left.attrs, 'data-openfilm-frame-cut': String(op.frameCut) };
+            right.attrs = { ...right.attrs, 'data-openfilm-frame-cut': String(op.frameCut) };
+          }
+          for (const [prop, v] of Object.entries(op.left ?? {})) setField(left, prop, frameCut ? v : snapTime(prop, v));
+          for (const [prop, v] of Object.entries(op.right ?? {})) setField(right, prop, frameCut ? v : snapTime(prop, v));
+          splitVolumeKeys(left, right);
           splitMotion(value, clip, right);
           value.tracks[t].clips.splice(c, 1, left, right);
           break;
@@ -200,6 +219,7 @@ export function applyOps(value, ops) {
         splitMotion(value, clip, rest);
         clip.time = op.time;
         splitFades(clip, rest);
+        splitVolumeKeys(clip, rest);
         value.tracks[t].clips.splice(c + 1, 0, rest);
         break;
       }
@@ -266,8 +286,11 @@ export function applyOps(value, ops) {
         break;
       }
       case 'stage': {
-        /* the canvas's size (a new film's shape, picked before anything is placed on it) */
-        if (!(Number.isInteger(op.w) && Number.isInteger(op.h) && op.w > 0 && op.h > 0 && op.w <= 8192 && op.h <= 8192)) throw new EditError('a stage is whole pixels, up to 8192', 'invalid');
+        /* the canvas's size (a new film's shape, picked before anything is placed on it): a side up to 16384, for a wall
+           of screens (10800 × 1080), and no more pixels than an 8192 square's (the editor's lib/canvas-fit.ts) */
+        if (!(Number.isInteger(op.w) && Number.isInteger(op.h) && op.w > 0 && op.h > 0 && op.w <= STAGE_SIDE_MAX && op.h <= STAGE_SIDE_MAX && op.w * op.h <= STAGE_AREA_MAX)) {
+          throw new EditError(`a stage is whole pixels, a side up to ${STAGE_SIDE_MAX} and no more than ${STAGE_AREA_MAX} in all (8192 × 8192)`, 'invalid');
+        }
         value.stage = { ...value.stage, w: op.w, h: op.h };
         break;
       }
@@ -278,7 +301,13 @@ export function applyOps(value, ops) {
   /* Organizing tracks keeps every clip's fields and any tracks outside the rearranged runs. */
   if (ops.every((op) => op.op === 'track-layout')) return value;
   /* After the whole edit, so every operation in it names tracks as the ones before it left them. */
-  dropEmptyTracks(value);
+  if (!keepEmpty) dropEmptyTracks(value);
+  /* A repair belongs to just one recording and stream. Replacing either drops the old binding. */
+  for (const track of value.tracks) for (const clip of track.clips) {
+    if (Array.isArray(clip.overrides) && clip.overrides.some(o => o?.audioRepair) && !audioRepairOf(clip)) {
+      setField(clip, 'audioRepair', null);
+    }
+  }
   fitFades(value);
   fitClipLengths(value);
   ownMotion(value);
@@ -292,6 +321,18 @@ function splitFades(/** @type {Clip} */ left, /** @type {Clip} */ right) {
   if (!fade) return;
   setField(left, 'fade', [fade[0], 0]);
   setField(right, 'fade', [0, fade[1]]);
+}
+
+/**
+ * A clip cut in two: each half keeps the points of its volume over its time that are in the part of the file it plays,
+ * and a point where it is cut when the line goes on past it, so the volume at the cut stays as it was on both sides
+ * (where the line curves there, the point outside that the curve goes to or from instead: no curve of its own fits a
+ * part of another).
+ */
+function splitVolumeKeys(/** @type {Clip} */ left, /** @type {Clip} */ right) {
+  const keys = clipVolumeKeys(/** @type {{ overrides?: unknown[] }} */ (left));
+  if (!keys) return;
+  for (const half of [left, right]) setField(half, 'volumeKeys', /** @type {PropValue} */ (volumeKeysWithin(keys, /** @type {unknown} */ (half.time))));
 }
 
 /**
@@ -432,6 +473,37 @@ function snapTime(/** @type {string} */ prop, /** @type {PropValue} */ v) {
   return round(v);
 }
 
+/**
+ * A volume over time as film.html keeps it: points `[second of its file, level]` in order of time, each time to the
+ * millisecond (the later of two at one millisecond kept), each level to a ten-thousandth, and the curve of a point's
+ * stretch to the next as a third when it has one (`"ease-in"`, `"ease-out"`, `"ease-in-out"`; linear is none);
+ * undefined for none.
+ * @param {PropValue} v @returns {([number, number] | [number, number, string])[] | undefined}
+ */
+function volumeKeysValue(v) {
+  if (v === null) return undefined;
+  const number = (/** @type {unknown} */ x) => typeof x === 'number' && Number.isFinite(x) && x >= 0;
+  if (!Array.isArray(v) || v.length > VOLUME_KEYS_MAX
+    || !v.every((p) => Array.isArray(p) && number(p[0]) && number(p[1]) && (p.length === 2 || (p.length === 3 && VOLUME_EASES.includes(/** @type {never} */ (p[2])))))) {
+    throw new EditError(`volumeKeys has to be [[second of its file, level], …]: at most ${VOLUME_KEYS_MAX} points, seconds and levels 0 or more, a point's curve to the next as a third when it has one (${VOLUME_EASES.filter((e) => e !== 'linear').map((e) => `"${e}"`).join(', ')})`, 'invalid');
+  }
+  /** @type {Map<number, [number, string?]>} */
+  const at = new Map();
+  for (const p of /** @type {[number, number, string?][]} */ (/** @type {unknown} */ (v))) at.set(round(p[0]), [Math.round(p[1] * 1e4) / 1e4, p[2]]);
+  const keys = [...at].sort((a, b) => a[0] - b[0])
+    .map(([s, [level, ease]]) => /** @type {[number, number] | [number, number, string]} */ (ease && ease !== 'linear' ? [s, level, ease] : [s, level]));
+  return keys.length ? keys : undefined;
+}
+
+/** How a clip's sound is changed as film.html keeps it (clip-audio.mjs), what changes nothing left out; undefined for none. @param {PropValue} v */
+function audioValue(v) {
+  if (v === null || (typeof v === 'object' && !Object.keys(v).length)) return undefined;
+  const problems = /** @type {string[]} */ ([]);
+  checkAudio(v, '', problems);
+  if (problems.length) throw new EditError(problems.join(' '), 'invalid');
+  return tidyAudio(/** @type {import('../lib/clip-audio.mjs').ClipAudio} */ (v)) ?? undefined;
+}
+
 /** One field of a clip, as film.html writes it (defaults are not written). */
 function setField(/** @type {Clip} */ clip, /** @type {string} */ prop, /** @type {PropValue} */ v) {
   const raw = /** @type {Record<string, unknown>} */ (clip);
@@ -471,22 +543,51 @@ function setField(/** @type {Clip} */ clip, /** @type {string} */ prop, /** @typ
     else raw.at = v;
     return;
   }
-  if (prop === 'fade') {
-    /* the clip's own entry of its overrides (the one without `at`): first, and gone when it fades nothing */
-    const list = Array.isArray(raw.overrides) ? /** @type {Record<string, unknown>[]} */ (raw.overrides).filter((o) => o?.at !== undefined) : [];
-    if (v !== null && !(Array.isArray(v) && v.length === 2 && v.every((x) => typeof x === 'number' && Number.isFinite(x) && x >= 0))) {
-      throw new EditError('fade has to be [in, out]: seconds, 0 or more', 'invalid');
-    }
-    const fade = v === null ? null : [round(/** @type {number[]} */ (v)[0]), round(/** @type {number[]} */ (v)[1])];
-    if (fade && (fade[0] > 0 || fade[1] > 0)) list.unshift({ fade });
+  if (prop === 'fade' || prop === 'volumeKeys' || prop === 'audio' || prop === 'voiceClean' || prop === 'audioRepair') {
+    /* the clip's own entry of its overrides (the one without `at`): first, and gone when it holds nothing. It keeps
+       the clip's fades, its volume over its time and how its sound is changed, each written apart */
+    const all = Array.isArray(raw.overrides) ? /** @type {Record<string, unknown>[]} */ (raw.overrides) : [];
+    const was = all.find((o) => o && typeof o === 'object' && o.at === undefined);
+    const list = all.filter((o) => o?.at !== undefined);
+    let fade = /** @type {unknown} */ (was?.fade);
+    let volume = /** @type {unknown} */ (was?.volume);
+    let voiceClean = was?.voiceClean;
+    let audioRepair = was?.audioRepair;
+    let audio = /** @type {unknown} */ (was?.audio);
+    if (prop === 'audio') audio = audioValue(v);
+    else if (prop === 'fade') {
+      if (v !== null && !(Array.isArray(v) && v.length === 2 && v.every((x) => typeof x === 'number' && Number.isFinite(x) && x >= 0))) {
+        throw new EditError('fade has to be [in, out]: seconds, 0 or more', 'invalid');
+      }
+      const next = v === null ? null : [round(/** @type {number[]} */ (v)[0]), round(/** @type {number[]} */ (v)[1])];
+      fade = next && (next[0] > 0 || next[1] > 0) ? next : undefined;
+    } else if (prop === 'voiceClean') {
+      if (v !== null && !(typeof v === 'number' && v >= 0 && v <= 1)) throw new EditError('voiceClean must be between 0 and 1', 'invalid');
+      voiceClean = v || undefined;
+    } else if (prop === 'audioRepair') {
+      if (v !== null && (!isAudioRepair(v) || !['sound', 'video'].includes(kindOf(clip) ?? ''))) {
+        throw new EditError('audioRepair needs a project WAV tied to a sound or video clip', 'invalid');
+      }
+      if (v && (v.source !== clip.src || v.stream !== (clip.stream ?? 1))) {
+        throw new EditError('The audio source changed before the repair finished.', 'conflict');
+      }
+      audioRepair = v ?? undefined;
+    } else volume = volumeKeysValue(v);
+    const own = { ...(fade !== undefined ? { fade } : {}), ...(volume !== undefined ? { volume } : {}), ...(audio !== undefined ? { audio } : {}), ...(voiceClean ? { voiceClean } : {}), ...(audioRepair ? { audioRepair } : {}) };
+    if (Object.keys(own).length) list.unshift(own);
     if (list.length) raw.overrides = list;
     else delete raw.overrides;
     return;
   }
-  if (prop === 'link' || prop === 'props') {
+  if (prop === 'link' || prop === 'props' || prop === 'name' || prop === 'label') {
     /* Studio's own attributes, which the film keeps and gives no meaning (SPEC §1): linked clips (a video and the sound
-       taken off it) share a `data-link`; a page clip's component properties are its `data-props` (a JSON list) */
-    const name = prop === 'link' ? 'data-link' : 'data-props';
+       taken off it) share a `data-link`; a page clip's component properties are its `data-props` (a JSON list); the
+       name the person gave a clip on the timeline (its file's, until then) is its `data-name`; the color they marked it
+       with there is its `data-label`, one of CLIP_LABELS */
+    if (prop === 'label' && v !== null && !CLIP_LABELS.includes(/** @type {string} */ (v))) {
+      throw new EditError(`a clip's label is one of ${CLIP_LABELS.join(', ')}, or null for none`, 'invalid');
+    }
+    const name = prop === 'link' ? 'data-link' : prop === 'props' ? 'data-props' : prop === 'name' ? 'data-name' : 'data-label';
     const attrs = /** @type {Record<string, string>} */ ({ ...(/** @type {Record<string, string> | undefined} */ (raw.attrs) ?? {}) });
     if (typeof v === 'string' && v) attrs[name] = v;
     else delete attrs[name];
@@ -504,7 +605,7 @@ function setReverse(/** @type {Clip} */ clip, /** @type {unknown} */ value) {
     delete clip.reverse;
     return;
   }
-  if (value !== true || kindOf(/** @type {{src: string, sound?: true}} */ (clip)) !== 'video') {
+  if (value !== true || clipKind(clip.src) !== 'video') {
     throw new EditError('reverse is available on video clips', 'invalid');
   }
   clip.reverse = true;

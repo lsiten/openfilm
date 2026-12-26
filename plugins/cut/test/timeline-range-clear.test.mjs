@@ -10,7 +10,7 @@ import { patchProjectSettings } from '@openfilm/film';
 import { openProject } from 'openfilm/kernel/server/projects';
 import { startStudio } from 'openfilm/server';
 
-test('timeline range selection, fixed markers and scrollable track padding', { timeout: 60_000 }, async () => {
+test('timeline range selection, fixed markers and scrolling tracks and tabs', { timeout: 60_000 }, async () => {
   const scratch = await mkdtemp(join(tmpdir(), 'of-range-clear-'));
   const names = ['HOME', 'SHARED_HOME', 'LIBRARY', 'SAVED', 'EXPORTS', 'TRASH_DIR'];
   const saved = new Map(names.map((name) => [`OPENFILM_${name}`, process.env[`OPENFILM_${name}`]]));
@@ -23,10 +23,11 @@ test('timeline range selection, fixed markers and scrollable track padding', { t
     const film = filmHtml({ stage: { w: 320, h: 180 }, tracks: [{ clips: [{ id: 'card', src: 'assets/card.svg', time: [0, 4] }] }] });
     await writeFile(join(root, 'film.html'), film);
     const project = await openProject(root);
-    studio = await startStudio({ port: 0, openBrowser: () => {} });
+    studio = await startStudio({ port: 0, openBrowser: () => {}, editorDir: process.env.OPENFILM_TEST_EDITOR_DIR });
     browser = await chromium.launch({ headless: true, args: ['--use-angle=swiftshader'] });
     const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, locale: 'en-US', reducedMotion: 'reduce' });
-    page.setDefaultTimeout(5000);
+    /* 10 s, as most Cut tests: on GitHub's macOS runner Studio's page once took past 5 s to open (marker-sync, 2026-12-10) */
+    page.setDefaultTimeout(10_000);
     await page.addInitScript(() => {
       window.openfilmHost = {
         version: 1,
@@ -34,6 +35,7 @@ test('timeline range selection, fixed markers and scrollable track padding', { t
         onCommand: (receive) => { window.studioCommand = receive; },
       };
       localStorage.setItem('openfilm.exportCenter.v1', JSON.stringify({ dest: 'images' }));
+      localStorage.setItem('openfilm.timeline.wheelSideways', 'alt');
     });
     const jobs = [];
     await page.route(`**/api/plugins/film/projects/${project.id}/exports`, async (route) => {
@@ -47,6 +49,18 @@ test('timeline range selection, fixed markers and scrollable track padding', { t
     const scroll = page.locator('[data-timeline] .tl-scroll');
 
     const range = page.locator('[data-timeline-range]');
+    for (const time of [0, 2]) {
+      await page.evaluate((time) => window.studioCommand({ type: 'seek', time }), time);
+      await page.waitForFunction((time) => window.lastSelection?.moment?.data.time === time, time);
+      await page.keyboard.press('i');
+      await range.waitFor({ state: 'visible' });
+      await page.waitForFunction((time) => window.lastSelection?.range?.data.start === time, time);
+      await page.keyboard.press('o');
+      await range.waitFor({ state: 'detached' });
+      await page.waitForFunction((time) => window.lastSelection?.range === null && window.lastSelection.moment.data.time === time, time);
+      await page.getByText('Timeline range cleared', { exact: true }).first().waitFor();
+    }
+    await page.evaluate(() => window.studioCommand({ type: 'seek', time: 0 }));
     await page.keyboard.press('i');
     await range.waitFor({ state: 'visible' });
     const ruler = page.locator('[data-timeline] [role="slider"]').first();
@@ -71,6 +85,16 @@ test('timeline range selection, fixed markers and scrollable track padding', { t
       await page.evaluate((time) => window.studioCommand({ type: 'seek', time }), time);
       await page.waitForFunction((time) => window.lastSelection?.moment?.data.time === time, time);
     };
+    const tools = page.locator('[data-timeline] [data-mode-picker] button');
+    await seek(0);
+    await tools.first().click();
+    await tools.nth(1).click();
+    await page.getByRole('button', { name: /Select all to the right/ }).click();
+    await page.waitForFunction(() => window.lastSelection?.refs.some((ref) => ref.kind === 'clip'));
+    assert.equal(await tools.nth(1).getAttribute('aria-label'), 'Select', 'the selection is ready to drag');
+    await tools.nth(1).click();
+    await page.getByRole('button', { name: /Select all to the left/ }).click();
+    await page.waitForFunction(() => !window.lastSelection?.refs.some((ref) => ref.kind === 'clip'));
     await seek(2);
     assert.equal(await page.getByRole('button', { name: 'Time range', exact: true }).count(), 0);
     const clip = await block.boundingBox();
@@ -86,7 +110,7 @@ test('timeline range selection, fixed markers and scrollable track padding', { t
     const dialog = page.getByRole('dialog', { name: 'Export', exact: true });
     const selection = dialog.getByRole('button', { name: 'Timeline selection', exact: true });
     const submit = dialog.getByRole('button', { name: 'Export', exact: true });
-    await dialog.getByText('00:00:01:00 – 00:00:03:00', { exact: true }).waitFor();
+    await dialog.getByText('0:01 – 0:03', { exact: true }).waitFor();
     assert.equal(await selection.getAttribute('aria-pressed'), 'true');
     assert.equal(await dialog.getByRole('button', { name: /^Video file/ }).getAttribute('aria-pressed'), 'true');
     await dialog.getByRole('button', { name: /^Images\b/ }).click();
@@ -219,7 +243,8 @@ test('timeline range selection, fixed markers and scrollable track padding', { t
 
     await resizeTimeline(-64);
     await scroll.evaluate((element) => element.scrollTo(0, 0));
-    const tools = page.locator('[data-timeline] button');
+    /* the mode tool and its menu's chevron, found by what they are: the project's timelines' `+` comes first on the
+       toolbar */
     await tools.nth(1).click();
     const modeMenu = page.locator('[data-popover-panel]').filter({ hasText: 'Split' });
     await modeMenu.waitFor();
@@ -279,6 +304,18 @@ test('timeline range selection, fixed markers and scrollable track padding', { t
     await scroll.evaluate((element) => element.scrollTo(0, 0));
     const secondClip = await scroll.locator('[data-block-id]').nth(1).boundingBox();
     for (const y of [panView.y + 8, panView.y - 8]) {
+      /* #814: a sideways drag that drifts over the clips still pans, even on release. */
+      await page.mouse.move(panX, y);
+      await page.mouse.down();
+      await page.mouse.move(panX - 20, y);
+      await page.mouse.move(panX - 40, secondClip.y + 10);
+      assert.equal(await scroll.evaluate((el) => el.scrollLeft), 40, 'panning continues over the tracks');
+      await page.mouse.up();
+      assert.equal(await scroll.evaluate((el) => el.scrollLeft), 40, 'release keeps the new position');
+      assert.equal(await page.evaluate(() => window.lastSelection.refs.some((ref) => ref.kind === 'clip')), false);
+
+      /* Starting downwards from the same spot still draws a marquee. */
+      await scroll.evaluate((el) => { el.scrollLeft = 0; });
       await page.mouse.move(panX, y);
       await page.mouse.down();
       await page.mouse.move(panX, secondClip.y + 10, { steps: 8 });
@@ -291,37 +328,76 @@ test('timeline range selection, fixed markers and scrollable track padding', { t
     const scrollAt = () => scroll.evaluate(el => [el.scrollLeft, el.scrollTop]);
     const wheel = async (target, delta) => {
       await scroll.evaluate(el => el.scrollTo(0, 0));
-      return target.evaluate((el, delta) => el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, ...delta })), delta);
+      return target.evaluate((el, delta) => {
+        const { left, width } = el.getBoundingClientRect();
+        return el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, clientX: left + width / 2, ...delta }));
+      }, delta);
     };
-    await wheel(ruler, { shiftKey: true, deltaY: 80 });
-    assert.deepEqual(await scrollAt(), [80, 0], 'Shift pans the timeline by default');
-
-    /* Cut's own setting, in Cut's settings (the gear in its toolbar), kept at once */
-    const openCutSettings = async () => {
-      await page.locator('[data-plugin-settings="cut"]').click();
-      return page.getByRole('dialog', { name: 'Cut settings' });
-    };
-    const settings = await openCutSettings();
-    const modifier = settings.getByRole('button', { name: /^Scroll timeline horizontally/ });
-    await modifier.click();
-    await page.getByRole('option', { name: /^(Alt|Option).*mouse wheel$/ }).click();
-    assert.match(await modifier.getAttribute('aria-label'), /Alt|Option/);
-    await settings.getByRole('button', { name: 'Done', exact: true }).click();
-
-    await wheel(ruler, { altKey: true, deltaY: 80 });
-    assert.deepEqual(await scrollAt(), [80, 0], 'Alt + wheel pans from the ruler');
-    await wheel(marker, { altKey: true, deltaY: 80 });
-    assert.deepEqual(await scrollAt(), [80, 0], 'Alt + wheel pans from the marker strip');
-    await wheel(scroll, { altKey: true, deltaY: 80 });
-    assert.deepEqual(await scrollAt(), [80, 0], 'Alt + wheel pans from the tracks without moving vertically');
+    const duration = await ruler.getAttribute('aria-valuemax');
+    await wheel(scroll, { deltaX: 1_000_000 });
+    const gap = await scroll.evaluate(el => el.getBoundingClientRect().right - Math.max(
+      ...Array.from(el.querySelectorAll('[data-block-id]'), b => b.getBoundingClientRect().right)));
+    assert.ok(gap > panView.width * 0.18 && gap < panView.width * 0.27, `drop space after the last clip: ${gap}px`);
+    assert.equal(await ruler.getAttribute('aria-valuemax'), duration);
+    for (const target of [ruler, marker, scroll]) {
+      assert.equal(await wheel(target, { shiftKey: true, deltaY: 80 }), false);
+      assert.deepEqual(await scrollAt(), [80, 0], 'Shift pans on the ruler, marker strip and tracks, including with a legacy Alt preference');
+    }
     await wheel(scroll, { shiftKey: true, deltaX: 80 });
-    assert.deepEqual(await scrollAt(), [0, 80], 'a native axis-swapped Shift + wheel scrolls vertically with Alt selected');
+    assert.deepEqual(await scrollAt(), [80, 0], 'Shift also pans when the platform reports horizontal delta');
     await wheel(scroll, { deltaX: 80 });
     assert.deepEqual(await scrollAt(), [80, 0], 'an unmodified horizontal swipe still pans');
 
-    await page.reload();
-    const savedSettings = await openCutSettings();
-    assert.match(await savedSettings.getByRole('button', { name: /^Scroll timeline horizontally/ }).getAttribute('aria-label'), /Alt|Option/);
+    const blockWidth = async () => (await block.boundingBox()).width;
+    for (const target of [ruler, marker, scroll]) {
+      const before = await blockWidth();
+      assert.equal(await wheel(target, { altKey: true, deltaY: -80 }), false);
+      await page.waitForFunction((width) => document.querySelector('[data-block-id]').getBoundingClientRect().width > width + 2, before);
+      assert.equal((await scrollAt())[1], 0, 'Alt zooms without moving vertically');
+      await wheel(target, { altKey: true, deltaY: 80 });
+      await page.waitForFunction((width) => Math.abs(document.querySelector('[data-block-id]').getBoundingClientRect().width - width) < 2, before);
+    }
+
+    await page.locator('[data-plugin-settings="cut"]').click();
+    const settings = page.getByRole('dialog', { name: 'Cut settings' });
+    const keys = settings.getByRole('button', { name: 'Keyboard shortcuts', exact: true });
+    if (await keys.count()) await keys.click();
+    for (const [action, modifier] of [['Zoom timeline horizontally', /Alt|⌥/], ['Scroll timeline horizontally', /Shift|⇧/]]) {
+      const row = settings.getByText(action, { exact: true }).locator('..');
+      await row.getByText('Mouse wheel', { exact: true }).waitFor();
+      assert.match(await row.innerText(), modifier);
+    }
+    await settings.getByRole('button', { name: 'Done', exact: true }).click();
+
+    const timelineNames = Array.from('ABCDEFG', (suffix) => `Alternate timeline for preview ${suffix}`);
+    const blank = filmHtml({ stage: { w: 320, h: 180 }, tracks: [] });
+    for (const name of timelineNames) {
+      const folder = join(root, 'timelines', name);
+      await mkdir(folder, { recursive: true });
+      await writeFile(join(folder, 'film.html'), blank);
+    }
+    await page.goto(`${studio.origin}/projects/${project.id}?key=${studio.key}`);
+    const tabs = page.locator('[data-page-front] [data-timeline-tabs]');
+    const scrollTabs = async (delta) => {
+      await tabs.hover({ position: { x: 20, y: 12 } });
+      await page.mouse.wheel(0, delta);
+      await page.waitForFunction((right) => {
+        const row = document.querySelector('[data-page-front] [data-timeline-tabs]');
+        if (!row) return false;
+        return right ? row.scrollLeft > 0 && row.scrollLeft + row.clientWidth >= row.scrollWidth - 1 : row.scrollLeft === 0;
+      }, delta > 0, { timeout: 5000 });
+    };
+    await scrollTabs(2000);
+    const last = timelineNames.at(-1);
+    await tabs.getByRole('tab', { name: last, exact: true }).click();
+    const selected = tabs.getByRole('tab', { name: last, selected: true });
+    await selected.waitFor();
+    assert.ok(await selected.evaluate((tab) => {
+      const bounds = tab.getBoundingClientRect();
+      const row = tab.closest('[data-timeline-tabs]').getBoundingClientRect();
+      return bounds.left >= row.left && bounds.right <= row.right;
+    }), 'the selected tab remains in view after switching');
+    await scrollTabs(-2000);
   } finally {
     await browser?.close();
     await studio?.close();

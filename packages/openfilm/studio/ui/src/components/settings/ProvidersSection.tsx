@@ -1,5 +1,5 @@
 /**
- * The services at the top of Settings → Services (ServicesBar): what `openfilm get` gets voices, music, sound
+ * The services at the top of Settings → Services (ServicesBar): what `openfilm media get` gets voices, music, sound
  * effects, transcripts, images, video and web searches from, each a chip, the connected ones first, then the
  * recommended ones (lib/providers RECOMMENDED_PROVIDERS), the rest and adding one behind "N more".
  *
@@ -42,7 +42,8 @@ const chipClass = 'inline-flex h-9 items-center gap-2 rounded-full border px-3.5
 
 /**
  * Every service as chips: OpenFilm's own first, then the connected ones (with a dot), the recommended ones, each part in
- * the default order (lib/providers providerOrder); then `local` (this computer's models), and "N more" opening the rest.
+ * the default order (lib/providers providerOrder); then `local` (this computer's models, the person's ComfyUI), and "N
+ * more" opening the rest.
  * A chip opens the service's card (`onOpen` with its id).
  */
 export function ServicesBar({ hook, onOpen, local }: { hook: ProvidersHook; onOpen: (id: string) => void; local?: React.ReactNode }) {
@@ -51,8 +52,8 @@ export function ServicesBar({ hook, onOpen, local }: { hook: ProvidersHook; onOp
   const rows = foldGroups(hook.state?.providers ?? []);
   /* OpenFilm's own first, then the others */
   const own = rows.find((p) => p.id === 'openfilm');
-  /* Local services has its own chip (`local`) */
-  const order = providerOrder(rows.filter((p) => p !== own && p.id !== 'local'));
+  /* Local services and ComfyUI, on the person's own computer, have chips of their own (`local`) */
+  const order = providerOrder(rows.filter((p) => p !== own && p.id !== 'local' && p.id !== 'comfyui'));
   const [all, setAll] = React.useState(false);
   const chip = (p: OwnProvider) => (
     <button key={p.id} type="button" onClick={() => onOpen(p.id)}
@@ -100,9 +101,9 @@ export function Card({ label, onClose, children }: { label: string; onClose: () 
     return () => window.removeEventListener('keydown', onKey, true);
   }, []);
   return createPortal(
-    <div className="fixed inset-0 z-[10070] grid place-items-center bg-black/45 p-6" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+    <div className="fixed inset-0 z-[10070] grid place-items-center bg-[var(--dialog-shade)] p-6" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
       <div role="dialog" aria-modal="true" aria-label={label}
-        className="relative flex max-h-[86dvh] w-[640px] max-w-full flex-col overflow-y-auto rounded-[16px] border border-[var(--border)] bg-[var(--bg-raised)] p-7 shadow-[0_24px_64px_-12px_rgba(0,0,0,0.5)]">
+        className="relative flex max-h-[86dvh] w-[640px] max-w-full flex-col overflow-y-auto rounded-[16px] border border-[var(--dialog-line)] bg-[var(--dialog-bg)] p-7 shadow-[var(--dialog-shadow)]">
         <DialogClose label={t('settings.done')} onClose={onClose} />
         {children}
       </div>
@@ -139,7 +140,7 @@ export function ProviderDialog({ provider: shown, hook, onClose }: { provider: O
   const site = siteOf(provider);
   const kinds = SERVICE_VERBS;
   const paid = provider.signIn ? t('settings.providers.balanceNote').replaceAll('{name}', provider.name)
-    : provider.keyless ? t('settings.providers.keyless').replaceAll('{name}', provider.name)
+    : provider.keyless ? t(provider.noKey ? 'settings.providers.noKeyNeeded' : 'settings.providers.keyless').replaceAll('{name}', provider.name)
       : t('settings.providers.keyNote');
   return (
     <Card label={provider.name} onClose={onClose}>

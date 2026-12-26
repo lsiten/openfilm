@@ -8,7 +8,7 @@ export const UPDATE_PACKAGES = Object.freeze({
   codex: '@openai/codex', claude: '@anthropic-ai/claude-code', copilot: '@github/copilot',
   opencode: '@opencode/cli', codebuddy: '@tencent-ai/codebuddy-code', qwen: '@qwen-code/qwen-code',
   kimi: '@moonshot-ai/kimi-code', minimax: '@minimax-ai/code',
-  qoder: '@qoder-ai/qodercli', grok: '@xai-official/grok', mimo: '@mimo-ai/cli',
+  qoder: '@qoder-ai/qodercli', grok: '@xai-official/grok', mimo: '@mimo-ai/cli', doubao: '@bytedance/doubao-cli',
 });
 const DAY = 24 * 60 * 60_000;
 const version = (text) => /\b(\d+\.\d+\.\d+(?:[-+][\w.-]+)?)\b/.exec(String(text ?? ''))?.[1] ?? null;
@@ -42,7 +42,19 @@ export function agentUpdatePlan(agent, { win = process.platform === 'win32', rea
   let real;
   try { real = realpath(agent.path); } catch { return { kind: 'link', url }; }
   // Bundled copies must be updated by their owning desktop app, never by installing another global CLI.
-  if (/\.app[\\/]Contents[\\/]|[\\/]Claude[\\/]claude-code[\\/]|[\\/]WindowsApps[\\/]|[\\/]resources[\\/]/i.test(real)) return { kind: 'link', url, managed: true };
+  const managedWindowsCopy = win && (
+    (id === 'codex' && /[\\/]OpenAI[\\/]Codex[\\/]bin[\\/]/i.test(real))
+    || (id === 'opencode' && /[\\/]ai\.opencode\.desktop[\\/]cli[\\/]/i.test(real))
+    || (id === 'copilot' && /[\\/]github-copilot-sdk[\\/](?:cli|runtime)[\\/]/i.test(real))
+  );
+  if (managedWindowsCopy || /\.app[\\/]Contents[\\/]|[\\/]Claude[\\/]claude-code[\\/]|[\\/]WindowsApps[\\/]|[\\/]resources[\\/]/i.test(real)) return { kind: 'link', url, managed: true };
+  /* Doubao CLI: its own `doubao update`, as its maker says (it asks to stop the instances still running, and keeps the
+     download it checked), started as the program found or, where that is the script npm's shim runs (Windows), as
+     the shim beside npm's node_modules */
+  if (id === 'doubao') {
+    const shim = win && /\.c?js$/i.test(agent.path) && /[\\/]node_modules[\\/]/i.test(real) ? child(real.replace(/[\\/]node_modules[\\/].*$/i, ''), 'doubao.cmd') : agent.path;
+    return { kind: 'command', command: `${win ? '& ' : ''}${quote(shim, win)} update` };
+  }
   const parts = real.split(/[\\/]/);
   const cask = parts.indexOf('Caskroom'), cellar = parts.indexOf('Cellar');
   const brew = cask >= 0 ? parts[cask + 1] : cellar >= 0 ? parts[cellar + 1] : null;
@@ -131,8 +143,8 @@ export function createAgentUpdates({ dataDir, getAgents, readVersion, onChange, 
     if (!agent?.path || !OWN_AGENT_IDS.includes(id)) return state(id);
     if (jobs.has(id)) return state(id);
     const previous = states.get(id), stamp = identity(agent.path);
-    const ttl = previous?.status === 'unknown' ? 30 * 60_000 : DAY;
-    if (!fresh && ['current', 'available', 'managed', 'unknown'].includes(previous?.status) && previous.identity === stamp && now() - previous.checkedAt < ttl) return previous;
+    const ttl = ['unknown', 'unconfirmed'].includes(previous?.status) ? 30 * 60_000 : DAY;
+    if (!fresh && ['current', 'available', 'managed', 'unknown', 'unconfirmed'].includes(previous?.status) && previous.identity === stamp && now() - previous.checkedAt < ttl) return previous;
     const task = Promise.resolve().then(async () => {
       const action = plan(agent);
       const same = previous?.identity === stamp;
@@ -211,8 +223,16 @@ export function createAgentUpdates({ dataDir, getAgents, readVersion, onChange, 
         } else if (completed) {
           jobs.delete(id);
           await check(id, { fresh: true });
-          if (completed.code !== 0 || state(id).status === 'available') publish(id, { ...state(id), status: 'error',
-            error: completed.code === null ? 'The update terminal was closed before completion.' : completed.code !== 0 ? `The update command exited with code ${completed.code}. Check its terminal output.` : 'The installer finished, but this program still reports an older version. Check its terminal output and installation path.' });
+          if (completed.code === null) {
+            // The fresh check may already have verified the update; never replace that result with a missing receipt.
+            if (state(id).status === 'available') publish(id, { ...state(id), status: 'unconfirmed',
+              error: completed.reason === 'terminal-closed'
+                ? completed.started
+                  ? 'The update command started, but its result could not be confirmed because the terminal closed. Retry the update, or run the command manually and check the version.'
+                  : 'The update terminal closed before the command result could be confirmed. Retry the update, or run the command manually and check the version.'
+                : 'The update command ended without a confirmed exit code. Retry the update, or run the command manually and check the version.' });
+          } else if (completed.code !== 0 || state(id).status === 'available') publish(id, { ...state(id), status: 'error',
+            error: completed.code !== 0 ? `The update command exited with code ${completed.code}. Check its terminal output.` : 'The installer finished, but this program still reports an older version. Check its terminal output and installation path.' });
         } else if (now() - job.startedAt > 15 * 60_000) {
           jobs.delete(id); publish(id, { ...state(id), status: 'error', error: 'No version change was detected. Check the update terminal, then check again.' });
         }
@@ -228,7 +248,7 @@ export function createAgentUpdates({ dataDir, getAgents, readVersion, onChange, 
     },
     start() {
       first = setTimeout(() => { lastSweep = now(); void checkAll(); }, 15_000); first.unref?.();
-      // Successful checks stay cached for a day; failed checks get another chance after 30 minutes.
+      // Successful checks stay cached for a day; unconfirmed or failed checks get another chance after 30 minutes.
       timer = setInterval(() => { void poll(); if (now() - lastSweep >= 30 * 60_000) { lastSweep = now(); void checkAll(); } }, 3000); timer.unref?.();
     },
     stop() { stopped = true; clearTimeout(first); clearInterval(timer); jobs.clear(); },

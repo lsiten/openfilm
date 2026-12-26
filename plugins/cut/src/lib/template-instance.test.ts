@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { filledTemplate, fillFor, filmLength, filmTemplate, isSlotSrc, markedClips, placeFrame, retimedTemplate, schemeColor, templateFolderOf, templateMark, templateMarks, templateOf, templateOfFolder, templateSlots, TEMPLATE_ATTR, withPlaceFrame } from './template-instance.ts';
+import { filmLength } from '@openfilm/film/page';
+import { filledTemplate, fillFor, filmTemplate, isSlotSrc, markedClips, placeFrame, retimedTemplate, schemeColor, templateFolderOf, templateMark, templateMarks, templateOf, templateOfFolder, templateSlots, TEMPLATE_ATTR, withPlaceFrame } from './template-instance.ts';
 
 const mark = (m: string, extra: Record<string, string> = {}) => ({ [TEMPLATE_ATTR]: m, ...extra });
 const tracks = [
@@ -90,6 +91,16 @@ test("a template put in as one compound clip: what its film offers, places, word
   assert.deepEqual(t.sounds, [{ clip: 'tune', src: '../../saved/openfilm/music-x.mp3' }]);
 });
 
+test("a preset put in as one compound clip: its lines of the library's words, each as its own inspector has them", () => {
+  const film = [
+    { clips: [{ id: 'big', src: '../../saved/大标题/saved/openfilm/text-text/text.html', at: 0, overrides: [{ at: '.t', text: '夏日\n旅行' }] }] },
+    { clips: [{ id: 'small', src: '../../saved/openfilm/text-text/text.html', at: 0.5 }] },
+  ];
+  const t = filmTemplate(film);
+  assert.deepEqual(t.words, [{ clip: 'big', name: '', at: '.t', text: '夏日\n旅行' }, { clip: 'small', name: '', at: '.t', text: null }]);
+  assert.deepEqual(t.places, [], 'words only: no place waits for a picture');
+});
+
 test("a place's picture framed: filling or whole, the point looked at, how near; read back as written", () => {
   assert.deepEqual(placeFrame('object-fit: cover'), { fit: 'cover', x: 0.5, y: 0.5, zoom: 1 });
   const style = withPlaceFrame('object-fit: cover; animation: kb 8s infinite', { fit: 'cover', x: 0.25, y: 0.5, zoom: 2 });
@@ -145,4 +156,7 @@ test('a color in a scheme', () => {
   assert.equal(schemeColor('mono', 'rgb(255, 0, 0)'), '#808080');
   assert.equal(schemeColor('warm', 'not a color'), null);
   assert.match(schemeColor('cool', '#ff9a3c')!, /^#[0-9a-f]{6}$/);
+  assert.equal(schemeColor('mono', 'rgba(255, 0, 0, 50%)'), '#80808080', 'a percentage alpha is a fraction');
+  assert.equal(schemeColor('mono', 'rgb(255 0 0 / 50%)'), '#80808080', 'in the space syntax too');
+  assert.equal(schemeColor('mono', 'rgb(300, 0, 0)'), '#808080', 'channels clamp to 255');
 });

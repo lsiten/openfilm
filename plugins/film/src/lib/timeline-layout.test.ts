@@ -1,10 +1,24 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFilm } from '../../lib/film-doc.mjs';
-import { layoutTracks, rulerMarks, rulerSteps, type TimelineFilm } from './timeline-layout.ts';
+import { trimFence } from './timeline-drag.ts';
+import { canvasTimeMs, clipLabel, filmZoomThumb, layoutTracks, ownName, rulerMarks, rulerSteps, type TimelineFilm } from './timeline-layout.ts';
 
 /* film.html changes at once on an edit or an undo; the preview's spans follow a moment later. The timeline draws
    (and edits from) film.html's times, so nothing is worked out from where clips were a version ago. */
+
+test('scrolling to the end leaves drop space at any zoom without adding a second empty view', () => {
+  for (const density of [0.025, 0.2, 2]) {
+    const extent = canvasTimeMs(40_000, 1000, density);
+    assert.equal((extent - 40_000) * density, 250);
+    const view = 1000 / density;
+    const thumb = filmZoomThumb({ zoom: extent / view, width: 1000, totalMs: extent, fromMs: extent - view, viewMs: view });
+    assert.ok(thumb.canDrag);
+    assert.equal(thumb.left + thumb.width, 1000);
+  }
+  assert.equal(canvasTimeMs(200, 1000, 1), 1000);
+  assert.equal(canvasTimeMs(0, 1000, 1), 1000);
+});
 
 const track = { index: 0, name: 'video', kind: 'video' };
 const video = (id: string, clip: number, startMs: number, durMs: number, inMs = 0) => ({
@@ -29,6 +43,40 @@ test('clips are drawn where film.html puts them, not where the last evaluation d
   assert.equal(row!.incomplete, true);
 });
 
+test('whole-track trim limits match individual trims for unsorted, coincident and overlapping clips', () => {
+  const videos = Array.from({ length: 128 }, (_, i) => ({
+    ...video('v' + i, i, ((i * 37) % 61) * 500, 100 + (i * 71) % 1100),
+    key: 'k' + (i % 23),
+  }));
+  const rows = layoutTracks({ scenes: [], sounds: [], captions: [], videos });
+  const blocks = rows.flatMap((row) => row.blocks);
+  assert.equal(blocks.length, videos.length);
+  for (const b of blocks) {
+    assert.equal(b.nextMs, trimFence(b, blocks.filter((o) => o.id !== b.id)).endMs, b.clipId);
+  }
+});
+
+test('only a matching page owns embedded video, falling back to location when an id is missing', () => {
+  const videos = ['id', 'different', 'noOwnerId', '', 'shared'].map((id, i) => video(id, i, i * 1000, 1000));
+  const scenes = videos.map((v, i) => ({ ...v, key: 'page' + i, label: 'page', src: 'page.html' }));
+  scenes[0]!.loc = 'other';
+  scenes[1]!.clipId = 'unrelated';
+  scenes[2]!.clipId = '';
+  scenes[3]!.clipId = 'pageId';
+  scenes.push({ ...scenes[4]!, key: 'own', src: videos[4]!.src });
+  const rows = layoutTracks({ scenes, sounds: [], captions: [], videos });
+  assert.deepEqual(rows.flatMap((r) => r.blocks).filter((b) => b.kind === 'video').map((b) => b.clipId), ['different']);
+});
+
+test('unlocated audio matches a repeated source only within both two-millisecond tolerances', () => {
+  const videos = [5000, 0, 10000].map((at, i) => video('v' + i, i, at, 1000));
+  const sounds = [4998, 5002, 5003, 5000].map((startMs, i) => ({
+    key: 'a' + i, kind: 'sfx' as const, src: videos[0]!.src, startMs, durMs: i === 3 ? 1003 : 998, track,
+  }));
+  const rows = layoutTracks({ scenes: [], sounds, captions: [], videos });
+  assert.deepEqual(rows.flatMap((r) => r.blocks).filter((b) => b.kind === 'sfx').map((b) => b.id).sort(), ['a2', 'a3']);
+});
+
 test('when film.html and the evaluation agree nothing changes', () => {
   const film: TimelineFilm = {
     scenes: [], sounds: [], captions: [], doc,
@@ -37,6 +85,23 @@ test('when film.html and the evaluation agree nothing changes', () => {
   const [row] = layoutTracks(film);
   assert.deepEqual(row!.blocks.map((b) => [b.startMs, b.endMs]), [[0, 2000], [2000, 4000], [4000, 10_000]]);
   assert.equal(row!.incomplete, undefined);
+});
+
+test('a clip the person marked with a color (its data-label) is drawn in it; a color the timeline has not, none', () => {
+  const marked = { ...doc, tracks: [{ clips: [
+    { ...doc.tracks[0]!.clips[0]!, attrs: { 'data-label': 'orange', 'data-name': 'Opening' } },
+    { ...doc.tracks[0]!.clips[1]!, attrs: { 'data-label': 'chartreuse' } },
+    doc.tracks[0]!.clips[2]!,
+  ] }] };
+  const film: TimelineFilm = {
+    scenes: [], sounds: [], captions: [], doc: marked,
+    videos: [video('open', 0, 0, 2000, 2000), video('open-b', 1, 2000, 2000, 4000), video('slow', 2, 4000, 6000, 6000)],
+  };
+  const [row] = layoutTracks(film);
+  assert.deepEqual(row!.blocks.map((b) => b.label ?? null), ['orange', null, null]);
+  assert.equal(clipLabel({ attrs: { 'data-label': 'teal' } }), 'teal');
+  assert.equal(clipLabel({ attrs: { 'data-label': 'Teal' } }), null);
+  assert.equal(clipLabel(undefined), null);
 });
 
 test('a clip is called by its file\'s name, as in any editor, not by its id', () => {
@@ -124,4 +189,11 @@ test('the main track is marked: the lowest picture track, as the magnet takes it
   const low = (id: string, clip: number, startMs: number, durMs: number, inMs: number) => ({ ...video(id, clip, startMs, durMs, inMs), loc: `film.html#1.${clip}`, track: { index: 1, name: 'video', kind: 'video' } });
   const rows = layoutTracks({ scenes: [], sounds: [], captions: [], doc: two, videos: [top, low('open', 0, 0, 2000, 2000), low('open-b', 1, 2000, 2000, 4000), low('slow', 2, 4000, 6000, 6000)] });
   assert.deepEqual(rows.map((r) => [r.docIndex, Boolean(r.main)]), [[0, false], [1, true]]);
+});
+
+test("a clip is called by the name given it in Studio, else by the preset it came in as, else by its file", () => {
+  assert.equal(ownName({ attrs: { 'data-name': ' 开场 ', 'data-preset': '大标题' } }), '开场');
+  assert.equal(ownName({ attrs: { 'data-preset': '大标题' } }), '大标题');
+  assert.equal(ownName({ attrs: { 'data-name': '  ' } }), null);
+  assert.equal(ownName({}), null);
 });

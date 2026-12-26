@@ -24,15 +24,22 @@ import { MENU, MENU_ROW } from './menu-style';
 import { SoundCard } from './sound';
 import { CanvasVideo } from './video';
 
-/** below this zoom a node is only its outline (its picture, its words are not drawn) */
-export const FAR = 0.35;
 const MOD = typeof navigator !== 'undefined' && /mac/i.test(navigator.platform) ? '⌘' : 'Ctrl+';
-export const farSelector = (s: { transform: [number, number, number] }) => s.transform[2] < FAR;
 
 export const KIND_ICON = { video: Video, image: ImageIcon, audio: Music, mg: Clapperboard, other: FileQuestion } as const;
 export const MAKE_ICON = { image: ImageIcon, video: Video, sfx: AudioLines, music: Music, tts: Mic } as const;
 const RESIZE_HANDLE = '!h-2 !w-2 !rounded-[2px] !border-0 !bg-[var(--cv-ring)]';
-const CARD_TITLE = 'absolute bottom-full left-0 right-0 z-10 flex h-6 items-center gap-1 text-[13px] leading-5 text-[var(--cv-label)]';
+/** a card's or a group's name row: the same size on the screen however far the board is zoomed (cv-title, globals.css) */
+/**
+ * Whether a card's name row is left out at the board's zoom: the card too narrow on the screen for a name (under 64),
+ * or, in a group, its name would reach into the group's own (its top nearer the group's than a name row is tall).
+ */
+const titleHidden = (id: string) => (s: { nodeLookup: Map<string, { parentId?: string; position: { y: number }; width?: number; measured?: { width?: number } }>; transform: [number, number, number] }) => {
+  const node = s.nodeLookup.get(id);
+  const zoom = s.transform[2];
+  return Boolean(node && (((node.width ?? node.measured?.width ?? 0) * zoom < 64) || (node.parentId && node.position.y * zoom < 26)));
+};
+const CARD_TITLE = 'cv-title absolute bottom-full left-0 z-10 flex h-6 items-center gap-1 text-[13px] leading-5 text-[var(--cv-label)]';
 
 /** A group's tint: its frame's fill and line, its name's chip, by its color (muted, so what is in it leads). */
 export const FRAME_COLOR: Record<GroupColor, { line: string; fill: string; dot: string }> = {
@@ -142,7 +149,7 @@ const aspectOf = (file: WorkspaceResource | null | undefined) =>
 const ratioAspect = (ratio: string) => { const [w, h] = ratio.split(':').map(Number); return w && h ? w / h : undefined; };
 
 /** What every node is drawn in: its name row above, its card, its sides. */
-function Frame({ id, selected, icon: Icon, title, meta, by, note, end, aspect, children, ins, outs, tone = 'card', fill, onRename, pending }: {
+function Frame({ id, selected, icon: Icon, title, meta, by, note, end, aspect, children, ins, outs, tone = 'card', fill, onRename, renameLabel, pending }: {
   id: string; selected: boolean; icon: React.ComponentType<{ size?: number; className?: string }>; title: string; meta?: string | null;
   by?: CanvasNode['by']; note?: React.ReactNode;
   /** what ends its name row, right of `meta` (a making node's versions) */
@@ -151,11 +158,11 @@ function Frame({ id, selected, icon: Icon, title, meta, by, note, end, aspect, c
   aspect?: number; children: React.ReactNode; ins?: boolean; outs?: boolean; tone?: 'card' | 'quiet';
   /** a tint over the card (a note's color) */
   fill?: string;
-  onRename?: (title: string) => void; pending?: boolean;
+  onRename?: (title: string) => void; renameLabel?: string; pending?: boolean;
 }) {
   const board = useBoard();
-  const far = useStore(farSelector);
   const resizing = useStore((state) => Boolean(state.nodeLookup.get(id)?.resizing));
+  const hideTitle = useStore(titleHidden(id));
   /* a card off its picture's shape (stretched before it was kept to it): put back in it, as wide as it is */
   const shapeOff = useStore((state) => {
     const node = state.nodeLookup.get(id);
@@ -181,12 +188,12 @@ function Frame({ id, selected, icon: Icon, title, meta, by, note, end, aspect, c
   const card = `relative h-full w-full overflow-hidden rounded-[var(--cv-card-radius)] border transition-[border-color] duration-150 ${tone === 'quiet' ? 'bg-[var(--cv-card-2)]' : 'bg-[var(--cv-card)]'} ${selected ? '!border-[var(--cv-ring)]' : '!border-[var(--cv-card-line)]'}`;
   return (
     <div className="group relative h-full w-full">
-      {far && draft === null ? null : (
+      {hideTitle && draft === null ? null : (
         <div data-canvas-node-header={onRename ? '' : undefined}
-          className={`${CARD_TITLE} ${onRename ? 'nopan cursor-grab active:cursor-grabbing' : 'pointer-events-none'} mb-0.5`}>
+          className={`${CARD_TITLE} ${onRename ? 'nopan cursor-grab active:cursor-grabbing' : 'pointer-events-none'}`}>
           <Icon size={14} className="shrink-0" />
           {onRename && draft !== null ? (
-            <input data-canvas-title="" aria-label={t('plugin.canvas.canvas.video.rename')} autoFocus maxLength={120}
+            <input data-canvas-title="" aria-label={renameLabel ?? t('plugin.canvas.canvas.video.rename')} autoFocus maxLength={120}
               value={draft} onChange={(event) => setDraft(event.currentTarget.value)}
               onFocus={(event) => event.currentTarget.select()}
               onClick={(event) => event.stopPropagation()}
@@ -213,7 +220,7 @@ function Frame({ id, selected, icon: Icon, title, meta, by, note, end, aspect, c
           <span className="flex-1" />
           {note}
           {by ? <ByAgent by={by} /> : null}
-          {meta ? <span className="shrink-0 tabular-nums">{meta}</span> : null}
+          {meta ? <span className="cv-title-meta shrink-0 tabular-nums">{meta}</span> : null}
           {end}
         </div>
       )}
@@ -271,7 +278,7 @@ function Making({ since, typical, onStop }: { since: number; typical: number | n
 function Shown({ id, file, selected, words }: { id: string; file: WorkspaceResource; selected: boolean; words?: string }) {
   const board = useBoard();
   const src = board.sources.file(file);
-  if (file.kind === 'image') return <img src={src} alt="" draggable={false} loading="lazy" className="cv-checker block h-full w-full object-cover" />;
+  if (file.kind === 'image') return <img src={board.sources.still?.(file) ?? src} alt="" draggable={false} loading="lazy" className="cv-checker block h-full w-full object-cover" />;
   if (file.kind === 'video') {
     return <CanvasVideo key={src} id={id} file={file} selected={selected} />;
   }
@@ -318,14 +325,14 @@ export function FileNodeView({ id, data, selected }: NodeProps<FileNode>) {
   const replacing = board.uploading?.(id);
   const Icon = KIND_ICON[data.upload?.kind ?? file?.kind ?? 'other'];
   const title = data.upload?.name ?? data.title ?? file?.name ?? data.path.split('/').pop() ?? data.path;
-  const rename = file?.kind === 'video' && !board.readOnly ? (name: string) => {
+  const rename = (file?.kind === 'video' || file?.kind === 'image') && !board.readOnly ? (name: string) => {
     board.willChange();
     board.setData(id, { title: name || undefined });
   } : undefined;
   return (
     <div className="h-full w-full">
       <ActionBar id={id} file={file} />
-      <Frame id={id} selected={selected} icon={Icon} title={title} meta={sizeOf(file)} by={data.by} onRename={rename} pending={Boolean(data.upload)} aspect={aspectOf(file)}>
+      <Frame id={id} selected={selected} icon={Icon} title={title} meta={sizeOf(file)} by={data.by} onRename={rename} renameLabel={file?.kind === 'image' ? t('plugin.canvas.canvas.panel.renamePicture') : undefined} pending={Boolean(data.upload)} aspect={aspectOf(file)}>
         <div className="relative" style={boxStyle(sized, file)}>
           {data.upload ? <UploadPanel upload={data.upload} /> : replacing ? <UploadPanel upload={replacing} /> : file ? <Shown id={id} file={file} selected={selected} />
               : <div className="flex h-full w-full items-center justify-center gap-2 px-3 text-center text-[12px] text-[var(--cv-label)]"><FileQuestion size={14} />{t('plugin.canvas.canvas.missing')}</div>}
@@ -558,8 +565,10 @@ export function FrameNodeView({ id, data, selected }: NodeProps<FrameNode>) {
   };
   const bar = 'flex h-8 items-center gap-1.5 rounded-[8px] px-2 text-[13px] text-[var(--cv-ink)] transition hover:bg-[var(--cv-float-hover)] disabled:opacity-40';
   return (
-    <div className="relative h-full w-full rounded-[var(--cv-card-radius)] border transition-[border-color] duration-150"
+    <div className="group relative h-full w-full rounded-[var(--cv-card-radius)] border transition-[border-color] duration-150"
       style={{ borderColor: selected ? 'var(--cv-ring)' : paint.line, background: paint.fill }}>
+      <Handle type="source" position={Position.Right} className={ANCHOR} isConnectable={!board.readOnly} />
+      {!board.readOnly ? <SideHandle id={id} side="source" selected={selected} /> : null}
       <NodeResizer isVisible={selected && !board.readOnly} minWidth={160} minHeight={120} lineClassName="!border-transparent"
         handleClassName={RESIZE_HANDLE} onResizeStart={board.willChange} />
       {selected && !board.readOnly && board.single === id ? (
@@ -594,7 +603,7 @@ export function FrameNodeView({ id, data, selected }: NodeProps<FrameNode>) {
       ) : null}
       {/* its title bar, what holds it: a drag moves it with what is in it, a click picks it (⇧ adds it), a double click
           names it. Inside it the board is the board (globals.css): a drag there draws a selection box. */}
-      <div className={`cv-group-head nopan mb-0.5 cursor-grab active:cursor-grabbing ${CARD_TITLE}`}
+      <div className={`cv-group-head nopan cursor-grab active:cursor-grabbing ${CARD_TITLE}`}
         onPointerDown={(event) => { if (event.button === 0 && !editing && !(selected && !event.shiftKey && !event.metaKey && !event.ctrlKey)) board.select(id, event.shiftKey || event.metaKey || event.ctrlKey); }}
         onDoubleClick={(event) => { event.stopPropagation(); rename(); }}>
         {editing ? (
@@ -660,6 +669,7 @@ export function MakeNodeView({ id, data, selected }: NodeProps<MakeNode>) {
       <ActionBar id={id} file={file} empty={media === 'audio' ? undefined : media} />
       <MakePanel id={id} data={data} />
       <Frame id={id} selected={selected} icon={Icon} title={data.title ?? (data.preset ? t(`plugin.canvas.canvas.presets.names.${data.preset}`) : t(`plugin.canvas.canvas.titles.${data.make}`).replace('{n}', String(n)))} meta={meta} by={data.by} onRename={rename}
+        renameLabel={media === 'image' ? t('plugin.canvas.canvas.panel.renamePicture') : undefined}
         aspect={file ? aspectOf(file) : media === 'audio' ? undefined : ratioAspect(ratio)}
         ins={media !== 'audio'}
         note={board.stale.has(id) ? <span className="pointer-events-auto shrink-0 text-amber-500/90" title={t('plugin.canvas.canvas.make.staleTip')}>{t('plugin.canvas.canvas.make.stale')}</span> : null}
@@ -678,7 +688,7 @@ export function MakeNodeView({ id, data, selected }: NodeProps<MakeNode>) {
                   className="nodrag nowheel cv-bar-bottom absolute right-0 top-full z-30 mt-1.5 grid max-h-[260px] w-max grid-cols-3 gap-1.5 overflow-y-auto rounded-xl border-[0.5px] !border-[var(--cv-float-line)] bg-[var(--cv-float)] p-1.5 shadow-[var(--cv-float-shadow)]">
                   {versions.map((path, i) => {
                     const version = board.fileOf(path);
-                    const thumb = version ? (version.kind === 'image' ? board.sources.file(version) : board.sources.poster?.(version)) : undefined;
+                    const thumb = version ? (version.kind === 'image' ? board.sources.still?.(version) ?? board.sources.file(version) : board.sources.poster?.(version)) : undefined;
                     return (
                       <button key={path} type="button" title={t('plugin.canvas.canvas.make.version').replace('{n}', String(i + 1)).replace('{total}', String(versions.length))}
                         onClick={() => { board.willChange(); board.setData(id, { path }); setVersionsOpen(false); }}
@@ -732,9 +742,9 @@ export function CutNodeView({ id, data, selected }: NodeProps<CutNode>) {
             <div className="nowheel grid h-full grid-cols-2 content-start gap-2 overflow-y-auto p-3">
               {shots.map((shot, i) => {
                 const file = board.fileOf(shot.path!);
-                const thumb = file ? (file.kind === 'image' ? board.sources.file(file) : board.sources.poster?.(file)) : undefined;
+                const thumb = file ? (file.kind === 'image' ? board.sources.still?.(file) ?? board.sources.file(file) : board.sources.poster?.(file)) : undefined;
                 return (
-                  <div key={shot.edge} className="relative aspect-video overflow-hidden rounded-lg bg-[var(--cv-card-2)]">
+                  <div key={shot.edge + ':' + shot.from} className="relative aspect-video overflow-hidden rounded-lg bg-[var(--cv-card-2)]">
                     {thumb ? <img src={thumb} alt="" draggable={false} className="h-full w-full object-cover" />
                       : <span className="flex h-full w-full items-center justify-center text-[var(--cv-ghost)]">{file?.kind === 'audio' ? <Music size={16} /> : <Video size={16} />}</span>}
                     <span className="absolute left-1 top-1 flex h-4 min-w-4 items-center justify-center rounded bg-black/55 px-1 text-[10px] font-medium text-white backdrop-blur-sm">{i + 1}</span>

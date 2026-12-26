@@ -1,12 +1,113 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import child, { spawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { syncBuiltinESMExports } from 'node:module';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { chunkFolder, chunkStore, chunksOf, removeLetGo, settingsOf, signature, sweep } from './render-resume.mjs';
+import { alignRateWindows, checkedParts, chunkFolder, chunkStore, chunksOf, removeLetGo, settingsOf, signature, sweep } from './render-resume.mjs';
+import { framesIn } from './direct.mjs';
+import { checkedSurfaceHash } from './surface-check.mjs';
 
 const scratch = () => mkdtempSync(join(tmpdir(), 'of-resume-'));
+
+test('checkpoint probes are bounded, publish in order and drain active checks on error', async () => {
+  const first = Promise.withResolvers();
+  const order = [];
+  const completed = await checkedParts([1, 2, 3], 2, async n => {
+    order.push(n);
+    if (n === 1) await first.promise;
+    if (n === 2) first.resolve();
+    if (n === 1) assert.deepEqual(order, [1, 2]);
+    return n !== 2;
+  });
+  assert.deepEqual(completed, [{ chunk: 1, result: true }, { chunk: 2, result: false }, { chunk: 3, result: true }]);
+  const closed = [];
+  const failed = checkedParts([1, 2, 3], 2, async n => {
+    if (n === 1) throw new Error('bad stream');
+    await new Promise(resolve => setImmediate(resolve));
+    closed.push(n);
+  });
+  await assert.rejects(failed, /bad stream/);
+  assert.deepEqual(closed, [2]);
+  await assert.rejects(checkedParts([], 0, async () => true), /concurrency/);
+});
+
+test('a late external request or color failure invalidates even previously checked parts', async t => {
+  const dir = scratch();
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
+  let external = false, colorFailed = false;
+  const store = chunkStore(dir, join(dir, 'out.mp4'), '.mp4', { canReuse: () => !external && !colorFailed });
+  t.after(() => store.close(true));
+  await store.start('resume');
+  const chunks = chunksOf(0, 6 * 30, 30);
+  for (const chunk of chunks) {
+    writeFileSync(store.drawing(chunk), 'checkpoint');
+    await store.finished(chunk, new Map());
+  }
+  for (const invalidAt of [0, 2]) {
+    external = colorFailed = false;
+    const probes = [];
+    const saved = await checkedParts(chunks, 2, async chunk => {
+      probes.push(chunk);
+      await new Promise(resolve => setImmediate(resolve));
+      if (chunk === chunks[invalidAt]) {
+        if (invalidAt === 0) external = true;
+        else colorFailed = true;
+      }
+      return 'verified stream';
+    }, { ready: store.done });
+    assert.deepEqual(saved, []);
+    assert.deepEqual(probes, chunks.slice(0, invalidAt + 2), 'no further files were opened');
+  }
+});
+
+test('checkpoint cancellation drains packet and surface probes through child close', { timeout: 5000 }, async t => {
+  const active = [];
+  t.mock.method(child, 'execFile', (tool, args, options, done) => {
+    assert.equal(tool, 'ffprobe');
+    // The process has exited. Its file and stdio handles have not closed.
+    const proc = Object.assign(new EventEmitter(), { pid: 1, exitCode: 0 });
+    active.push({ proc, done });
+    return proc;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  const control = new AbortController(), { signal } = control;
+  const reason = new Error('browser closed');
+  let finished = false;
+  const checking = checkedParts([1, 2, 3], 2, n => n === 1 ? framesIn('a.mp4', signal)
+    : checkedSurfaceHash('b.mp4', { size: { w: 128, h: 72 }, rate: { num: 30, den: 1 }, count: 8, signal }),
+  { signal }).finally(() => { finished = true; });
+  const failure = assert.rejects(checking, error => error === reason);
+  control.abort(reason);
+  for (const { done } of active) done(new Error('cancelled'), '', '');
+  assert.equal(active.length, 2);
+  for (const { proc } of active) {
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(finished, false, 'cleanup is still blocked');
+    proc.emit('close');
+  }
+  await failure;
+  assert.equal(active.length, 2, 'no probes launched after cancellation');
+});
+
+test('draft staging never sweeps siblings or leaves a failed layer in the export', async () => {
+  const dir = scratch();
+  try {
+    const sibling = '.parts-99999999-neighbour';
+    mkdirSync(join(dir, sibling));
+    const store = chunkStore(dir, join(dir, 'layer.mov'), '.mov', { ephemeral: true });
+    await store.start('draft');
+    const chunk = { a: 0, b: 3 };
+    writeFileSync(store.drawing(chunk), 'picture');
+    await store.finished(chunk, new Map());
+    assert.ok(existsSync(store.file(chunk)));
+    store.close(false);
+    assert.deepEqual(readdirSync(dir), [sibling]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
 
 test('a film is cut in chunks of whole seconds, one to ten, by its frames alone: every frame once, in order, each seam on a whole millisecond', () => {
   const cover = (chunks, f0, f1) => {
@@ -98,7 +199,7 @@ test('a stopped render keeps its whole chunks; the next with the same settings a
     await store.finished(c0, used);
     draw(store, c1); // cut off as it was drawn
     store.close(false);
-    assert.deepEqual(readdirSync(store.folder).sort(), ['chunk-0-30.mp4', 'resume.json']);
+    assert.deepEqual(readdirSync(store.folder).sort(), ['chunk-0-30.mp4', ...(process.platform === 'darwin' ? ['chunks.log'] : []), 'resume.json']);
 
     /* the same settings, the files as they were: the chunk is used, the one cut off drawn again */
     store = chunkStore(renderDir, out, '.mp4');
@@ -131,6 +232,28 @@ test('a stopped render keeps its whole chunks; the next with the same settings a
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('macOS resume redraws a rewritten, truncated, or unrecorded chunk and retains its verified neighbors', { skip: process.platform !== 'darwin' }, async () => {
+  const dir = scratch();
+  const open = () => chunkStore(dir, join(dir, 'film.mp4'), '.mp4');
+  const chunks = chunksOf(0, 120, 30);
+  try {
+    let store = open();
+    await store.start('same film');
+    for (const c of chunks.slice(0, 3)) {
+      writeFileSync(store.drawing(c), 'original');
+      await store.finished(c, new Map());
+    }
+    store.close(false);
+    writeFileSync(store.file(chunks[0]), 'modified');
+    writeFileSync(store.file(chunks[1]), '');
+    writeFileSync(store.file(chunks[3]), 'original');
+    store = open();
+    await store.start('same film');
+    assert.deepEqual(chunks.map(c => store.done(c)), [false, false, true, false]);
+    store.close(true);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('Windows 不续用修复前渲染的视频分块', { skip: process.platform !== 'win32' }, async () => {
@@ -197,9 +320,12 @@ test('chunks no one resumed in two weeks, and the parts of a process that is gon
     writeFileSync(join(owned, 'owner'), String(living.pid));
     for (const pid of [dead.pid, living.pid, process.pid]) mkdirSync(join(dir, `.parts-${pid}`));
     mkdirSync(join(dir, `.parts-${dead.pid}-0a1b2c`));
+    /* the pages' pictures a composing render left (held on Windows past its end), and a running one's */
+    mkdirSync(join(dir, `.pages-${dead.pid}-Ab12Cd`));
+    mkdirSync(join(dir, `.pages-${living.pid}-Ef34Gh`));
     mkdirSync(join(dir, 'kept-render.mp4'));
     sweep(dir);
-    assert.deepEqual(readdirSync(dir).sort(), ['.chunks-owned', '.chunks-recent', `.parts-${living.pid}`, `.parts-${process.pid}`, 'kept-render.mp4'].sort());
+    assert.deepEqual(readdirSync(dir).sort(), ['.chunks-owned', '.chunks-recent', `.pages-${living.pid}-Ef34Gh`, `.parts-${living.pid}`, `.parts-${process.pid}`, 'kept-render.mp4'].sort());
   } finally {
     living.kill();
     rmSync(dir, { recursive: true, force: true });
@@ -271,7 +397,7 @@ test('a manifest or chunk another program holds (Windows: EBUSY) is waited for, 
     await store.finished(c0, used);
     assert.equal(store.file(c0), join(store.folder, 'chunk-0-30.mp4'));
     store.close(false);
-    assert.deepEqual(readdirSync(store.folder).sort(), ['chunk-0-30.mp4', 'resume.json']);
+    assert.deepEqual(readdirSync(store.folder).sort(), ['chunk-0-30.mp4', ...(process.platform === 'darwin' ? ['chunks.log'] : []), 'resume.json']);
 
     /* held for good, as 2026-11-30's 剪映 drafts: every chunk is still there to join, from where it was drawn, and the
        render keeps nothing (a later one could not know what its chunks were drawn from) */
@@ -303,4 +429,55 @@ test('a manifest or chunk another program holds (Windows: EBUSY) is waited for, 
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('a finished part with an external input stays usable for assembly and cannot be recovered after interruption', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'openfilm-remote-checkpoint-'));
+  const out = join(dir, 'film.mp4'), first = { a: 0, b: 12 }, second = { a: 12, b: 24 };
+  let local = true;
+  try {
+    const store = chunkStore(dir, out, '.mp4', { canReuse: () => local });
+    await store.start('same-settings');
+    writeFileSync(store.drawing(first), 'local bytes');
+    await store.finished(first, new Map());
+    local = false;
+    writeFileSync(store.drawing(second), 'remote bytes');
+    await store.finished(second, new Map());
+    assert.equal(readFileSync(store.file(second), 'utf8'), 'remote bytes');
+    assert.equal(store.done(first), false);
+    store.close(false);
+    const retry = chunkStore(dir, out, '.mp4');
+    await retry.start('same-settings');
+    assert.equal(retry.done(first), true);
+    assert.equal(retry.done(second), false);
+    retry.close(true);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('target-bitrate windows can use more already validated footage without reducing their minimum duration', () => {
+  const frames = (pairs) => pairs.map(([a, b]) => ({ a, b }));
+  const runs = [{ a: 0, b: 480, composed: true }, { a: 480, b: 600, composed: false }, { a: 600, b: 720, composed: true }];
+  assert.deepEqual(alignRateWindows(frames([[0, 300], [300, 720]]), runs, 60, 5), frames([[0, 420], [420, 720]]));
+  const original = frames([[20, 320], [320, 741]]);
+  for (const composed of [true, false]) {
+    assert.deepEqual(alignRateWindows(structuredClone(original), [{ a: 20, b: 741, composed }], 60000 / 1001, 5), original);
+  }
+  assert.deepEqual(alignRateWindows(frames([[4, 180]]), [], 30, 5), frames([[4, 180]]));
+  // A native opening shorter than the target window cannot become an independent rate-controlled encoder.
+  assert.deepEqual(alignRateWindows(frames([[0, 150], [150, 350]]), [{ a: 0, b: 130, composed: true }, { a: 130, b: 350, composed: false }], 30, 5), frames([[0, 150], [150, 350]]));
+});
+
+test('a rate-controlled cut can move to a partial second on a 29.97 fps timeline', () => {
+  const fps = 30000 / 1001;
+  const input = chunksOf(17, 378, fps, 5);
+  assert.deepEqual(input, [{ a: 17, b: 167 }, { a: 167, b: 378 }]);
+  const runs = [{ a: 17, b: 199, composed: true }, { a: 199, b: 378, composed: false }];
+  assert.deepEqual(alignRateWindows(input, runs, fps, 5), [{ a: 17, b: 199 }, { a: 199, b: 378 }]);
+});
+
+test('a long render keeps the original split between its concurrent composition and page queues', () => {
+  const windows = [{ a: 0, b: 600 }, { a: 600, b: 1200 }, { a: 1200, b: 1800 }];
+  const runs = [{ a: 0, b: 720, composed: true }, { a: 720, b: 900, composed: false }, { a: 900, b: 1800, composed: true }];
+  // Moving the two boundaries to 720 and 1020 would leave the page queue only half as much work.
+  assert.deepEqual(alignRateWindows(structuredClone(windows), runs, 60, 5), windows);
 });

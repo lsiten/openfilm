@@ -23,10 +23,13 @@ From the root:
 | `pnpm dev` | Studio from source (packages/openfilm's `dev`), apart from an installed OpenFilm |
 | `pnpm dev:desktop` | the desktop app from source, as "OpenFilm Dev" |
 | `pnpm test` | every package's tests |
+| `pnpm test:quick` | all the quick PR tests, without a browser, FFmpeg or GPU |
 | `pnpm typecheck` | every package's types |
 | `pnpm build` | Studio's editor and the desktop app's window |
 | `pnpm audit:public` | what must not be in a public repository: secrets (gitleaks), home folders, paths out of the repository, prose in another language than English outside the translations, dependencies outside this workspace |
 | `pnpm check:pack` | packs `openfilm` as npm would get it, lists its files and checks them |
+| `pnpm check:local` | local tests, type checks, public audit, Git history scan and package checks (requires gitleaks) |
+| `pnpm pr` | open a pull request using GitHub CLI |
 | `pnpm changeset` | adds a changeset to your pull request (below, Releases) |
 
 `pnpm --filter <package> <script>` runs one package's script; the packages are `openfilm`, `@openfilm/shared` and
@@ -129,16 +132,29 @@ for something new; `major` only by agreement), and write a line for the changelo
 file it writes in `.changeset/`. A change to tests, docs or CI alone needs none (`pnpm changeset --empty` says so).
 Each line in the changelog links its pull request and thanks its author.
 
-All the packages share one version. When changesets reach `main`, the release workflow opens a "Version packages"
-pull request that bumps it and writes the changelogs; merging it publishes `openfilm` to npm (with provenance, from CI
-only). Then a maintainer pushes the tag `v<version>`: the desktop workflow builds the app, signs and notarizes it, and
-puts the release whole into OpenFilm's downloads bucket. Nobody gets it until a maintainer publishes it to a channel
-(beta, or stable, possibly to a share of installs first); the website's download links and the apps' update checks
-follow what each channel names.
+Before a release, run the full Windows and macOS suites from **Actions → ci**. Check Metal, CUDA and WebGPU
+on machines with the corresponding hardware. Hosted runners may lack the required devices.
+
+All the packages share one version, and a maintainer releases it from their own computer:
+
+1. A release pull request runs `pnpm changeset version` (with `GITHUB_TOKEN` set, for the changelog's links), which
+   bumps the packages and writes the changelogs, and gives the version its entry in
+   `packages/openfilm/studio/ui/src/lib/whats-new.ts`. It is merged once `pnpm check:local` passes.
+2. `pnpm changeset publish` publishes `openfilm` to npm from that commit, with two-factor authentication.
+3. The desktop app is built on an Apple silicon Mac with `pnpm --filter @openfilm/desktop release --official` (signed
+   and notarized), adding `--platform=win --arch=x64` for Windows and `--platform=linux --arch=x64` for Linux (`.deb`
+   and AppImage). There is no Intel Mac build since 0.5.7: openfilm.dev keeps Intel Macs on 0.5.6.
+   `apps/desktop/scripts/upload-release.mjs` puts the release whole into OpenFilm's downloads bucket.
+4. Nobody gets it until a maintainer publishes it to a channel (beta, or stable, possibly to a share of installs
+   first). The website's download links and the apps' update checks follow what each channel names.
+5. The tag `v<version>` on that commit records the release. The **release** and **desktop** workflows run only by
+   hand, as fallbacks.
+
+A version is released once: whatever is merged after it goes into the next version.
 
 ### Versions
 
-OpenFilm follows Semantic Versioning, as VS Code, Electron and Node.js do:
+OpenFilm follows Semantic Versioning:
 
 - `x.y.0` is a **release**, which brings new things. It gets a GitHub Release with the installers and notes in the form
   below, and an announcement in Discussions.
@@ -184,8 +200,9 @@ summary and the kinds of change it brings, but no highlights.
 
 ## Where to start
 
-Issues labeled `good first issue` are small and say what is needed; `help wanted` ones are bigger. Say on the issue
-that you are taking it, and open one before starting a large change, so nobody does it twice. Questions go to
+Issues labeled `good first issue` are small and say what is needed; `help wanted` ones are bigger. To take one, say so
+on the issue and start once a maintainer assigns it to you: an issue with an assignee is taken, so nobody does it
+twice. For a large change, open an issue first and take it the same way. Questions go to
 [Discussions](https://github.com/openfilm/openfilm/discussions).
 
 ## What we keep small
@@ -207,19 +224,14 @@ that you are taking it, and open one before starting a large change, so nobody d
 ### Which services are built in
 
 A built-in provider reads as a service OpenFilm vouches for: people hand it their keys, their prompts and their
-footage. So we hold one standard for every one:
+footage. So only one kind is built in:
 
-- **An internationally known company, or a leading name in its field**, offering **its own** service (its own models,
-  its own index, its own voices). These can be proposed directly.
-- **Any other service** is welcome to show it belongs: open an issue first, before writing code, with material on
-  - **scale**: the requests it serves, the customers or products that rely on it;
-  - **stability**: its uptime, how long it has run, how it announces changes and retires models;
-  - **privacy and security**: what it keeps of a request, for how long, where, and who can see it (its policy,
-    links to it).
+- **A major company, or a well-known name in its field**, offering **its own** service (its own models, its own
+  index, its own voices). It can be proposed directly, with a pull request.
 
-  We look at it with you, and say yes or no with the reason before you spend time on a pull request.
-- **A service that resells or routes other companies' models** is not built in, however good its API: those models
-  reach OpenFilm through their makers, or through a provider that is already built in.
+No other service is built in, whatever material comes with it, and we don't review proposals for one. Neither is a
+service that resells or routes other companies' models, however good its API: those models reach OpenFilm through
+their makers, or through a provider that is already built in.
 
 Every service, built in or not, works with OpenFilm today through **Settings › Services › Custom services**: any
 HTTP service with its address, a key if it has one, and a few words about it; the agent calls it from there, and the
@@ -236,7 +248,7 @@ plugin that brings a service, in the order of their manifests. [plugins/groq/](p
 from. Its pull request comes with:
 
 - **Tests against a fake service** on 127.0.0.1, beside its code, as `groq.test.mjs` does: what is sent, what lands in
-  the project, and what the person is told when it fails. CI runs them with no key.
+  the project, and what the person is told when it fails. The full suite runs them with no key.
 - **What the real service did**, in the description: the commands you ran with your own key, what they printed, and
   a sample of what it made (an audio file, a picture). **Never a key**: not in the code, the tests, the description
   or a screenshot. We do not ask for one.
@@ -254,9 +266,27 @@ showed. When a service changes and its provider breaks, whoever added it is aske
 
 ## Pull requests
 
-Keep each one to one change, with a test when it fixes a bug. `pnpm test` and `pnpm typecheck` must pass on macOS,
-Windows and Linux (CI runs all three, and all three must pass), and `pnpm audit:public` must find nothing. A
-maintainer reviews every pull request, and may ask for changes. It is squash-merged, so its title becomes the
+Keep each PR to one change, with a test when it fixes a bug. Link its issue and say how you checked it; when it
+changes what people see, show it before and after, in screenshots or a recording. Run `pnpm typecheck`, `pnpm test`
+and `pnpm audit:public` locally. Use `pnpm check:local` for the full set including the package and Git history.
+
+After pushing your branch, run `pnpm pr --title "…" --body "…"` with GitHub CLI signed in. Add `--draft` for work
+in progress or `--base <branch>` for a stacked PR.
+
+For a ready PR, **ci** runs one Linux job on opening, reopening, marking ready or pushing a new commit. It skips
+drafts and documentation-only changes. The job runs `pnpm typecheck`, quick tests and `pnpm build` (Studio and the
+desktop shell). GitHub runs CodeQL separately.
+
+To reproduce the test selection locally, run `pnpm test:quick "$(git merge-base origin/main HEAD)"` after fetching
+the base branch. Shared tests and plugin manifest checks always run. [The test selector](scripts/ci-quick.mjs)
+adds groups for the modules changed by the whole PR. Shared code, package manifests, CI and unrecognized paths
+run all quick groups. Run `pnpm test` locally for full coverage.
+
+Use **Actions → ci → Run workflow** and choose Windows or macOS for the full suite, including browser, media and
+rendering tests. The **agents** compatibility check and **desktop** packaging are also manual. Merging into `main`
+requires a PR and resolved conversations. Cloud tests are advisory.
+
+A maintainer reviews every pull request, and may ask for changes. It is squash-merged, so its title becomes the
 commit's: name the part and the change, as the history does (`Studio: …`, `CLI: …`, `Desktop: …`). Add a changeset
 when the change ships (above, Releases).
 

@@ -4,7 +4,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync,
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fingerprint } from '../../src/media-fingerprint.mjs';
-import { carryMade, madeAnywhere, madeFile, madeView, noteMade, readMade, wordsByFingerprint } from './media-made.mjs';
+import { carryMade, howMade, madeAnywhere, madeFile, madeView, noteMade, readMade, wordsByFingerprint } from './media-made.mjs';
 import { scanProject } from './media-index.mjs';
 import { createProject } from './projects.mjs';
 import { isOutputName } from './providers/common.mjs';
@@ -42,6 +42,10 @@ test('a file made says the words it was asked with, who made it and from what, u
   const record = readMade(root)[await fingerprint(join(root, 'assets/image/hero.png'))];
   assert.deepEqual(record.args, { ratio: '16:9', prompt: 'a fox in snow' });
   assert.deepEqual(record.refs, [{ as: 'ref', path: 'assets/ref/face.png', fp: await fingerprint(join(root, 'assets/ref/face.png')) }]);
+
+  /* and by its print alone, wherever it lies now; what no model made is not said to be made */
+  assert.deepEqual(await howMade(await fingerprint(join(root, 'assets/image/hero.png'))), { words: 'a fox in snow', by: 'fal.ai', model: 'flux-2' });
+  assert.equal(await howMade(await fingerprint(join(root, 'assets/ref/face.png'))), null);
 
   let view = await madeView(root);
   assert.deepEqual(Object.keys(view), ['assets/image/hero.png']);
@@ -149,26 +153,6 @@ test('the same file in another project is known by what the first knows of it', 
   assert.deepEqual(await madeAnywhere(fp), { verb: 'image', found: false, words: 'a fox in snow', by: 'fal.ai', model: 'flux-2', at: 1000, args: { ratio: '16:9' } });
   assert.equal(await madeAnywhere('f1-00000000000000000000000000000000'), null);
   assert.deepEqual([...await wordsByFingerprint()], [[fp, 'a fox in snow']]);
-});
-
-test('what a canvas made before there was a record says its words and who made it, and is not asked again', async () => {
-  const { path: root } = await createProject('Canvas');
-  media(root, 'assets/image/a.png', 1);
-  media(root, 'assets/image/b.png', 2);
-  mkdirSync(join(root, '.openfilm'), { recursive: true });
-  writeFileSync(join(root, '.openfilm/canvas-made.json'), JSON.stringify({ made: [
-    { path: 'assets/image/a.png', make: 'image', prompt: 'a red door', via: 'fal', model: 'flux-2', at: 1000 },
-    { path: 'assets/image/b.png', make: 'image', prompt: 'a red door', via: 'fal', model: 'flux-2', at: 2000 },
-    { path: 'assets/image/gone.png', make: 'image', prompt: 'a blue door', at: 3000 },
-  ] }));
-  const view = await madeView(root);
-  assert.deepEqual(Object.keys(view).sort(), ['assets/image/a.png', 'assets/image/b.png']);
-  assert.deepEqual(view['assets/image/b.png'], { verb: 'image', found: false, words: 'a red door', by: 'fal.ai', model: 'flux-2', at: 2000, args: {}, refs: [],
-    versions: ['assets/image/a.png', 'assets/image/b.png'] });
-  /* made again with a record of its own: that is what is said of it */
-  await picture(root, 'a', 1, { prompt: 'a red door, open' }, 5000);
-  assert.equal((await madeView(root))['assets/image/a.png'].words, 'a red door, open');
-  assert.deepEqual([...(await wordsByFingerprint()).values()].sort(), ['a red door', 'a red door, open']);
 });
 
 test('a file brought in from another project keeps how it was made, under where it landed', async () => {

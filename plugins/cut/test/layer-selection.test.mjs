@@ -23,7 +23,7 @@ const CARD = `<!doctype html><body style="margin:0;background:#222">
  * `chat`: inside an app with a chat, where ⌘ (Ctrl) held draws a box to point at instead of selecting. `again`: the
  * page shown a second time after it, by another clip (a paste then gives the first clip a page of its own).
  */
-async function withCard(name, run, { chat = false, again = false, mixed = false } = {}) {
+async function withCard(name, run, { chat = false, again = false, mixed = false, card = CARD } = {}) {
   const scratch = await mkdtemp(join(tmpdir(), 'of-layer-selection-'));
   const names = ['HOME', 'SHARED_HOME', 'LIBRARY', 'SAVED', 'EXPORTS'];
   const saved = new Map(names.map((n) => [`OPENFILM_${n}`, process.env[`OPENFILM_${n}`]]));
@@ -32,7 +32,7 @@ async function withCard(name, run, { chat = false, again = false, mixed = false 
   try {
     const root = join(process.env.OPENFILM_LIBRARY, name);
     await mkdir(root, { recursive: true });
-    await writeFile(join(root, 'card.html'), CARD);
+    await writeFile(join(root, 'card.html'), card);
     const clips = [{ id: 'card', src: 'card.html', time: [0, 4] }, ...(again ? [{ id: 'again', src: 'card.html', at: 4, time: [0, 4] }] : [])];
     const tracks = [{ clips }];
     if (mixed) {
@@ -55,11 +55,14 @@ async function withCard(name, run, { chat = false, again = false, mixed = false 
     const film = page.locator(shownFilm);
     await film.waitFor({ state: 'visible' });
     await page.locator('[data-layers-panel] [role="treeitem"]').filter({ hasText: 'On time' }).waitFor({ state: 'visible' });
-    /* Measure after the portrait frame fits its selection overlay, accounting for the frame's one-pixel bleed. */
+    /* Measure after the portrait frame fits its selection overlay. The frame is one scale reaching at least a px past
+       each edge (preview-frames frameTransform, bfb3b83ec): a px a side across, more along a tall film's height. */
     await page.waitForFunction((selector) => {
       const frame = document.querySelector(selector)?.getBoundingClientRect();
       const overlay = document.querySelector('[data-film-select]')?.getBoundingClientRect();
-      return frame && overlay && frame.top >= 0 && Math.abs(frame.width - overlay.width) <= 2 && Math.abs(frame.height - overlay.height) <= 2;
+      return frame && overlay && frame.top >= 0
+        && frame.left <= overlay.left + 0.5 && frame.right >= overlay.right - 0.5 && frame.top <= overlay.top + 0.5 && frame.bottom >= overlay.bottom - 0.5
+        && Math.min(frame.width - overlay.width, frame.height - overlay.height) <= 2.5;
     }, shownFilm);
     const box = await film.boundingBox();
     const scale = box.width / 1080;
@@ -116,7 +119,7 @@ async function withCard(name, run, { chat = false, again = false, mixed = false 
       if (value === undefined) delete process.env[n];
       else process.env[n] = value;
     }
-    await rm(scratch, { recursive: true, force: true });
+    await rm(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 }
 
@@ -397,15 +400,17 @@ test('a layer dragged again and again is drawn every frame on its way, and no ot
   });
 });
 
-test('a color typed and then Add stroke clicked: the words keep the color and get the stroke, in the film and on the picture', { timeout: 120_000 }, async () => {
+test('a color typed and then the stroke switched on: the words keep the color and get the stroke, in the film and on the picture', { timeout: 120_000 }, async () => {
   await withCard('Stroke', async ({ page, on, until, click, overrides }) => {
     const inspector = page.locator('[data-film-inspector]');
     await click(on(300, 240));
-    await inspector.getByRole('button', { name: 'Add stroke' }).waitFor({ state: 'visible' });
-    /* the color is written as the field is left: by the same click that adds the stroke, so the two edits are made
-       together */
+    /* its words' tab: the color, and the stroke's switch on the Picture tab */
+    await inspector.locator('[role="tab"][id$="-text"]').click();
     await inspector.locator('input[aria-label="Color"]').fill('ff0000');
-    await inspector.getByRole('button', { name: 'Add stroke' }).click();
+    /* the color is written as the field is left, by the click that turns to the stroke: the two edits are made one upon
+       the other */
+    await inspector.locator('[role="tab"][id$="-picture"]').click();
+    await inspector.getByRole('switch', { name: 'Stroke', exact: true }).click();
     await until(async () => (await overrides()).some((o) => o.style?.outline), 'the stroke is written');
     await page.waitForTimeout(500);
     const [title] = await overrides();
@@ -417,4 +422,22 @@ test('a color typed and then Add stroke clicked: the words keep the color and ge
       ?.evaluate(() => getComputedStyle(document.getElementById('title')).color).catch(() => null);
     await until(async () => (await drawn()) === 'rgb(255, 0, 0)', 'and on the picture');
   });
+});
+
+/* a layout box that paints nothing itself, around two cards: picked in Layers, it is a box as the cards are */
+const ROW = CARD.replace('<div id="box3"', `<section id="row" style="${at(100, 1000, 800, 300, '')}"><div id="card0" style="${at(0, 0, 300, 200, 'background:#e33')}"></div><div id="card1" style="${at(400, 0, 300, 200, 'background:#33e')}"></div></section><div id="box3"`);
+
+test('a box that paints nothing, picked in Layers and aligned, stays selected once the film is written', { timeout: 120_000 }, async () => {
+  await withCard('Row', async ({ page, until, selection, overrides }) => {
+    const rows = page.locator('[data-layers-panel] [role="treeitem"]');
+    const row = rows.filter({ hasText: /^#row$/ });
+    await row.waitFor({ state: 'visible' });
+    await row.click();
+    await until(async () => (await selection()).rows.includes('#row'), 'the box is selected');
+    await page.locator('[data-film-inspector]').getByRole('button', { name: 'Align top' }).click();
+    await until(async () => (await overrides()).some((o) => o.at === '#row'), 'the move is written');
+    /* lost is let go of after LOST_PICK_GRACE_MS (1.2 s): wait past it */
+    await page.waitForTimeout(2_500);
+    assert.deepEqual((await selection()).rows, ['#row'], 'still selected');
+  }, { card: ROW });
 });

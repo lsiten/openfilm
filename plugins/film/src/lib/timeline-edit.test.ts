@@ -29,6 +29,7 @@ import {
   planSpeed,
   slowestSpeed,
   planUnlink,
+  ridesOf,
   ridesOn,
   soundTrackFor,
   sourceLeftMs,
@@ -56,6 +57,18 @@ const model = (...tracks: (Spec[] | { locked?: boolean; role?: EditTrack['role']
 
 type FilmClip = { id: string; src: string; at?: number; time?: number[]; speed?: number; reverse?: true; attrs?: Record<string, string> };
 type FilmValue = { tracks: { clips: FilmClip[]; locked?: boolean }[] };
+
+test('unlinking several groups drops only lone partners, keeping edit order and untouched groups', () => {
+  const m = model(
+    [['a', 0, 1, { link: 'x' }], ['b', 1, 2, { link: 'y' }], ['c', 2, 3, { link: 'z' }]],
+    [['d', 0, 1, { link: 'z' }], ['e', 1, 2, { link: 'x' }], ['f', 2, 3, { link: 'y' }]],
+    [['g', 0, 1, { link: 'y' }], ['h', 1, 2, { link: 'w' }]],
+  );
+  assert.deepEqual(linkedIds(m, ['c', 'a', 'a', 'b']), ['c', 'a', 'b', 'd', 'e', 'f', 'g']);
+  assert.deepEqual(planUnlink(m, ['c', 'b', 'a']), [{
+    op: 'props', edits: ['a', 'b', 'c', 'e', 'd'].map((clip) => ({ clip, prop: 'link', value: null })),
+  }]);
+});
 
 /** film.html's value for a model: footage with its trim written, stills with their length. */
 function filmOf(m: EditModel): FilmValue {
@@ -331,7 +344,7 @@ test('a move in overwrite mode lands where it was let go and cuts what is under 
   const m = model([['a', 0, 2]], [['x', 0, 5]]);
   const plan = planMove(m, { ids: ['a'], deltaMs: 1000, pointerMs: 2000, to: new Map([['a', 1]]), mode: 'overwrite' })!;
   const out = after(m, plan);
-  assert.deepEqual(out, [[['a', 1, 3], ['x', 0, 1], ['x-b', 3, 5]]].map((t) => t.sort((p, q) => p[1] - q[1])));
+  assert.deepEqual(out, [[['x', 0, 1], ['a', 1, 3], ['x-b', 3, 5]]]);
   apart(out);
 });
 
@@ -391,6 +404,17 @@ test('a trim moves the same edge of linked clips, and stops at the first neighbo
   const plan = planEdges(m, [{ id: 'v', kind: 'end' }, { id: 's', kind: 'end' }], 2000);
   assert.equal(plan.deltaMs, 500, 't starts half a second after s ends');
   assert.deepEqual(after(m, plan), [[['v', 0, 4.5], ['w', 5, 6]], [['s', 0, 4.5], ['t', 4.5, 6]]]);
+});
+
+test('texts on several tracks trimmed together move the same edge by one amount, held back by the nearest neighbor of any (#674)', () => {
+  const m = model([['a', 0, 3, { still: true }], ['x', 4, 6]], [['b', 1, 4, { still: true }]], [['c', 0.5, 2.5, { still: true }], ['d', 3, 4, { still: true }]]);
+  const longer = planEdges(m, [{ id: 'a', kind: 'end' }, { id: 'b', kind: 'end' }, { id: 'c', kind: 'end' }], 2000);
+  assert.equal(longer.deltaMs, 500, 'c meets d half a second later');
+  assert.deepEqual(after(m, longer), [[['a', 0, 3.5], ['x', 4, 6]], [['b', 1, 4.5]], [['c', 0.5, 3], ['d', 3, 4]]]);
+  const shorter = planEdges(m, [{ id: 'a', kind: 'end' }, { id: 'b', kind: 'end' }, { id: 'c', kind: 'end' }], -1000);
+  assert.deepEqual(after(m, shorter), [[['a', 0, 2], ['x', 4, 6]], [['b', 1, 3]], [['c', 0.5, 1.5], ['d', 3, 4]]]);
+  const heads = planEdges(m, [{ id: 'a', kind: 'start' }, { id: 'b', kind: 'start' }], 500);
+  assert.deepEqual(after(m, heads), [[['a', 0.5, 3], ['x', 4, 6]], [['b', 1.5, 4]], [['c', 0.5, 2.5], ['d', 3, 4]]], 'their starts, as much each');
 });
 
 test('a trim stops at the end of its source and at the shortest clip', () => {
@@ -459,6 +483,21 @@ test('Q and W trim to the playhead and close up', () => {
   assert.equal(planRippleTrimTo(m, ['a'], 'end', 5000), null, 'the playhead is not over it');
 });
 
+test('a caption cue is trimmed on its own edge; the cues after it keep their words where they are', () => {
+  const cue = (id: string, start: number, end: number): EditClip => ({ id, startMs: start, endMs: end, inMs: 0, speed: 1, sourceMs: Infinity, still: true, cue: true });
+  const m: EditModel = [{ index: 0, captions: true, clips: [cue('c1', 0, 530), cue('c2', 700, 1220), cue('c3', 1350, 1900)] }];
+  const head = planRippleTrimTo(m, ['c1'], 'start', 317)!;
+  assert.deepEqual(head.placed.get('c1'), { startMs: 317, endMs: 530, track: 0 });
+  assert.equal(head.placed.has('c2'), false, 'the cue after it does not move off its words');
+  assert.deepEqual(head.ops, [{ op: 'props', edits: [
+    { clip: 'c1', prop: 'at', value: 0.317 },
+    { clip: 'c1', prop: 'end', value: 0.213 },
+  ] }]);
+  const tail = planRippleTrimTo(m, ['c1'], 'end', 400)!;
+  assert.deepEqual(tail.placed.get('c1'), { startMs: 0, endMs: 400, track: 0 });
+  assert.equal(tail.placed.has('c2'), false);
+});
+
 /* ── speed ── */
 
 test('slower with a ripple pushes what follows on its track; without, it says how slow it can go', () => {
@@ -517,6 +556,35 @@ test('link and unlink write data-link, and nothing else', () => {
 });
 
 /* ── where a detached sound goes ── */
+
+test('detaching the sound of footage keeps the mix and role but not the video label', () => {
+  const m = model({ role: 'video', clips: [['v', 0, 4]] });
+  const film = filmOf(m);
+  const video = { ...film.tracks[0].clips[0], attrs: { 'data-sound-role': 'voice', 'data-name': 'Picture' },
+    overrides: [{ voiceClean: 0.35, volume: [[0, .8]] }] };
+  const insert = planDetachAudio(m, [video]).find(o => o.op === 'insert');
+  assert.deepEqual(insert?.clip?.attrs, { 'data-link': 'v', 'data-sound-role': 'voice' });
+  assert.deepEqual(insert?.clip?.overrides, [{ volume: [[0, .8]], voiceClean: 0.35 }]);
+});
+
+test('detaching a repaired reversed video keeps the repair on the matching stream only', () => {
+  const m = model({ role: 'video', clips: [['v', 0, 2]] });
+  const audioRepair = { source: 'video.mp4', stream: 1, src: 'assets/repairs/clean.wav' };
+  const video = { id: 'v', src: audioRepair.source, time: [1, 5], speed: 2, reverse: true, speedCurve: [[1, 1], [5, 3]],
+    overrides: [{ audioRepair, fade: [0.25, 0.5], audio: { denoise: .4, preservesPitch: false }, voiceClean: .35 }] };
+  const inserts = planDetachAudio(m, [video], () => [2]).filter(o => o.op === 'insert');
+  assert.equal(inserts.length, 2);
+  for (const { clip } of inserts) {
+    assert.equal(clip?.src, video.src);
+    assert.deepEqual(clip?.time, video.time);
+    assert.equal(clip?.speed, 2);
+    assert.equal(clip?.reverse, true);
+    assert.deepEqual(clip?.speedCurve, video.speedCurve);
+  }
+  assert.deepEqual(inserts[0].clip?.overrides, video.overrides);
+  assert.equal(inserts[1].clip?.stream, 2);
+  assert.deepEqual(inserts[1].clip?.overrides, [{ audio: { preservesPitch: false } }]);
+});
 
 test('a detached sound goes on a sound track with room, else on a new one under the sound tracks', () => {
   const m = model(
@@ -607,6 +675,57 @@ test('the main track is the lowest picture track; what rides on it starts over o
   assert.equal(hostOf(main, { startMs: 12_500 }), null, 'past the end of the main track nothing rides');
 });
 
+test('batched linkage matches the single-clip rule at cuts, overlaps and gaps, including unsorted tracks', () => {
+  const m = model([], [['long', 0, 4], ['over', 1, 2], ['next', 4, 5], ['last', 6, 8]]);
+  const overlay = m[0]!;
+  const main = m[1]!;
+  for (const start of [0, 500, 998.9, 999, 1000, 2001, 3998.9, 3999, 4000, 5000, 5999, 6001]) {
+    for (const length of [500, 1001, 1001.5, 3000]) {
+      overlay.clips.push({ ...clip([String(overlay.clips.length), 0, 1]), startMs: start, endMs: start + length });
+    }
+  }
+  for (let pass = 0; pass < 2; pass++) {
+    const expected = overlay.clips.filter((c) => ridesOn(main, c)).map((c) => {
+      const host = hostOf(main, c)!;
+      return [c.id, { host: host.id, at: c.startMs - host.startMs }];
+    });
+    assert.deepEqual([...ridesOf(m, main.index)], expected);
+    main.clips.reverse();
+  }
+});
+
+test('a linked group follows its longest clip unless locked or partly in hand', () => {
+  const m = model(
+    [['head', 0, 1, { link: 'pair' }], ['part', 4, 5, { link: 'pair' }]],
+    [['lead', 2, 4, { link: 'pair' }]],
+    [['a', 0, 2], ['b', 2, 4], ['c', 4, 6]],
+  );
+  assert.deepEqual([...ridesOf(m, 2)], [
+    ['head', { host: 'b', at: 0, lead: 'lead' }],
+    ['part', { host: 'b', at: 0, lead: 'lead' }],
+    ['lead', { host: 'b', at: 0 }],
+  ]);
+  assert.deepEqual([...ridesOf(m, 2, new Set(['lead']))], [
+    ['head', { host: 'a', at: 0 }],
+    ['part', { host: 'c', at: 0 }],
+  ]);
+  m[1]!.locked = true;
+  assert.equal(ridesOf(m, 2).size, 0);
+});
+
+test('a stationary overlay displaces an earlier rider, keeping other riders on the original track', () => {
+  const m = model(
+    [['early', 0.2, 0.5], ['title', 2.5, 3.9], ['bed', 4, 9]],
+    [['a', 0, 2], ['b', 2, 4], ['c', 4, 6], ['d', 6, 8], ['e', 8, 10]],
+  );
+  const plan = planRippleTrim(m, ['a'], 'end', 1200, ON);
+  assert.deepEqual(after(m, plan), [
+    [['title', 3.7, 5.1]],
+    [['early', 0.2, 0.5], ['bed', 4, 9]],
+    [['a', 0, 3.2], ['b', 3.2, 5.2], ['c', 5.2, 7.2], ['d', 7.2, 9.2], ['e', 9.2, 11.2]],
+  ]);
+});
+
 test('with the magnet a delete on the main track closes up; with linkage the pictures riding on it go too, a sound stays', () => {
   const m = filmWithMain();
   assert.deepEqual(after(m, planRemove(m, ['b'], { ripple: false, ...ON })), [
@@ -629,6 +748,33 @@ test('with the magnet a delete on the main track closes up; with linkage the pic
     [['bed', 0, 12]],
     [['sfx', 5, 6]],
   ]);
+});
+
+test('a cross dissolve\'s head over a clip deleted goes back into its shot, which stays whole; the gap closes up to it', () => {
+  /* two dissolves as Studio makes them (transitions.ts planTransition): b and c each cut where their dissolve begins,
+     the head on the track above over the shot before, linked to its rest (bench, 2026-12-07: deleting b took c's head
+     with it as a rider, and c lost its first half second and its dissolve) */
+  const m = model(
+    [['b', 5, 5.5, { link: 'b' }], ['c', 9.5, 10, { link: 'c' }]],
+    [['a', 0, 5.5], ['b-2', 5.5, 10, { inMs: 500, link: 'b' }], ['c-2', 10, 15, { inMs: 500, link: 'c' }], ['d', 15, 18]],
+    { role: 'audio', clips: [['bed', 0, 18]] },
+  );
+  /* b deleted, as the timeline picks it (its head and rest): c whole after a, from its first frame, and d after it */
+  const plan = planRemove(m, linkedIds(m, ['b-2']), { ripple: false, ...ON });
+  assert.deepEqual(after(m, plan).filter((t) => t.length), [
+    [['a', 0, 5.5], ['c-2', 5.5, 11], ['d', 11, 14]],
+    [['bed', 0, 18]],
+  ]);
+  assert.deepEqual(timeOf(m, plan, 'c-2'), [0, 5.5]);
+  /* a deleted: b, whose head came in over it, whole at the start; c's dissolve, over b's end, stays */
+  assert.deepEqual(after(m, planRemove(m, ['a'], { ripple: false, ...ON })), [
+    [['c', 4.5, 5]],
+    [['b-2', 0, 5], ['c-2', 5, 10], ['d', 10, 13]],
+    [['bed', 0, 18]],
+  ]);
+  /* a head not linked to the shot after it is a rider as before: it goes with the clip it is over */
+  const loose = model([['t', 9.5, 10]], [['a', 0, 5.5], ['b', 5.5, 10], ['c', 10, 15]]);
+  assert.deepEqual(after(loose, planRemove(loose, ['b'], { ripple: false, ...ON })).filter((t) => t.length), [[['a', 0, 5.5], ['c', 5.5, 10.5]]]);
 });
 
 test('a caption track below footage never becomes the magnetic main track, locked or unlocked', () => {
@@ -675,6 +821,56 @@ test('a clip past the end of the main track rides on nothing: deleting the last 
   /* the bug behind removing the main track on 10-18: a leftover fragment on V1 dragged what came after it along */
   const m = model({ role: 'mg', clips: [['late', 3, 5]] }, { role: 'video', clips: [['frag', 0, 1]] });
   assert.deepEqual(after(m, planRemove(m, ['frag'], { ripple: false, ...ON })), [[['late', 3, 5]]]);
+  /* one starting where it ends stays too once nothing is left on it */
+  const butted = model({ role: 'mg', clips: [['late', 1, 3]] }, { role: 'video', clips: [['frag', 0, 1]] });
+  assert.deepEqual(after(butted, planRemove(butted, ['frag'], { ripple: false, ...ON })), [[['late', 1, 3]]]);
+});
+
+test('an end card starting where the main track ends keeps to its end: no black before it, none of the film under it', () => {
+  /* as an agent made it (bench, 2026-12-07): a title before the first shot, 「完」 after the last, music under all;
+     the person deleted the middle shot and the end card stayed, five seconds of black before it */
+  const m = model(
+    { role: 'mg', clips: [['intro', 0, 3], ['ending', 20.2, 22.2]] },
+    { role: 'video', clips: [['s1', 3, 9], ['s2', 9, 14.6], ['s3', 14.6, 20.2]] },
+    { role: 'audio', clips: [['bed', 0, 22.2]] },
+  );
+  assert.deepEqual(after(m, planRemove(m, ['s2'], { ripple: false, ...ON })), [
+    [['intro', 0, 3], ['ending', 14.6, 16.6]],
+    [['s1', 3, 9], ['s3', 9, 14.6]],
+    [['bed', 0, 22.2]],
+  ]);
+  /* the last shot deleted: after the one before it */
+  assert.deepEqual(after(m, planRemove(m, ['s3'], { ripple: false, ...ON }))[0], [['intro', 0, 3], ['ending', 14.6, 16.6]]);
+  /* a shot made longer: still after the last one, not over it */
+  assert.deepEqual(after(m, planRippleTrim(m, ['s1'], 'end', 1000, ON))[0], [['intro', 0, 3], ['ending', 21.2, 23.2]]);
+  /* without linkage it stays where it is */
+  assert.deepEqual(after(m, planRemove(m, ['s2'], { ripple: false, magnet: true, linkage: false }))[0], [['intro', 0, 3], ['ending', 20.2, 22.2]]);
+});
+
+test('linked clips off the main track ride as one, as the longest of them does: a title is never torn in two', () => {
+  /* 「完」 dissolving in over the last shot, as an agent made it (bench, 2026-12-07): its head over the shot and its
+     rest after it, linked; deleting the middle shot moved the head with the last shot and left the rest */
+  const m = model(
+    { role: 'mg', clips: [['end', 19, 19.5, { link: 'end' }], ['end-2', 19.5, 22, { link: 'end', inMs: 500 }]] },
+    { role: 'video', clips: [['s1', 3, 8.5], ['s2', 8.5, 14], ['s3', 14, 19.5]] },
+  );
+  assert.deepEqual(after(m, planRemove(m, ['s2'], { ripple: false, ...ON })), [
+    [['end', 13.5, 14], ['end-2', 14, 16.5]],
+    [['s1', 3, 8.5], ['s3', 8.5, 14]],
+  ]);
+  /* the last shot deleted: the card keeps to the end, its head over the shot now last */
+  assert.deepEqual(after(m, planRemove(m, ['s3'], { ripple: false, ...ON })), [
+    [['end', 13.5, 14], ['end-2', 14, 16.5]],
+    [['s1', 3, 8.5], ['s2', 8.5, 14]],
+  ]);
+  /* a lower third in two halves across a cut goes with the shot its longer half is over, both halves */
+  const lower = model(
+    { role: 'mg', clips: [['lt', 5, 8.5, { link: 'lt' }], ['lt-2', 8.5, 9, { link: 'lt', inMs: 3500 }]] },
+    { role: 'video', clips: [['s1', 3, 8.5], ['s2', 8.5, 14], ['s3', 14, 19.5]] },
+  );
+  assert.deepEqual(after(lower, planRemove(lower, ['s1'], { ripple: false, ...ON })).filter((t) => t.length), [[['s2', 3, 8.5], ['s3', 8.5, 14]]]);
+  /* the shot after it deleted: both halves stay with the first */
+  assert.deepEqual(after(lower, planRemove(lower, ['s2'], { ripple: false, ...ON }))[0], [['lt', 5, 8.5], ['lt-2', 8.5, 9]]);
 });
 
 test('with the magnet a move along the main track reorders it; what rides on its clips goes with them', () => {

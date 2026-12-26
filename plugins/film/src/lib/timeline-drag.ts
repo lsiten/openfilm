@@ -8,6 +8,8 @@
  *   · a clip never snaps to itself, or it could not move at all.
  */
 import { snapToFrame } from './timecode.ts';
+import { averageSpeed, sourceMsAt, type SpeedCurve } from './clip-clock.ts';
+import type { TimelineBlock } from './timeline-layout.ts';
 
 /** Past this many pixels a press is a drag; under it, a click. */
 export const DRAG_THRESHOLD_PX = 5;
@@ -23,6 +25,8 @@ export function dragLifted(mode: DragMode, dx: number, dy: number): boolean {
 
 /** Snap reach, in screen pixels (converted to ms with the current zoom). */
 export const SNAP_THRESHOLD_PX = 8;
+/** Moving or dropping a whole clip has more reach than trimming an edge or aiming the playhead. */
+export const MOVE_SNAP_PX = 12;
 
 /** The shortest a clip can be. A zero-length clip cannot be seen, and usually means a negative number got written. */
 export const MIN_BLOCK_MS = 100;
@@ -38,9 +42,10 @@ export function snapMs(
   ms: number,
   targets: readonly SnapTarget[],
   pxPerMs: number,
+  reachPx = SNAP_THRESHOLD_PX,
 ): { ms: number; target: SnapTarget | null } {
   if (!(pxPerMs > 0)) return { ms, target: null };
-  const withinMs = SNAP_THRESHOLD_PX / pxPerMs;
+  const withinMs = reachPx / pxPerMs;
   let best: SnapTarget | null = null;
   let bestDist = Infinity;
   for (const t of targets) {
@@ -66,6 +71,23 @@ export interface Block {
 export function dragCompanions(id: string, selected: readonly string[]): string[] {
   if (!selected.includes(id)) return [];
   return selected.filter((one) => one !== id);
+}
+
+/** A text clip on the timeline: a caption's cue, or a text of the library (its words shown on its block). */
+export const isTextBlock = (b: Pick<TimelineBlock, 'kind' | 'words'>): boolean => b.kind === 'caption' || b.words != null;
+
+/** Resize selected media together. Keep text and captions separate so a music trim cannot move subtitles. */
+export function trimCompanions(id: string, selected: readonly string[], blocks: readonly TimelineBlock[]): TimelineBlock[] {
+  const held = blocks.find((b) => b.id === id);
+  if (!held || !selected.includes(id)) return [];
+  const others = new Set(dragCompanions(id, selected));
+  const text = isTextBlock(held);
+  return blocks.filter((b) => others.has(b.id) && isTextBlock(b) === text);
+}
+
+/** Existing callers that trim only captions and library text. */
+export function textTrimCompanions(id: string, selected: readonly string[], blocks: readonly TimelineBlock[]): TimelineBlock[] {
+  return trimCompanions(id, selected, blocks).filter(isTextBlock);
 }
 
 /**
@@ -211,8 +233,8 @@ export function applyDrag(
   if (mode === 'move') {
     const rawStart = block.startMs + deltaMs;
     const rawEnd = block.endMs + deltaMs;
-    const head = snapMs(rawStart, targets, pxPerMs);
-    const tail = snapMs(rawEnd, targets, pxPerMs);
+    const head = snapMs(rawStart, targets, pxPerMs, MOVE_SNAP_PX);
+    const tail = snapMs(rawEnd, targets, pxPerMs, MOVE_SNAP_PX);
     const headDist = head.target ? Math.abs(rawStart - head.ms) : Infinity;
     const tailDist = tail.target ? Math.abs(rawEnd - tail.ms) : Infinity;
     let shift = snapToFrame(rawStart) - block.startMs;
@@ -317,6 +339,8 @@ export interface DragEdit {
   after: { startMs: number; endMs: number };
   /** The clip's speed (source per film): `start` / `end` are the source's seconds, a film ms is `speed` of them. */
   speed?: number;
+  /** Its speed over its time, `speed` the average (lib/clip-clock): an edge moved writes the new part's average too. */
+  curve?: SpeedCurve;
   /** A reverse trim moves the opposite source endpoint. */
   reverse?: boolean;
   /** The source's own length (ms): the trim written stays inside it (a frame-snapped edge, times `speed`, can pass it). */
@@ -336,6 +360,28 @@ export function editsForMoves(
   items: readonly DragEdit[],
 ): { loc: string; prop: string; value: number; from: number }[] {
   return items.flatMap(editsForOne);
+}
+
+/** What an edge moved on a clip whose speed changes writes: the part it plays now, and its average speed. */
+function curveEdits(opts: DragEdit, after: { startMs: number; endMs: number }): { loc: string; prop: string; value: number; from: number }[] {
+  const { loc, before, reverse, curve, sourceDurMs = Infinity } = opts;
+  const speed = opts.speed && opts.speed > 0 ? opts.speed : 1, inMs = (opts.anchor.trimFrom ?? 0) * 1000;
+  const clip = { ...before, inMs, speed, reverse, curve };
+  const length = before.endMs - before.startMs;
+  /* moved whole: nothing of it changes */
+  if (Math.round(after.endMs - after.startMs) === Math.round(length)) return [];
+  /* the head pulled keeps the end where it is; any other change is the end's */
+  const head = Math.round(after.endMs) === Math.round(before.endMs) && Math.round(after.startMs) !== Math.round(before.startMs);
+  const edges = head ? [after.startMs - before.startMs, length] : [0, after.endMs - after.startMs];
+  const [a, b] = edges.map((ms) => Math.round(sourceMsAt(clip, ms)));
+  const from = Math.max(0, Math.min(a!, b!)), to = Math.min(Math.max(a!, b!), sourceDurMs);
+  if (!(to > from)) return [];
+  const part = [
+    { loc, prop: 'start', value: from / 1000, from: inMs / 1000 },
+    { loc, prop: 'end', value: to / 1000, from: Math.round(inMs + length * speed) / 1000 },
+    { loc, prop: 'speed', value: averageSpeed(to - from, after.endMs - after.startMs), from: speed },
+  ];
+  return part.filter((e) => Math.abs(e.value - e.from) > 1e-9);
 }
 
 function editsForOne(opts: DragEdit): { loc: string; prop: string; value: number; from: number }[] {
@@ -361,6 +407,7 @@ function editsForOne(opts: DragEdit): { loc: string; prop: string; value: number
 
   if (anchor.resize === 'end') {
     if (anchor.trimFrom != null) {
+      if (opts.curve && !anchor.still) return [...out, ...curveEdits(opts, { startMs, endMs })];
       /* film ms → the source's ms: `time` is written in the source's own seconds */
       const k = opts.speed && opts.speed > 0 ? opts.speed : 1;
       const inSource = (s: number): number => {
@@ -598,12 +645,13 @@ function groupFitsAt(
     if (moved && Boolean(lane.sound) !== (m.sound ?? Boolean(home?.sound))) return null;
     landed.push({ member: m, docIndex: lane.docIndex, moved });
   }
-  /* landings may not overlap on one track (rows spread from one track share its index) */
-  for (let i = 0; i < landed.length; i += 1) {
-    for (let j = i + 1; j < landed.length; j += 1) {
-      if (landed[i]!.docIndex !== landed[j]!.docIndex) continue;
-      if (rangeOverlaps(landed[i]!.member, [landed[j]!.member])) return null;
-    }
+  /* Rows spread from one track share its index. Check in time order on each destination
+     without changing the order of moves returned to the drag. Touching edges are allowed. */
+  const ordered = [...landed].sort((a, b) => a.docIndex - b.docIndex
+    || a.member.startMs - b.member.startMs || a.member.endMs - b.member.endMs);
+  for (let i = 1; i < ordered.length; i++) {
+    const prev = ordered[i - 1]!, next = ordered[i]!;
+    if (prev.docIndex === next.docIndex && prev.member.endMs > next.member.startMs && prev.member.startMs < next.member.endMs) return null;
   }
   return landed.filter((o) => o.moved).map((o) => ({ id: o.member.id, trackIndex: o.docIndex }));
 }

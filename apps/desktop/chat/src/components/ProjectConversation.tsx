@@ -3,12 +3,13 @@
 import React from 'react';
 import { AGENT_DEFINITIONS, isAgentId } from '../../../src/agent-definitions.mjs';
 import type { PublicProgressSnapshot, TurnAttachment } from '@openfilm/shared';
-import { BellRing, Check, ChevronRight, Copy, KeyRound, Undo2 } from 'lucide-react';
-import { AgentActivityList, formatWorkDuration, StatusLine, type AgentActivityItem } from './AgentActivityRow';
+import { BellRing, Check, ChevronRight, Copy, FolderOpen, KeyRound, Undo2 } from 'lucide-react';
+import { AgentActivityList, ChatTurnAnchorContext, formatWorkDuration, StallLine, StatusLine, type AgentActivityItem } from './AgentActivityRow';
 import { AgentIcon, hasAgentIcon } from './AgentIcons';
 import { BrandLogo } from './BrandLogo';
+import { ChatBoundary } from './ChatBoundary';
 import { StickToBottomContext } from './useStickToBottom';
-import { answerStart, countedSteps } from '@/lib/agent-activity-runs';
+import { answerStart, countedSteps, plainRows } from '@/lib/agent-activity-runs';
 import {
   preferTranscript,
   toTraceLogItems,
@@ -27,12 +28,17 @@ import { relativeTime, useMinuteTick } from '@/lib/relative-time';
 import { isPendingAssetId } from '@/lib/asset-lists';
 import { TurnLogButton } from './TurnLog';
 import { FileChangesList } from './FileChangesList';
-import { ChatProjectContext, useDeveloperMode, useShowChanges } from '@/lib/developer';
+import { ChatProjectContext, useDeveloperMode, usePlainSteps, useShowChanges } from '@/lib/developer';
 import { isVideoAttachment } from '@/lib/composer-attachments';
-import { desktopBridge } from '@/lib/desktop-bridge';
+import { desktopBridge, type LocalStall } from '@/lib/desktop-bridge';
 import { attachmentPlace } from '@/lib/attachment-place';
-import { attachmentPillPictures } from '@/lib/attachment-pills';
+import { displayWithAttachments, storedFolderPath, withoutAttachmentTargets } from '@/lib/attachment-pills';
 import { ATTACHMENT_CARD, ATTACHMENT_THUMB, AttachmentCardBody, PlayMark } from './AttachmentCard';
+import { readChatQuotes, type ChatQuoteItem, type ChatQuoteStoredAnchor } from '@/lib/chat-quotes';
+import { flashAnchorInViewport } from '@/lib/chat-quote-dom';
+
+/** Callback to scroll to and briefly highlight a quoted assistant passage from a sent bubble. */
+export const ChatQuoteLocateContext = React.createContext<((anchor: ChatQuoteStoredAnchor) => void) | null>(null);
 
 /** What past turns get as "no live process". One constant: a new array each time would defeat the memo. */
 const NO_TRANSCRIPT: TranscriptItem[] = [];
@@ -50,7 +56,7 @@ const BENCH_REBUILD_LIST = typeof window !== 'undefined'
 /**
  * A project's whole conversation.
  *
- * Each turn is what the user said and what the agent did for it, as in Cursor. The film plays in the viewer and
+ * Each turn is what the user said and what the agent did for it. The film plays in the viewer and
  * hot-reloads, so the conversation shows no film thumbnail and no version switcher: versions belong to the top
  * bar (undo / redo / save version).
  *
@@ -67,6 +73,9 @@ export const ProjectConversation = React.memo(function ProjectConversation({
   sessionBreakAt = null,
   sessionBreakLabel = '',
   liveActivity,
+  stall = null,
+  stallTurnId = null,
+  onStallRetry,
   lastTurnRef,
 }: {
   turns: ProjectVersion[];
@@ -84,7 +93,11 @@ export const ProjectConversation = React.memo(function ProjectConversation({
    * and the text grows on its own, with no need to narrate it below (see useLiveActivity).
    */
   liveActivity: string | null;
-  /** Measures the last turn's height, which sizes the space below it (see useTailSpacer). */
+  /** Live timeout state of the turn in stallTurnId, drawn as one compact status row. */
+  stall?: LocalStall | null;
+  stallTurnId?: string | null;
+  onStallRetry?: () => void;
+  /** Measures the last turn's height, which a running reply holds so it never shrinks (see useLiveTurnHold). */
   lastTurnRef?: (node: HTMLDivElement | null) => void;
 }) {
   const store = useLiveTranscriptStore(liveTranscript);
@@ -107,13 +120,18 @@ export const ProjectConversation = React.memo(function ProjectConversation({
     const rootRef = index === turns.length - 1 ? lastTurnRef : undefined;
     return (
       <React.Fragment key={key}>
-        <ConversationTurn
-          entry={entry}
-          live={live}
-          isLast={index === turns.length - 1}
-          liveActivity={live ? liveActivity : null}
-          {...(rootRef ? { rootRef } : {})}
-        />
+        <ChatBoundary>
+          <ConversationTurn
+            entry={entry}
+            turnNo={index + 1}
+            live={live}
+            isLast={index === turns.length - 1}
+            liveActivity={live ? liveActivity : null}
+            stall={stallTurnId && entry.assetId === stallTurnId ? stall : null}
+            onStallRetry={stallTurnId && entry.assetId === stallTurnId ? onStallRetry : undefined}
+            {...(rootRef ? { rootRef } : {})}
+          />
+        </ChatBoundary>
         {sessionBreakAt === entry.assetId ? (
           <div className="flex items-center gap-2.5 py-0.5">
             <span className="h-px flex-1 bg-[var(--border)]" />
@@ -126,7 +144,7 @@ export const ProjectConversation = React.memo(function ProjectConversation({
       </React.Fragment>
     );
   }), [
-    turns, keyOf, liveKey, liveActive, liveActivity,
+    turns, keyOf, liveKey, liveActive, liveActivity, stall, stallTurnId, onStallRetry,
     sessionBreakAt, sessionBreakLabel, lastTurnRef,
     ...(BENCH_REBUILD_LIST ? [liveTranscript] : []),
   ]);
@@ -221,20 +239,26 @@ function useLiveTranscriptStore(items: TranscriptItem[]): LiveTranscriptStore {
  * `memo` here works with the list's: while streaming only the last turn changes, and the earlier ones must not
  * re-render. A turn can have over two hundred rows, so dozens of turns are thousands, identical to the last frame.
  *
- * A running and a finished turn are the same component, as in ChatGPT: the streamed message is the final one.
+ * A running and a finished turn are the same component: the streamed message is the final one.
  * Switching component types would unmount it, and the process would vanish, show "Loading process", then return.
  */
 const ConversationTurn = React.memo(function ConversationTurn({
   entry,
+  turnNo,
   live,
   liveActivity,
+  stall = null,
+  onStallRetry,
   rootRef,
   isLast,
 }: {
   entry: ProjectVersion;
+  turnNo: number;
   live: boolean;
   isLast: boolean;
   liveActivity: string | null;
+  stall?: LocalStall | null;
+  onStallRetry?: () => void;
   rootRef?: (node: HTMLDivElement | null) => void;
 }) {
   const t = useT();
@@ -272,8 +296,11 @@ const ConversationTurn = React.memo(function ConversationTurn({
   /* Finished (not live, not still running): the changes card and footer go below */
   const settled = !live && entry.status !== 'active';
   const running = entry.status === 'active';
-  /* an earlier turn's changes undone from its file list (App: asked on the composer first) */
-  const revert = React.useContext(TurnRevertContext);
+  /* its file list shown, which holds the last turn's Undo (the footer's otherwise) */
+  const listed = Boolean(settled && showChanges && entry.fileChanges?.length);
+  /* the last turn's Undo, at the head of its file list (App: asked on the composer first); an earlier turn has none
+     (River, 2026-12-04: only the latest message has an Undo button) */
+  const undo = React.useContext(TurnUndoContext);
   // Leave the latest reply in place when it finishes. Older turns open with their process folded.
   const watched = React.useRef(live);
   if (live || running) watched.current = true;
@@ -285,14 +312,23 @@ const ConversationTurn = React.memo(function ConversationTurn({
   );
   /* Converts two hundred-odd objects once. Without the memo it reruns on every render with new identities, which
      defeats the memo of the whole list below (see toTraceLogItems). */
-  const rows = React.useMemo(() => (items.length ? toTraceLogItems(items) : null), [items]);
+  const plain = usePlainSteps();
+  const rows = React.useMemo(() => {
+    if (!items.length) return null;
+    const all = toTraceLogItems(items);
+    return plain ? plainRows(all) : all;
+  }, [items, plain]);
   /* Two users need this node: one measures its distance from the viewport (whether to fetch the process), the
-     other the last turn's height (the space below). One callback rather than a wrapper div, which would change
+     other the last turn's height (held while it runs). One callback rather than a wrapper div, which would change
      the flex gaps. */
-  /* the thumbnails of the files brought in, by their pills (null for a message from before they were pills) */
-  const pillPictures = React.useMemo(
-    () => attachmentPillPictures(entry.promptDisplay, entry.attachments),
+  const attachedDisplay = React.useMemo(
+    () => displayWithAttachments(entry.promptDisplay, entry.attachments),
     [entry.promptDisplay, entry.attachments],
+  );
+  const sentQuotes = React.useMemo(() => readChatQuotes(entry.chatQuotes), [entry.chatQuotes]);
+  const turnAnchor = React.useMemo(
+    () => ({ turnId: entry.assetId, turnLabel: t('chatQuote.turnLabel').replace('{n}', String(turnNo)) }),
+    [entry.assetId, turnNo, t],
   );
   const attach = React.useCallback((node: HTMLDivElement | null) => {
     shell.current = node;
@@ -340,9 +376,10 @@ const ConversationTurn = React.memo(function ConversationTurn({
       <div className="group/ask flex min-w-0 flex-col gap-1">
       <div className="flex justify-end">
         <div className="flex max-w-[88%] flex-col gap-1.5 rounded-[12px] border border-[var(--border)] bg-[var(--chat-message-bg)] px-3 py-2">
+          {sentQuotes ? <SentQuoteCards items={sentQuotes} /> : null}
           {/* files brought in are pills in the sentence, with their thumbnails; a message from before that shows
               them in a row of their own */}
-          {entry.attachments.length > 0 && !pillPictures && <TurnAttachments items={entry.attachments} />}
+          {entry.attachments.length > 0 && !attachedDisplay && <TurnAttachments items={entry.attachments} />}
           {/* The sent message must look like it did in the composer: an asset picked there is a pill, and turning
               it into a bare workspace path after Enter would disown what the user saw. With the original text,
               render the pills; otherwise the expanded prompt, which is the same for plain text and is all that
@@ -350,7 +387,7 @@ const ConversationTurn = React.memo(function ConversationTurn({
           {entry.promptDisplay || entry.prompt.trim() ? (
             <p className="whitespace-pre-wrap break-words text-[14px] leading-[1.65] text-[var(--text)]">
               {entry.promptDisplay
-                ? <PromptWithPills display={entry.promptDisplay} {...(pillPictures ? { pictures: pillPictures } : {})} />
+                ? <PromptWithPills display={attachedDisplay ?? withoutAttachmentTargets(entry.promptDisplay)} />
                 : entry.prompt}
             </p>
           ) : null}
@@ -363,8 +400,11 @@ const ConversationTurn = React.memo(function ConversationTurn({
       {/* The agent's side is a block of its own: hovering it (not the whole turn) shows the line below */}
       <div className="group/reply flex min-w-0 flex-col gap-2 empty:hidden">
       {/* What the agent did. Fully open while running; for turns you didn't watch, the process folds to one line and the answer stands out. */}
-      <TurnBody rows={rows} collapsed={collapsed} {...(entry.durationMs ? { durationMs: entry.durationMs } : {})}
-        status={running ? <StatusLine items={rows ?? NO_ROWS} fallback={liveActivity} ownAgent={entry.agent === 'byok' || entry.agent === 'openfilm'} /> : null} />
+      <ChatTurnAnchorContext.Provider value={turnAnchor}>
+        <TurnBody rows={rows} collapsed={collapsed} {...(entry.durationMs ? { durationMs: entry.durationMs } : {})}
+          status={running && !stall ? <StatusLine items={rows ?? NO_ROWS} fallback={liveActivity} ownAgent={entry.agent === 'byok' || entry.agent === 'openfilm'} /> : null} />
+      </ChatTurnAnchorContext.Provider>
+      {stall ? <StallLine stall={stall} turnId={entry.assetId} onRetry={onStallRetry} /> : null}
       {/* Only for older turns you didn't watch (after a reload, scrolling back). The turn you watched has its
           process in hand, even with no rows (stopped right after sending), and never says "loading": that line
           appearing and vanishing made the conversation jump on send and on finish. */}
@@ -389,12 +429,12 @@ const ConversationTurn = React.memo(function ConversationTurn({
 
       {/* What this turn changed in the project's files, as a coding agent's app lists them (Settings → Developer
           turns it off). No "version N · switch to it" link: going back belongs to the top bar's history. */}
-      {settled && showChanges && entry.fileChanges?.length ? (
-        <FileChangesList changes={entry.fileChanges} undone={entry.changesUndone === true}
-          onUndo={!isLast && !running && entry.undoable && revert ? () => revert(entry) : undefined} />
+      {listed ? (
+        <FileChangesList changes={entry.fileChanges!} undone={entry.changesUndone === true}
+          onUndo={isLast && !running && entry.undoable && undo ? () => undo(entry) : undefined} />
       ) : null}
 
-      <TurnFooter entry={entry} items={items} running={running} last={isLast} />
+      {!stall ? <TurnFooter entry={entry} items={items} running={running} last={isLast} listed={listed} /> : null}
       </div>
     </div>
   );
@@ -432,6 +472,74 @@ function guessHeight(items: TranscriptItem[] | null): number {
 }
 
 /**
+ * Quoted assistant passages attached to a sent user message: expandable 2-line preview, optional comment,
+ * and a button to jump back and briefly highlight the original passage.
+ */
+function SentQuoteCards({ items }: { items: ChatQuoteItem[] }) {
+  const t = useT();
+  const locate = React.useContext(ChatQuoteLocateContext);
+  const thread = React.useContext(StickToBottomContext);
+  const [expanded, setExpanded] = React.useState<ReadonlySet<number>>(() => new Set());
+
+  const toggle = (index: number) => {
+    setExpanded((prev) => {
+      const next = new Set(prev);
+      if (next.has(index)) next.delete(index);
+      else next.add(index);
+      return next;
+    });
+  };
+
+  const handleLocate = (event: React.MouseEvent, anchor: ChatQuoteStoredAnchor | undefined) => {
+    event.stopPropagation();
+    if (!anchor) return;
+    if (locate) locate(anchor);
+    else flashAnchorInViewport(thread?.viewport ?? null, anchor);
+  };
+
+  return (
+    <>
+      {items.map((item, idx) => {
+        const isExpanded = expanded.has(idx);
+        const refNum = item.ref > 0 ? item.ref : idx + 1;
+        return (
+          <div
+            key={`${item.messageId}-${refNum}-${idx}`}
+            data-testid="sent-quote-card"
+            data-sent-quote-ref={refNum}
+            data-sent-quote-message-id={item.messageId}
+            className={`sent-quote${isExpanded ? ' expanded' : ''}`}
+            title={t('chatQuote.sentQuoteTitle')}
+            onClick={() => toggle(idx)}
+          >
+            <div className="sent-quote-head">
+              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+                <path d="M7 7h10v4H7z" />
+              </svg>
+              <span>{t('chatQuote.sentQuoteRef').replace('{n}', String(refNum))}</span>
+              <button
+                type="button"
+                className="loc"
+                onClick={(event) => handleLocate(event, item.anchors[0])}
+              >
+                {t('chatQuote.sentQuoteLocate')}
+              </button>
+            </div>
+            <div className="sent-quote-text">{item.quotedText}</div>
+            {item.comment ? (
+              <div className="sent-quote-comment">
+                <span className="cmt-label">{t('chatQuote.commentLabel')}</span>
+                {item.comment}
+              </div>
+            ) : null}
+          </div>
+        );
+      })}
+    </>
+  );
+}
+
+/**
  * What the message was sent with.
  *
  * Only a receipt: the files themselves are already in the agent's workspace; this keeps each name and a 96px
@@ -463,6 +571,7 @@ function TurnAttachments({ items }: { items: TurnAttachment[] }) {
           : (item.thumb
             ? { name: item.name, kind: item.kind, url: item.thumb, thumbOnly: true }
             : null);
+        const folderPath = storedFolderPath(item);
         /* as each was in the composer: a square for a picture, a card for anything else */
         const shell = `${item.thumb ? ATTACHMENT_THUMB : ATTACHMENT_CARD} border-[var(--border)]`;
         /* a video's thumbnail is a frame of it: a play mark says it is not a picture */
@@ -474,14 +583,13 @@ function TurnAttachments({ items }: { items: TurnAttachment[] }) {
           </>
         ) : (
           <AttachmentCardBody
-            icon={<AttachmentTypeIcon file={item} size={14} />}
-            name={item.name.replace(/\/$/, '')}
-            detail={item.path ? attachmentPlace(item.path) : null}
+            icon={folderPath ? <FolderOpen size={14} /> : <AttachmentTypeIcon file={item} size={14} />}
+            name={item.name.replace(/\/$/, '') || item.name}
+            detail={folderPath ? attachmentPlace(folderPath) : null}
           />
         );
 
         /* a folder stays where it was on the disk: clicked, it is shown there */
-        const folderPath = item.path;
         return preview || folderPath ? (
           <button
             key={`${item.name}-${index}`}
@@ -642,7 +750,7 @@ function CopyButton({ text }: { text: string }) {
  * It appears on hover over the reply and keeps its space (h-6), independently of the status above it.
  * The time is how long ago; how long it worked is in the "Worked …" line.
  */
-function TurnFooter({ entry, items, running = false, last = false }: { entry: ProjectVersion; items: TranscriptItem[] | null; running?: boolean; last?: boolean }) {
+function TurnFooter({ entry, items, running = false, last = false, listed = false }: { entry: ProjectVersion; items: TranscriptItem[] | null; running?: boolean; last?: boolean; listed?: boolean }) {
   const t = useT();
   const locale = useUiLocale();
   const now = useMinuteTick();
@@ -685,7 +793,7 @@ function TurnFooter({ entry, items, running = false, last = false }: { entry: Pr
       {entry.outcome === 'balance' && entry.balance?.url ? (
         <a href={entry.balance.url} target="_blank" rel="noreferrer" className="underline underline-offset-2 hover:text-[var(--text)]">{t('balance.manage')}</a>
       ) : null}
-      {last && !running && entry.undoable ? <UndoButton entry={entry} /> : null}
+      {last && !running && entry.undoable && !listed ? <UndoButton entry={entry} /> : null}
     </div>
   );
 }
@@ -696,13 +804,7 @@ function TurnFooter({ entry, items, running = false, last = false }: { entry: Pr
  */
 export const TurnUndoContext = React.createContext<((entry: ProjectVersion) => void) | null>(null);
 
-/**
- * The conversation's way to undo what an earlier turn changed in the files, the turn kept (App: asked on the composer,
- * then taken back by Studio, what changed since kept); none while one runs.
- */
-export const TurnRevertContext = React.createContext<((entry: ProjectVersion) => void) | null>(null);
-
-/** At the footer's end: undo this turn, once confirmed on the composer. */
+/** At the footer's end, when the turn's file list is not shown: undo this turn, once confirmed on the composer. */
 function UndoButton({ entry }: { entry: ProjectVersion }) {
   const t = useT();
   const undo = React.useContext(TurnUndoContext);

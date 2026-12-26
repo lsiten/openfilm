@@ -9,8 +9,9 @@
  *
  * Pure (no files, no DOM): Studio works its edits out with it, the server and tests run it as it is.
  */
-import { clipIdFor } from '../lib/film-doc.mjs';
-import { animationsOf } from '../lib/clip-motion.mjs';
+import { clipIdFor, kindOf, mapClipSources, playedAt, SPEED_MAX, SPEED_MIN } from '../lib/film-doc.mjs';
+import { curveClock } from '../lib/speed-curve.mjs';
+import { animationsOf, retimedStyle } from '../lib/clip-motion.mjs';
 import { beforeMark } from '../lib/text-scan.mjs';
 
 /** @typedef {import('./ops.mjs').FilmValue} FilmValue */
@@ -22,6 +23,18 @@ export const PARTS = 'parts';
 
 /** Where a film's covers are kept (covers.mjs): films of one frame, opened as a compound clip's are. */
 export const COVERS = 'covers';
+
+/** Where the project's timelines other than the main one are kept (timelines.mjs): films opened as a compound clip's are. */
+export const TIMELINES = 'timelines';
+
+/**
+ * Whether a clip's source is a film played in the film (its own folder's film.html, as the film's timeline reads it):
+ * a compound clip's, or another timeline of the project (`timelines/<name>/film.html`, `../<name>/film.html`).
+ */
+export function nestedFilmSrc(/** @type {string | undefined} */ src) {
+  const path = beforeMark(src ?? '', '#?');
+  return /(^|\/)film\.html$/.test(path) && path.includes('/');
+}
 
 /** The editable folder named by a compound clip's source, or null for an ordinary page. */
 export function compoundFolder(/** @type {string | undefined} */ src) {
@@ -88,8 +101,7 @@ export function compoundOf(value, ids, ends, folder) {
     ...(value.stage ? { stage: { ...value.stage } } : {}),
     tracks: tracks.map((t) => ({
       clips: picked.filter((p) => p.t === t).map(({ clip }) => {
-        const moved = /** @type {Clip} */ (structuredClone(clip));
-        moved.src = srcInto(clip.src, folder);
+        const moved = mapClipSources(/** @type {Clip} */ (structuredClone(clip)), src => srcInto(src, folder));
         const when = round(startOf(clip) - at);
         if (when) moved.at = when; else delete moved.at;
         for (const name of playedBy(clip)) if (value.keyframes?.[name] != null) keyframes[name] = value.keyframes[name];
@@ -114,14 +126,28 @@ export function compoundOf(value, ids, ends, folder) {
   return { film, ops, at, end };
 }
 
+/** A reverse trim, and one of a clip whose speed changes, count from the source out point. For a clip that plays to EOF
+ * we need the file's length, but only if the compound's trim can cut into this clip. */
+export function reverseTrimSource(/** @type {Clip} */ outer, /** @type {Clip} */ inner, /** @type {string} */ folder) {
+  if (!(inner.reverse || inner.speedCurve) || (Array.isArray(inner.time) && inner.time.length === 2) || !Array.isArray(outer.time)) return null;
+  const start = typeof inner.at === 'number' ? inner.at : 0;
+  const [from = 0, to = Infinity] = outer.time;
+  if (start >= to || (start >= from && to === Infinity)) return null;
+  return srcOutOf(beforeMark(inner.src, '#?'), folder);
+}
+
 /**
  * A compound clip (`id`, its film `film` in `folder`) taken apart: its clips back in the film where it plays them,
  * on new tracks where it was (its film's first track on top), each cut to the part the clip plays; its clips' own
  * keyframes with them. A clip of its film whose name is taken here gets another, its keyframes renamed with it.
+ * At the clip's speed, its clips play as it played them: each video, sound and page that much faster (a still that much
+ * shorter), placed, faded and moved in this film's seconds. Throws when a clip would be faster or slower than a clip
+ * can be (SPEED_MIN to SPEED_MAX).
  * @param {FilmValue} value @param {string} id @param {FilmValue} film @param {string} folder
+ * @param {ReadonlyMap<string, number>} [durations] Source seconds by path from reverseTrimSource.
  * @returns {Op[] | null}
  */
-export function dissolvedOf(value, id, film, folder) {
+export function dissolvedOf(value, id, film, folder, durations) {
   const t = value.tracks.findIndex((track) => track.clips.some((c) => c.id === id));
   if (t < 0) return null;
   const outer = /** @type {Clip} */ (value.tracks[t].clips.find((c) => c.id === id));
@@ -129,6 +155,8 @@ export function dissolvedOf(value, id, film, folder) {
   const time = Array.isArray(outer.time) ? /** @type {number[]} */ (outer.time) : [];
   const from = time[0] ?? 0;
   const to = time[1] ?? Infinity;
+  /* its film's seconds in one of this film's */
+  const k = typeof outer.speed === 'number' && outer.speed > 0 ? outer.speed : 1;
   const round = (/** @type {number} */ n) => Math.round(n * 1000) / 1000;
   const taken = value.tracks.flatMap((tr) => tr.clips.map((c) => c.id)).filter((x) => x !== id);
 
@@ -143,24 +171,44 @@ export function dissolvedOf(value, id, film, folder) {
       const start = typeof inner.at === 'number' ? inner.at : 0;
       const speed = typeof inner.speed === 'number' && inner.speed > 0 ? inner.speed : 1;
       const own = Array.isArray(inner.time) ? /** @type {number[]} */ (inner.time) : [];
-      const length = own.length === 2 ? (own[1] - (own[0] ?? 0)) / speed : null;
-      const end = length == null ? Infinity : start + length;
+      const source = reverseTrimSource(outer, inner, folder);
+      const out = source == null ? own[1] : durations?.get(source);
+      if (source != null && (out == null || !Number.isFinite(out) || out <= (own[0] ?? 0))) {
+        throw new Error(`Cannot trim ${inner.reverse ? 'reversed clip' : 'clip'} "${inner.id}" without a valid duration for "${source}".`);
+      }
+      const end = out == null ? Infinity : start + (out - (own[0] ?? 0)) / speed;
       /* outside the part the clip plays: not in the film */
       if (start >= to || end <= from) continue;
       /** @type {Clip} */
-      const clip = /** @type {Clip} */ (structuredClone(inner));
-      clip.src = srcOutOf(inner.src, folder);
+      const clip = mapClipSources(/** @type {Clip} */ (structuredClone(inner)), src => srcOutOf(src, folder));
       /* cut where the clip's part starts and ends (in the file's own seconds) */
-      let lo = start;
-      if (start < from) {
-        lo = from;
-        clip.time = [round((own[0] ?? 0) + (from - start) * speed), ...(own.length === 2 ? [own[1]] : [])];
+      const lo = Math.max(start, from);
+      const hi = Math.min(end, to);
+      const curve = /** @type {[number, number][] | undefined} */ (inner.speedCurve);
+      const span = { from: own[0] ?? 0, to: /** @type {number} */ (out), speed, length: end - start, ...(curve && out != null ? { clock: curveClock(curve, own[0] ?? 0, out, speed) } : {}) };
+      const shown = (/** @type {number} */ film) => round(playedAt(span, film - start, Boolean(inner.reverse)));
+      if (inner.reverse && out != null) {
+        /* A cut at the start moves the out point. Keep an untouched endpoint exactly as written,
+           including an implicit end of file when only the tail was cut. */
+        if (lo > start || hi < end) {
+          const lower = hi < end ? shown(hi) : (own[0] ?? 0);
+          const upper = lo > start ? shown(lo) : own[1];
+          clip.time = upper == null ? [lower] : [lower, upper];
+        }
+      } else {
+        if (lo > start) clip.time = [shown(lo), ...(own.length === 2 ? [own[1]] : [])];
+        if (hi < end) {
+          const head = Array.isArray(clip.time) ? /** @type {number[]} */ (clip.time)[0] : (own[0] ?? 0);
+          clip.time = [head, shown(hi)];
+        }
       }
-      if (end > to) {
-        const head = Array.isArray(clip.time) ? /** @type {number[]} */ (clip.time)[0] : (own[0] ?? 0);
-        clip.time = [head, round((own[0] ?? 0) + (to - start) * speed)];
+      /* a part of a clip whose speed changes keeps its points, and has an average of its own */
+      if (span.clock && (lo > start || hi < end)) {
+        const [a = 0, b = /** @type {number} */ (out)] = /** @type {number[]} */ (clip.time);
+        clip.speed = Math.round(((b - a) / (hi - lo)) * 1e6) / 1e6;
       }
-      const when = round(at + lo - from);
+      const when = round(at + (lo - from) / k);
+      if (k !== 1) sped(clip, k);
       /* a name taken here: another, and its own keyframes renamed with it */
       const name = taken.includes(clip.id) ? clipIdFor(clip.src, taken) : clip.id;
       taken.push(name);
@@ -179,4 +227,30 @@ export function dissolvedOf(value, id, film, folder) {
   }
   if (Object.keys(keyframes).length) ops.push({ op: 'keyframes', set: keyframes });
   return ops;
+}
+
+/**
+ * A clip of a compound clip's film as the compound clip at `k` played it (see dissolvedOf): its speed times `k` (what a
+ * speed curve says is brought to it, so its points stay; a
+ * still, which has none, its length divided by it), its fades and its own animation `k` times as fast. Its volume line
+ * is in its file's seconds, and a page's tweaks on its own time: they stay.
+ * @param {Clip} clip @param {number} k
+ */
+function sped(clip, k) {
+  const r = (/** @type {number} */ n, /** @type {number} */ places) => Math.round(n * 10 ** places) / 10 ** places;
+  const time = Array.isArray(clip.time) ? /** @type {number[]} */ (clip.time) : null;
+  if (kindOf(/** @type {any} */ (clip)) === 'still') {
+    if (time?.length === 2) clip.time = [r(time[0] / k, 3), r(time[1] / k, 3)];
+  } else {
+    const speed = r((typeof clip.speed === 'number' && clip.speed > 0 ? clip.speed : 1) * k, 6);
+    if (speed < SPEED_MIN || speed > SPEED_MAX) {
+      throw new Error(`"${clip.id}" would play at ${speed}×, and a clip plays at ${SPEED_MIN}× to ${SPEED_MAX}×: set the compound clip's speed nearer 1× to take it apart.`);
+    }
+    if (speed === 1) delete clip.speed; else clip.speed = speed;
+  }
+  const own = Array.isArray(clip.overrides) ? clip.overrides.find((o) => o && typeof o === 'object' && /** @type {any} */ (o).at === undefined) : undefined;
+  const fade = /** @type {any} */ (own)?.fade;
+  if (Array.isArray(fade)) /** @type {any} */ (own).fade = fade.map((v) => (typeof v === 'number' ? r(v / k, 3) : v));
+  const style = typeof clip.style === 'string' ? retimedStyle(clip.style, k) : null;
+  if (style != null) { if (style) clip.style = style; else delete clip.style; }
 }

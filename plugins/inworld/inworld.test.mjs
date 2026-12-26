@@ -1,7 +1,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import inworld, { parts, polling, renewResult, videoModelSpec } from './inworld.mjs';
+import inworld, { failure, parts, polling, renewResult, videoModelSpec } from './inworld.mjs';
 import { createHash } from 'node:crypto';
 import { sampleVoiceName, wav } from 'openfilm/service';
 
@@ -88,6 +88,15 @@ test('voices: the prompt searches names, descriptions and tags; language and gen
   const none = await inworld.run('voice', { prompt: 'pirate' }, ctx());
   assert.equal(none.receipt.voices.length, 3);
   assert.match(none.receipt.notes[0], /no voice matched "pirate"/);
+});
+
+test('voices: a recording\'s clone (someone\'s voice on a workspace that speaks for many) is never listed', async () => {
+  reply = () => [200, { voices: [
+    { voiceId: 'ws__clone1', displayName: 'openfilm-25664c6b6f51b45ed33bc3118297e821', description: 'OpenFilm voice sample', source: 'IVC' },
+    { voiceId: 'Ashley', displayName: 'Ashley', languageCode: 'en-US', gender: 'female', description: 'A warm, natural voice', tags: [] },
+  ] }];
+  assert.deepEqual((await inworld.run('voice', {}, ctx())).receipt.voices.map((v) => v.voiceId), ['Ashley']);
+  assert.deepEqual((await inworld.run('voice', { prompt: 'openfilm' }, ctx())).receipt.voices.map((v) => v.voiceId), ['Ashley']);
 });
 
 test('an account out of credit says so, as every provider does', async () => {
@@ -233,7 +242,13 @@ test('a clip from frames or reference pictures: each a web address the run gives
 test('a clip that failed says why; one handed off is its signed address; a restarted run waits for its job with GETs only, and renewing never submits', async () => {
   seen.length = 0;
   reply = (call) => call.method === 'POST' ? [200, { id: 'video_2', status: 'queued' }] : [200, { id: 'video_2', status: 'failed', error: { code: 'content_filtered', message: 'blocked' } }];
-  await assert.rejects(inworld.run('video', { prompt: 'something', out: 'x' }, ctx()), /Inworld could not make it: its content filter stopped it/);
+  await assert.rejects(inworld.run('video', { prompt: 'something', out: 'x' }, ctx()), (e) => e.message === 'Inworld could not make it: its content filter stopped it (content_filtered). Job: video_2.');
+  /* as Inworld answered for MiniMax's failures on 2026-12-12: all of it is kept, and a 5xx is worth trying again */
+  reply = (call) => call.method === 'POST' ? [200, { id: 'video_3', status: 'queued' }]
+    : [200, { id: 'video_3', status: 'failed', error: { code: 'generation_failed', http_status: 503, message: 'Video generation failed.' } }];
+  await assert.rejects(inworld.run('video', { prompt: 'something', out: 'x' }, ctx()),
+    (e) => e.message === 'Inworld could not make it: Video generation failed (generation_failed, 503). Job: video_3. It failed on Inworld\'s side: try again shortly.');
+  assert.equal(failure({ status: 'cancelled' }), 'Inworld could not make it: cancelled.');
 
   seen.length = 0;
   reply = clipJob(1);

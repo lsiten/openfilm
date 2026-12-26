@@ -16,6 +16,9 @@
  */
 import * as React from 'react';
 import { shareApi, type CommunityProfile } from './community-share.ts';
+import { namesOf } from './community-names.ts';
+
+export { namesOf };
 
 const KEY = 'openfilm.community.profiles';
 /** How many others' pages are kept (the ones opened last). */
@@ -66,6 +69,8 @@ function switchTo(next: string | null, told = false): void {
   readAt = 0;
   own = next ? owns.get(next) ?? null : null;
   for (const [name, seen] of theirs) theirs.set(name, { ...seen, own: own?.profile?.name === name, signedIn: next !== null, following: null });
+  follows.clear();
+  followsChanged();
   ownChanged();
   if (!told) keep();
   /* the first heard is not a change: what was kept (none, here) was for no one yet */
@@ -129,9 +134,60 @@ export const profilesSeen = {
   set(name: string, seen: ProfileSeen): void {
     theirs.delete(name);
     theirs.set(name, seen);
+    /* whether they are followed, as their page says it: every follow button shows it */
+    if (seen.following !== null && follows.get(name.toLowerCase())?.on !== seen.following) followSeen(name, seen.following);
     keep();
   },
 };
+
+/*
+ * Whether the person follows each maker, as read or changed lately on any page (a film's, a post's, the maker's own):
+ * every follow button shows the same at once, and a change shows before the Community has answered. The account in use
+ * changed: none known (each read again).
+ */
+const follows = new Map<string, { on: boolean; at: number }>();
+const followListeners = new Set<() => void>();
+let followVersion = 0;
+const followsChanged = () => { followVersion += 1; for (const l of followListeners) l(); };
+function followSeen(name: string, on: boolean): void {
+  follows.set(name.toLowerCase(), { on, at: Date.now() });
+  followsChanged();
+}
+/** read again, as a follow button shows, once older than this */
+const FOLLOW_FRESH_MS = 60_000;
+
+/**
+ * Whether the person follows `name` (null: not known yet), read as a button shows it unless read in the last minute
+ * (and again under another account), and `change` to follow or stop: shown at once, as the Community says after, put
+ * back when it says no (what it threw is thrown on: sign in first …).
+ */
+export function useFollow(name: string): { following: boolean | null; change: (on: boolean) => Promise<void> } {
+  React.useSyncExternalStore((l) => { followListeners.add(l); return () => { followListeners.delete(l); }; }, () => followVersion, () => followVersion);
+  const key = name.toLowerCase();
+  const account = useCurrentAccount();
+  React.useEffect(() => {
+    const had = follows.get(key);
+    if (!key || (had && Date.now() - had.at < FOLLOW_FRESH_MS)) return;
+    const began = era;
+    void shareApi.follow(key).then((r) => { if (began === era) followSeen(key, Boolean(r.following)); }, () => {});
+  }, [key, account]);
+  const change = React.useCallback(async (on: boolean) => {
+    const before = follows.get(key);
+    const began = era;
+    followSeen(key, on);
+    try {
+      const r = await shareApi.follow(key, on);
+      if (began !== era) return;
+      followSeen(key, r.following ?? on);
+      const seen = theirs.get(key);
+      if (seen && typeof r.followers === 'number') profilesSeen.set(key, { ...seen, profile: { ...seen.profile, followers: r.followers }, following: r.following ?? on });
+    } catch (e) {
+      if (began === era) { if (before) follows.set(key, before); else follows.delete(key); followsChanged(); }
+      throw e;
+    }
+  }, [key]);
+  return { following: follows.get(key)?.on ?? theirs.get(key)?.following ?? null, change };
+}
 
 /* the person's own being read (one at a time), and when it was last read */
 let reading: Promise<void> | null = null;
@@ -165,6 +221,49 @@ export function useOwnProfileSeen(): OwnProfileSeen | null {
 }
 
 const publicReads = new Map<string, { at: number; read: Promise<CommunityProfile | null> }>();
+/*
+ * Makers' pages asked for in one moment (a list's cards, each its byline and picture) read in one request, at most
+ * MAKERS_AT_ONCE names in each: one request each kept every connection the page opens to Studio while the service was
+ * reached, and the Community's other reads waited behind them (2026-12-11: sixteen makers, 1.5 s).
+ */
+const MAKERS_AT_ONCE = 50;
+let makersAsked: Map<string, Array<(profile: CommunityProfile | null) => void>> | null = null;
+function readMaker(key: string): Promise<CommunityProfile | null> {
+  return new Promise((resolve) => {
+    if (!makersAsked) {
+      const asked = (makersAsked = new Map());
+      setTimeout(() => {
+        if (makersAsked === asked) makersAsked = null;
+        const names = [...asked.keys()];
+        for (let i = 0; i < names.length; i += MAKERS_AT_ONCE) {
+          const some = names.slice(i, i + MAKERS_AT_ONCE);
+          void shareApi.authors(some).then((profiles) => { for (const name of some) for (const told of asked.get(name) ?? []) told(profiles[name] ?? null); });
+        }
+      }, 0);
+    }
+    const waiting = makersAsked.get(key);
+    if (waiting) waiting.push(resolve);
+    else makersAsked.set(key, [resolve]);
+  });
+}
+/* makers' public pages as read last (bylines, avatars on cards), kept on this computer so they show at once next time */
+const MAKERS_KEY = 'openfilm.community.makers';
+const MAKERS_KEPT = 150;
+const makers = new Map<string, CommunityProfile>();
+try {
+  const kept = JSON.parse(localStorage.getItem(MAKERS_KEY) ?? '[]') as Array<[string, CommunityProfile]>;
+  for (const [name, profile] of Array.isArray(kept) ? kept : []) if (profile?.name) makers.set(name, profile);
+} catch { /* nothing kept */ }
+let writingMakers = 0;
+function keepMaker(name: string, profile: CommunityProfile): void {
+  makers.delete(name);
+  makers.set(name, profile);
+  if (writingMakers || typeof window === 'undefined') return;
+  writingMakers = window.setTimeout(() => {
+    writingMakers = 0;
+    try { localStorage.setItem(MAKERS_KEY, JSON.stringify([...makers].slice(-MAKERS_KEPT))); } catch { /* kept for this run */ }
+  }, 500);
+}
 
 /** The same public identity for creator cards, bylines and profile pictures. */
 export function usePublicMaker(name: string): CommunityProfile | null {
@@ -174,14 +273,19 @@ export function usePublicMaker(name: string): CommunityProfile | null {
   React.useEffect(() => {
     if (!key || ownProfile?.name === key) return;
     const kept = publicReads.get(key);
-    const read = kept && Date.now() - kept.at < 60_000 ? kept.read : shareApi.author(key);
-    if (read !== kept?.read) publicReads.set(key, { at: Date.now(), read });
+    const fresh = kept && Date.now() - kept.at < 60_000;
+    const read = fresh ? kept.read : readMaker(key);
+    if (!fresh) {
+      publicReads.set(key, { at: Date.now(), read });
+      /* kept for the next time; not reached (or no one has that name), what was kept stays */
+      void read.then((profile) => { if (profile) keepMaker(key, profile); }, () => {});
+    }
     let live = true;
     void read.then(profile => { if (live) setLoaded({ key, profile }); });
     return () => { live = false; };
   }, [key, ownProfile?.name]);
   if (ownProfile && ownProfile.name === key) return ownProfile;
-  return (loaded?.key === key ? loaded.profile : null) ?? profilesSeen.of(key)?.profile ?? null;
+  return (loaded?.key === key ? loaded.profile : null) ?? profilesSeen.of(key)?.profile ?? makers.get(key) ?? null;
 }
 
 const hearOwn = (l: () => void) => { ownListeners.add(l); return () => { ownListeners.delete(l); }; };
@@ -202,11 +306,22 @@ export function useOwnCommunityProfile(account: string | null): CommunityProfile
 }
 
 /**
- * The person's own @name in the Community (null: signed out, no page, or not known yet): what tells their own works'
- * pages from anyone else's.
+ * The person's own @name in the Community (null: signed out, no page, or not known yet). To tell their own works from
+ * anyone else's, ask useIsMine: what they shared before a rename is listed under the name they had then.
  */
 export function useMyName(): string | null {
   const seen = useOwnProfileSeen();
   React.useEffect(() => { void refreshOwnProfile(); }, []);
   return seen?.profile?.name ?? null;
+}
+
+/**
+ * Whether a name in the Community is the person's own, as they are named now or were before a rename (false while not
+ * known): their own works' pages have no Follow, and are theirs to edit.
+ */
+export function useIsMine(): (name: string | null | undefined) => boolean {
+  const seen = useOwnProfileSeen();
+  React.useEffect(() => { void refreshOwnProfile(); }, []);
+  const names = React.useMemo(() => namesOf(seen?.profile), [seen?.profile]);
+  return React.useCallback((name: string | null | undefined) => Boolean(name && names.has(name.toLowerCase())), [names]);
 }

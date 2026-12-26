@@ -11,20 +11,25 @@
  * stretch, the rate and the size. Any change makes another name, so a stale render is never played; renders asked for
  * under names no longer current are let go.
  */
-import { startRenderWorker } from './render-process.mjs';
+import { memoryBack } from '../lib/render.mjs';
+import { keepRendering } from '../lib/render-retry.mjs';
+import { rendererStopped, startRenderWorker } from './render-process.mjs';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { setPriority } from 'node:os';
 import { extname, join } from 'node:path';
 import { DEFAULT_STAGE, FILM_FILE, readFilmFile, filmHead } from '../lib/film-doc.mjs';
+import { kill, renameWithRetry } from '../lib/shared.mjs';
 import { HEADLESS_RASTER_VERSION } from 'openfilm/engine';
 import { mediaReferences, referenceSource } from 'openfilm/kernel/media-links';
 import { VISION_MODELS } from 'openfilm/kernel/vision-models';
 import { writeAtomic } from 'openfilm/kernel/server/atomic';
 import { TOOL_DIR } from 'openfilm/kernel/server/projects';
 
-/** Changing how renders are made names them anew. */
-const VERSION = ['3', ...Object.values(VISION_MODELS).map((model) => model.sha256), HEADLESS_RASTER_VERSION].filter(Boolean).join(':');
+/** Changing how renders are made names them anew (4: footage no longer lifted on a Mac, seekable.mjs asIsCopies; 5: nor
+    footage that says no colors between SD and HD, guessedColors; 6: the pictures just before a key frame, open-gop.mjs;
+    7: cutouts and retouching on stills, retouching sized by the face, faces far away found). */
+const VERSION = ['7', ...Object.values(VISION_MODELS).map((model) => model.sha256), HEADLESS_RASTER_VERSION].filter(Boolean).join(':');
 /** Files whose change cannot change the picture. */
 const SOUNDS = new Set(['.mp3', '.wav', '.m4a', '.qta', '.aac', '.ogg', '.oga', '.opus', '.flac', '.aif', '.aiff', '.aifc', '.caf', '.weba']);
 /** Most files of a project read for its fingerprint (a folder of thousands of frames is taken as a whole beyond that). */
@@ -100,11 +105,18 @@ function filmOf(root) {
 export function previewKey(root, a, b, fps, height, print = projectPrint(root), film = filmOf(root)) {
   let named = film.text;
   if (film.doc) {
-    const relevant = { ...film.doc, tracks: film.doc.tracks.map((/** @type {any} */ track) => ({ ...track, clips: track.clips.filter((/** @type {any} */ clip) => {
-      const start = clip.at ?? 0;
-      const duration = clip.time?.length === 2 ? (clip.time[1] - clip.time[0]) / (clip.speed ?? 1) : Infinity;
-      return start < b && start + duration > a;
-    }) })) };
+    const tracks = [];
+    for (const track of /** @type {any[]} */ (film.doc.tracks)) {
+      const clips = track.clips.filter((/** @type {any} */ clip) => {
+        const start = clip.at ?? 0;
+        const duration = clip.time?.length === 2 ? (clip.time[1] - clip.time[0]) / (clip.speed ?? 1) : Infinity;
+        return start < b && start + duration > a;
+      });
+      /* an empty clip track does not paint anything in this stretch (and its place in the track order changes nothing);
+         a caption track holds its own picture and stays */
+      if (clips.length || track.captions) tracks.push({ ...track, clips });
+    }
+    const relevant = { ...film.doc, tracks };
     named = film.head + JSON.stringify(relevant);
   }
   return createHash('sha1').update(`${VERSION}\0${named}\0${print}\0${a}\0${b}\0${fps}\0${height}`).digest('hex').slice(0, 20);
@@ -198,12 +210,12 @@ async function drain(make) {
       try {
         await make(job.root, job.a, job.b, job.fps, job.height, part, job.abort.signal, (ratio) => { job.ratio = ratio; });
         if (job.abort.signal.aborted) throw new Error('cancelled');
-        renameSync(part, out);
+        await renameWithRetry(part, out, job.abort.signal);
         prunePreviews(job.root, out);
-        jobs.delete(out);
+        if (jobs.get(out) === job) jobs.delete(out);
       } catch (error) {
         if (!job.abort.signal.aborted) job.reason = error instanceof Error ? error.message : String(error);
-        rmSync(part, { force: true });
+        try { rmSync(part, { force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* left */ }
         /* let go (the film changed): forgotten; failed: said, and not tried again under this name */
         if (jobs.get(out) === job) job.state = job.abort.signal.aborted ? 'waiting' : 'failed';
       }
@@ -220,13 +232,13 @@ const num = (n) => String(Number(n.toFixed(6)));
  * @type {Parameters<typeof ensurePreviews>[4] & {}}
  */
 function renderApart(root, a, b, fps, height, out, signal, progress) {
-  return new Promise((done, fail) => {
+  return keepRendering((start) => new Promise((done, fail) => {
     if (signal.aborted) { fail(new Error('cancelled')); return; }
     const child = startRenderWorker([], ['ignore', 'ignore', 'ignore', 'ipc']);
     try { if (child.pid) setPriority(child.pid, 10); } catch { /* left as it is */ }
     const cancel = () => {
       if (child.connected) child.send({ type: 'cancel' });
-      setTimeout(() => { if (child.exitCode == null && child.signalCode == null) child.kill('SIGKILL'); }, 5000).unref();
+      setTimeout(() => kill(child), 5000).unref();
     };
     signal.addEventListener('abort', cancel, { once: true });
     let settled = false;
@@ -235,14 +247,14 @@ function renderApart(root, a, b, fps, height, out, signal, progress) {
     child.on('message', (/** @type {any} */ m) => {
       if (m?.type === 'progress') progress(m.total > 0 ? Math.min(0.99, m.done / m.total) : 0);
       else if (m?.type === 'done') settle(() => done(undefined));
-      else if (m?.type === 'failed') settle(() => fail(new Error(m.error)));
+      else if (m?.type === 'failed') settle(() => fail(Object.assign(new Error(m.error), { failure: m.failure })));
     });
     child.on('error', (e) => settle(() => fail(e)));
-    child.on('exit', (code) => settle(() => fail(new Error(`the renderer stopped (exit ${code})`))));
+    child.on('exit', (code, by) => settle(() => fail(rendererStopped('', code, by))));
     const stage = filmStage(root);
     const scale = height / Math.max(1, Math.min(stage.w, stage.h));
-    child.send({ args: [root, `${num(a)}-${num(b)}`], opts: { fps, scale: Math.min(1, scale), workers: 1, silent: true, out } });
-  });
+    child.send({ args: [root, `${num(a)}-${num(b)}`], opts: { fps, scale: Math.min(1, scale), workers: 1, silent: true, out, ...start } });
+  }), { signal, room: memoryBack });
 }
 
 /** The film's stage, as film.html says it. @param {string} root */

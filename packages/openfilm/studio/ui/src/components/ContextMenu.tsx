@@ -20,11 +20,12 @@
  */
 import * as React from 'react';
 import { createPortal } from 'react-dom';
-import { Check, ChevronRight } from 'lucide-react';
+import { Check, ChevronRight, CircleHelp } from 'lucide-react';
 
 import { MENU_EDGE, menuPosition, menuStep } from '../lib/menu-position';
 import { tidySeparators } from '../lib/menu-separators';
 import { keyedLine } from '../lib/menu-keys';
+import { onFocusLeft } from '../lib/focus-left';
 
 export interface ContextMenuItem {
   id: string;
@@ -37,6 +38,8 @@ export interface ContextMenuItem {
   hint?: string;
   /** A line under the label, in smaller type: what happens, or where to undo it (Hide row: where it comes back). */
   note?: string;
+  /** What it means, behind a (?) after the label, shown as the pointer rests on it (a menu's Pin to top explains itself so). */
+  help?: string;
   /** Shortcut, drawn on the right. */
   shortcut?: string;
   /** Currently selected (the check mark in a sort list). `false` still reserves the space, to line up with checked items. */
@@ -56,6 +59,23 @@ export type ContextMenuEntry = ContextMenuItem | ContextMenuSeparator;
 /* The tick on what is chosen, at the line's end (globals.css .of-menu .lucide-check). */
 const Tick = () => <Check aria-hidden />;
 
+/** An item's words: its name, with a line under it or what it means behind a question mark, in a submenu as well. */
+function Words({ of: { label, note, help } }: { of: ContextMenuItem }) {
+  if (note) return (
+    <span className="flex min-w-0 max-w-[260px] flex-1 flex-col">
+      <span className="truncate">{label}</span>
+      <span className="of-menu-sub whitespace-normal">{note}</span>
+    </span>
+  );
+  if (help) return (
+    <span className="flex min-w-0 flex-1 items-center gap-1.5">
+      <span className="truncate">{label}</span>
+      <span className="of-menu-help" title={help} aria-label={help} role="img"><CircleHelp aria-hidden /></span>
+    </span>
+  );
+  return <span className="min-w-0 flex-1 truncate">{label}</span>;
+}
+
 function isItem(e: ContextMenuEntry): e is ContextMenuItem {
   return !('separator' in e);
 }
@@ -71,6 +91,7 @@ export function ContextMenu({
   align = 'start',
   flipTo,
   trigger,
+  container,
 }: {
   /** Where it opens: the pointer, or the corner of the button it hangs from. */
   x: number;
@@ -93,6 +114,11 @@ export function ContextMenu({
   flipTo?: number;
   /** The button that opened it: a press on it is not an outside click (the button toggles the menu itself). */
   trigger?: React.RefObject<HTMLElement | null>;
+  /**
+   * Where it is drawn when not on the page's body: the element shown full screen it was opened in (a film's player),
+   * for nothing outside that element is drawn then.
+   */
+  container?: Element | null | undefined;
 }) {
   const items = React.useMemo(() => tidySeparators(given), [given]);
   const ref = React.useRef<HTMLDivElement | null>(null);
@@ -133,7 +159,11 @@ export function ContextMenu({
   React.useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
+    /* measured where it has the window's whole width: at the right edge it would be read with its words wrapped */
+    const { left } = el.style;
+    el.style.left = '0px';
     const { width, height } = el.getBoundingClientRect();
+    el.style.left = left;
     const at = menuPosition({
       at: { x, y },
       size: { width, height },
@@ -204,13 +234,14 @@ export function ContextMenu({
     window.addEventListener('pointerdown', close, true);
     window.addEventListener('scroll', close, true);
     window.addEventListener('resize', close);
-    window.addEventListener('blur', close);
+    /* a click into the stage's frame or the app's Browser; not another app (a screenshot tool takes the focus) */
+    const stopLeft = onFocusLeft(() => onClose());
     window.addEventListener('keydown', onEsc, true);
     return () => {
       window.removeEventListener('pointerdown', close, true);
       window.removeEventListener('scroll', close, true);
       window.removeEventListener('resize', close);
-      window.removeEventListener('blur', close);
+      stopLeft();
       window.removeEventListener('keydown', onEsc, true);
     };
   }, [trigger, showSub]);
@@ -353,14 +384,7 @@ export function ContextMenu({
               className="of-menu-item"
             >
               {entry.icon || iconPlace ? <span className="of-menu-icon" aria-hidden={!entry.icon || undefined}>{entry.icon}</span> : null}
-              {entry.note ? (
-                <span className="flex min-w-0 max-w-[260px] flex-1 flex-col">
-                  <span className="truncate">{entry.label}</span>
-                  <span className="of-menu-sub whitespace-normal">{entry.note}</span>
-                </span>
-              ) : (
-                <span className="min-w-0 flex-1 truncate">{entry.label}</span>
-              )}
+              <Words of={entry} />
               {entry.shortcut ? <span className="of-menu-hint">{entry.shortcut}</span> : null}
               {entry.checked ? <Tick /> : null}
               {entry.submenu ? <ChevronRight aria-hidden /> : null}
@@ -400,10 +424,11 @@ export function ContextMenu({
                 onClick={() => run(entry)}
                 data-active={inSub && idx >= 0 && idx === subActive && !entry.disabled ? '' : undefined}
                 data-danger={entry.danger ? '' : undefined}
+                data-two-line={entry.note ? '' : undefined}
                 className="of-menu-item"
               >
                 {entry.icon || subIconPlace ? <span className="of-menu-icon" aria-hidden={!entry.icon || undefined}>{entry.icon}</span> : null}
-                <span className="min-w-0 flex-1 truncate">{entry.label}</span>
+                <Words of={entry} />
                 {entry.shortcut ? <span className="of-menu-hint">{entry.shortcut}</span> : null}
                 {entry.checked ? <Tick /> : null}
               </button>
@@ -412,6 +437,6 @@ export function ContextMenu({
         </div>
       ) : null}
     </>,
-    document.body,
+    container ?? document.body,
   );
 }

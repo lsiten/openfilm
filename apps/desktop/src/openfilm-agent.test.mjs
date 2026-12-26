@@ -6,10 +6,11 @@ import { join } from 'node:path';
 import { agentOffer, createOpenFilmAgent } from './openfilm-agent.mjs';
 import { createRoster } from './agent-roster.mjs';
 import { orderedModels } from './openfilm-models.mjs';
+import { accountId } from '../../../packages/openfilm/studio/server/accounts.mjs';
 
-const deepseek = 'deepseek/deepseek-v4.1-flash-1017';
+const deepseek = 'deepseek/deepseek-v4.1-flash-1214';
 const catalog = { default: deepseek, data: [
-  { id: deepseek, name: 'DeepSeek V4.1 Flash 1017', efforts: ['low', 'high', 'max'], default_effort: 'high', context_length: 1_048_576 },
+  { id: deepseek, name: 'DeepSeek V4.1 Flash 1214', efforts: ['low', 'high', 'max'], default_effort: 'high', context_length: 1_048_576 },
   { id: 'anthropic/claude-haiku-5.5', name: 'Claude Haiku 5.5', efforts: ['off', 'low', 'medium', 'high'], default_effort: 'high', context_length: 1_000_000 },
 ] };
 
@@ -74,6 +75,34 @@ test('account switches and signing out in Services invalidate agent sessions and
   assert.equal(s.closed(), 1, 'signed out: closed at once');
   assert.equal(s.agent.state().status, 'sign-in');
   await assert.rejects(s.agent.harness(), { code: 'sign-in' });
+});
+
+test('retiring a credential aborts only its work and stale catalog replies cannot restore it', async () => {
+  const s = setup();
+  Object.assign(s.account, { key: 'ofk-first', email: 'first@example.com' });
+  const first = await s.agent.harness();
+  Object.assign(s.account, { key: 'ofk-second', email: 'second@example.com' });
+  const second = await s.agent.harness();
+  assert.equal(first.disconnected.aborted, false);
+  s.agent.dropCredential(accountId('ofk-first'));
+  assert.equal(first.disconnected.aborted, true);
+  assert.equal(second.disconnected.aborted, false);
+  const waiting = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  s.answer(() => { started.resolve(); return waiting.promise; });
+  const stale = s.agent.refresh({ fresh: true });
+  await started.promise;
+  s.agent.dropCredential(accountId('ofk-second'));
+  assert.equal(second.disconnected.aborted, true);
+  Object.assign(s.account, { key: 'ofk-third', email: 'third@example.com' });
+  s.answer(() => Response.json(catalog));
+  const third = await s.agent.harness();
+  waiting.resolve(new Response(null, { status: 401 }));
+  await stale;
+  assert.equal(s.agent.state().account.email, 'third@example.com');
+  assert.equal(third.disconnected.aborted, false);
+  s.agent.dropCredential(null);
+  assert.equal(third.disconnected.aborted, true);
 });
 
 test('an unavailable relay can be refreshed; a revoked account needs sign-in and cannot start a session', async () => {
@@ -224,6 +253,25 @@ test('until the cloud answers it is checking, and while it cannot be reached it 
   s.account.connection = { status: 200, catalog, error: null };
   await fresh.refresh();
   assert.equal(fresh.state().status, 'ready');
+});
+
+test('a message to it while OpenFilm could not be reached asks again before it is turned away', async () => {
+  const s = setup();
+  s.account.key = 'ofk-account';
+  /* Studio keeps its last check a while (studio/server/account.mjs connection): only a fresh read asks the service */
+  let back = false;
+  const agent = createOpenFilmAgent({ dataDir: s.dataDir,
+    readAccount: async ({ fresh = false } = {}) => ({ ...s.account, connection: fresh && back
+      ? { status: 200, catalog, error: null }
+      : { status: 0, catalog: null, error: 'OpenFilm could not be reached. Try connecting again.' } }),
+    signIn() {}, cancelSignIn() {}, signOut() {}, closeSessions() {}, onChange() {} });
+  await agent.refresh();
+  assert.equal(agent.state().status, 'offline');
+  await assert.rejects(agent.harness(), /could not be reached/, 'still not reached: turned away, saying why');
+  back = true;
+  const harness = await agent.harness();
+  assert.equal(harness.model, deepseek, 'reached on the ask the message made: it goes on');
+  assert.equal(agent.state().status, 'ready');
 });
 
 test('an account that cannot be read for a moment keeps the account, its catalog and its sessions', async () => {

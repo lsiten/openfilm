@@ -1,8 +1,8 @@
 // @ts-check
 /**
- * Which provider serves each verb of `openfilm get`, and the API of Studio's Settings → Services.
+ * Which provider serves each verb of `openfilm media get`, and the API of Studio's Settings → Services.
  *
- * A person's own key for ElevenLabs, Inworld, Cartesia, OpenAI, Google (the Gemini API), fal.ai, OpenRouter, Groq, Microsoft Azure (Azure AI Speech), Pexels,
+ * A person's own key for ElevenLabs, Inworld, Cartesia, Fish Audio, OpenAI, Google (the Gemini API), fal.ai, OpenRouter, Groq, Microsoft Azure (Azure AI Speech), Pexels,
  * Pixabay, Brave Search, Tavily or OpenFilm pays that service directly for what it can do. Each makes a kind of media with the model the person chose for
  * it (the provider's first unless they did). Keenable also works with no key: connected with one click, a key lifts its limits.
  * Who serves a verb: `--via <provider>` on the command, else what the kind of media is made with now (catalog.mjs
@@ -12,75 +12,69 @@
  * page is part of web search the same way.
  */
 import { HttpError, json, readJson } from '../http.mjs';
-import { changeSettings, cleanKey, envKey, kindOf, modelFor, providerKey, readSettings, translateWithOf } from '../keys.mjs';
+import { canKeepAccountView, changeSettings, cleanKey, envKey, keepAccountView, kindOf, modelFor, providerKey, readSettings, translateWithOf } from '../keys.mjs';
 import { shownService, withService } from '../custom-services.mjs';
+import { queueDeviceLogout } from '../logout-retries.mjs';
 import { cancelSignIn, signInState, signOut, startSignIn } from '../sign-in.mjs';
-import { desktopAccount, lastAccountConnection } from '../account.mjs';
-import { accountProfile, lastAccountProfile } from '../account-profile.mjs';
+import { desktopAccount, forgetAccountConnection, lastAccountConnection } from '../account.mjs';
+import { accountProfile, forgetAccountProfile, lastAccountProfile } from '../account-profile.mjs';
 import { accountId, forgetAccount, signedIn, signedInAccounts, useAccount } from '../accounts.mjs';
 import { statSync } from 'node:fs';
 import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { PLUGINS, pluginsDir } from '../../../src/plugins.mjs';
 import { appIconIn } from '../../../src/skills.mjs';
 import openfilm, { runsAt } from './openfilm.mjs';
 import local from './local.mjs';
+import comfyui, { comfyuiRoute } from './comfyui.mjs';
 import { addedProblems, addedProviders } from './added.mjs';
-import { catalogOf, defaultOf, wayOf } from './catalog.mjs';
-import { programServices } from '../service-programs.mjs';
+import { catalogOf, defaultOf, takesNoKey, wayOf } from './catalog.mjs';
+import { hostedProvider, programServices } from '../service-programs.mjs';
 
 /**
  * @typedef {import('./contract.mjs').Provider} Provider @typedef {import('./contract.mjs').Verb} Verb
  * @typedef {import('../keys.mjs').ProviderSettings} ProviderSettings
+ * @typedef {ReturnType<typeof import('../logout-retries.mjs').createLogoutRetries>} LogoutRetries
  * @typedef {import('../http.mjs').Req} Req @typedef {import('../http.mjs').Res} Res
  */
 
-/** The kernel's own two: the OpenFilm account (its credits) and Local services, which takes no key. */
-const KERNEL = [openfilm, local];
+/**
+ * The kernel's own three: the OpenFilm account (its credits), and two that take no key and run on the person's own
+ * computer: Local services, and their ComfyUI with the workflows they brought (comfyui.mjs).
+ */
+const KERNEL = [openfilm, local, comfyui];
 /**
  * The plugins that bring a service (src/plugins.mjs `service`), by id: what their manifests say (its name by
  * language, what it is, its website, the service it is shown with, whether it comes with OpenFilm) before any code runs.
  */
 const DECLARED = new Map(PLUGINS.flatMap((p) => (p.service ? [[p.id, p]] : [])));
-/** The services: OpenFilm's own from their plugins (servicesReady), then the kernel's two. */
-const BASE = [...KERNEL];
+/** The plugins whose service cannot be run, and why (said in Settings › Services' state). */
+export const serviceProblems = /** @type {Map<string, string>} */ (new Map());
+/**
+ * OpenFilm's own services, from their plugins, in the plugins' order: each as its manifest declares it, its code (its
+ * server.mjs's `service`) run in the plugin host as anyone's (service-programs.mjs), never loaded here.
+ */
+const SHIPPED = [...DECLARED.values()].flatMap((p) => {
+  if (!p.program) { serviceProblems.set(p.id, 'its plugin has no server.mjs to run its service'); return []; }
+  return [hostedProvider({ id: p.id, plugin: { uid: `openfilm/${p.id}`, source: 'shipped', folder: join(pluginsDir(), p.id) },
+    decl: /** @type {import('../../../src/service-manifest.mjs').ServiceDecl} */ (p.service) })];
+});
+/** The services: OpenFilm's own from their plugins, then the kernel's three. @type {Provider[]} */
+const BASE = [...SHIPPED, ...KERNEL];
 /**
  * Those, then the ones the person added (added.mjs) and those the person's plugins bring (each run by its plugin's
- * program, service-programs.mjs), as last read (changed in place).
+ * code in the plugin host, service-programs.mjs), as last read (changed in place).
  */
-const OWN = [...KERNEL];
-/** The plugins whose service could not be run, and why (said in Settings › Services' state). */
-export const serviceProblems = /** @type {Map<string, string>} */ (new Map());
+const OWN = /** @type {Provider[]} */ ([...BASE]);
 /** The services the person's plugins bring that are left out, and why, by the plugin's uid (service-programs.mjs). */
 const programProblems = /** @type {Map<string, string>} */ (new Map());
-/** @type {Promise<void> | null} */
-let loading = null;
+/* what OpenFilm's service runs of theirs is made as their manifests say */
+runsAt(SHIPPED);
 
 /**
- * OpenFilm's own services, from their plugins: each plugin folder's `<id>.mjs`, whose default export is its Provider
- * (contract.mjs), loaded once, in the plugins' order, before the kernel's two. What lists or runs the services waits
- * for it (Studio before it listens, `openfilm get` before it chooses); it is begun as this module is read.
+ * The services are ready: OpenFilm's own are what their manifests declare, read with the plugins, so nothing is left
+ * to load (their code runs in the plugin host when first asked). What lists or runs the services still waits for it.
  */
-export function servicesReady() {
-  return loading ??= (async () => {
-    const loaded = await Promise.all([...DECLARED.values()].map(async (plugin) => {
-      try {
-        const provider = /** @type {Provider} */ ((await import(pathToFileURL(join(pluginsDir(), plugin.id, `${plugin.id}.mjs`)).href)).default);
-        if (provider?.id !== plugin.id || typeof provider.run !== 'function') throw new Error(`its ${plugin.id}.mjs is not the service ${plugin.id}`);
-        return provider;
-      } catch (e) {
-        serviceProblems.set(plugin.id, e instanceof Error ? e.message : String(e));
-        return null;
-      }
-    }));
-    const services = loaded.filter((p) => p !== null);
-    BASE.unshift(...services);
-    OWN.splice(0, KERNEL.length, ...BASE);
-    /* what OpenFilm's service runs of theirs is made as they say */
-    runsAt(services);
-  })();
-}
-void servicesReady();
+export const servicesReady = () => Promise.resolve();
 
 /**
  * The address of a service's own icon, its plugin's (icon.svg, .png or .webp in its folder: src/skills.mjs appIconIn),
@@ -101,21 +95,25 @@ function iconOf(p) {
 
 /** The kinds of media the person chooses a provider and model for (Settings → Services). */
 const USE_VERBS = /** @type {Verb[]} */ (['tts', 'sts', 'music', 'sfx', 'asr', 'cutout', 'image', 'image-search', 'video-search', 'video', 'translate', 'web-search']);
-export const isAudioGeneration = (/** @type {string} */ verb) => verb === 'music' || verb === 'sfx';
+/** Voice-over, voice changing, music and sound effects: turned off by `provider: null` too (before every kind could be). */
+export const isAudioGeneration = (/** @type {string} */ verb) => verb === 'tts' || verb === 'sts' || verb === 'music' || verb === 'sfx';
 
 export const listProviders = () => OWN;
 
+/** A service's name in each language, as its plugin says it. @param {Provider} p @returns {Record<string, string> | undefined} */
+export const titleOf = (p) => DECLARED.get(p.id)?.title ?? /** @type {{ title?: Record<string, string> }} */ (p).title;
+
 /**
  * The providers brought up to date: the ones the person added read again, and the models of those whose service says
- * what it offers (`refresh`).
+ * what it offers (`refresh`; `here`: nobody is asked for them, only which services there are is wanted).
  */
-export async function freshProviders(/** @type {{ force?: boolean }} */ options = {}) {
+export async function freshProviders(/** @type {{ force?: boolean, here?: boolean }} */ { here = false, ...options } = {}) {
   await servicesReady();
   const added = await addedProviders(new Set(BASE.map((p) => p.id)));
   programProblems.clear();
   const programs = programServices(new Set([...BASE, ...added].map((p) => p.id)), programProblems);
   OWN.splice(BASE.length, OWN.length - BASE.length, ...added, ...programs);
-  await Promise.all(OWN.map((p) => p.refresh?.(options)));
+  if (!here) await Promise.all(OWN.map((p) => p.refresh?.(options)));
   return OWN;
 }
 
@@ -128,13 +126,16 @@ async function named(id, verb, settings, strict) {
   const provider = OWN.find((p) => p.id === id);
   const fail = (/** @type {string} */ why) => { if (strict) throw new Error(why); return null; };
   if (!provider) return fail(`There is no provider "${id}": use ${OWN.map((p) => p.id).join(', ')}.`);
+  if (provider === comfyui && (!provider.verbs.includes(verb) || !providerKey(provider, settings))) {
+    return fail(`No ComfyUI workflow makes ${verb === 'video' ? 'clips' : verb === 'image' ? 'pictures' : verb}: the person adds one in Studio (the OpenFilm logo at the top left opens Settings → Services → ComfyUI), as ComfyUI exports it (Workflow → Export (API)).`);
+  }
   if (provider.ready && !provider.verbs.includes(verb)) {
     return fail(`No local model for ${verb} is installed and on: the person installs one in Studio (the OpenFilm logo at the top left opens Settings → Services → Local services).`);
   }
   if (!provider.verbs.includes(verb)) return fail(`${provider.name} does not do ${verb}.`);
   if (!providerKey(provider, settings)) {
     return fail(provider.keyless
-      ? `${provider.name} is not connected: connect it in Studio (the OpenFilm logo at the top left opens Settings → Services), no key needed, or set ${provider.env}.`
+      ? `${provider.name} is not connected: connect it in Studio (the OpenFilm logo at the top left opens Settings → Services), no key needed${takesNoKey(provider) ? '' : `, or set ${provider.env}`}.`
       : `There is no ${provider.name} key: add one in Studio (the OpenFilm logo at the top left opens Settings → Services) or set ${provider.env}.`);
   }
   return provider;
@@ -170,7 +171,8 @@ export async function chooseProvider(verb, { via, settings, recoverOnly = false 
   const saved = settings ?? await providerSettings();
   /* every provider that speaks also lists its voices; one that searches the web reads its pages */
   const kind = /** @type {Verb} */ (kindOf(verb));
-  if (isAudioGeneration(kind) && saved.use[kind] === '' && !recoverOnly) return null;
+  /* turned off by the person (None in Settings → Services): nothing serves it, `--via` neither */
+  if (saved.use[kind] === '' && !recoverOnly) return null;
   /* what the one it would be offers now */
   await OWN.find((p) => p.id === (via || saved.use[kind]))?.refresh?.();
   if (via) return named(via, kind, saved, true);
@@ -250,6 +252,7 @@ async function localAccount() {
   return {
     account: {
       source: invalid ? null : key?.source ?? null, env: key?.env ?? openfilm.env,
+      ...(!invalid && key?.source === 'file' ? { accountId: accountId(key.key) } : {}),
       account: key?.source === 'file' ? settings.accounts.openfilm ?? null : null,
       keysUrl: openfilm.keysUrl,
       ...(invalid ? { connectionError: INVALID_ACCOUNT } : {}),
@@ -289,11 +292,12 @@ async function state() {
         ...((icon) => (icon ? { icon } : {}))(iconOf(p)),
         /* `keyless`: it connects without a key; connected so, it has no last four */
         ...(p.keyless ? { keyless: true } : {}),
-        /* `noKey`: it takes no key at all (a local service): connected and disconnected with one click */
-        ...(p.ready ? { noKey: true } : {}), source: invalid ? null : key?.source ?? null, last4: key?.key ? key.key.slice(-4) : null,
+        /* `noKey`: it takes no key at all (a local service, one open to everyone): connected and disconnected with one click */
+        ...(takesNoKey(p) ? { noKey: true } : {}), source: invalid ? null : key?.source ?? null, last4: key?.key ? key.key.slice(-4) : null,
         ...(invalid ? { connectionError: INVALID_ACCOUNT } : {}),
         /* connected by signing in (sign-in.mjs), and as whom */
         signIn: Boolean(p.signIn), account: key?.source === 'file' ? settings.accounts[p.id] ?? null : null,
+        ...(p.id === 'openfilm' && !invalid && key?.source === 'file' ? { accountId: accountId(key.key) } : {}),
         ...(p.id === 'openfilm' && !invalid && profile ? { profile } : {}),
         /* the other accounts signed in to it here, switched to at once (accounts.mjs) */
         ...(p.id === 'openfilm' && others.length ? { others } : {}),
@@ -312,22 +316,27 @@ async function state() {
     librarySearch: settings.libraryOff ? null : 'openfilm',
     /* the agent, model and thinking chosen to translate with; none: the agent the chat is on */
     translateWith: settings.translateWith ?? null,
+    /* translating turned off (None): nothing translates subtitles, posts or comments */
+    translateOff: settings.translateOff === true,
   };
 }
 
 /**
  * Disconnect `provider`. One signed in to (`signIn`): signed out of the account `account` (accountId; null: the one in
- * use), its key revoked there, then forgotten; the one in use, the last used other one takes its place (accounts.mjs).
- * Once none is kept, it is not connected: what it served is served by another. Answers whether there was such an
- * account (one with no key kept here, the environment's or none, is disconnected all the same).
- * @param {Provider} provider @param {string | null} account
+ * use). Commit the local removal first. Revocation continues even if the window is closed.
+ * @param {Provider} provider @param {string | null} account @param {LogoutRetries} [retries]
  */
-async function signOutOf(provider, account) {
+async function signOutOf(provider, account, retries) {
+  let receipt = /** @type {string | null} */ (null);
   let gone = /** @type {string | null} */ (null);
   await changeSettings((s) => {
     const inUse = account === null || (Boolean(s.keys[provider.id]) && accountId(s.keys[provider.id]) === account);
     if (provider.signIn) gone = forgetAccount(s, provider.id, account);
     else { delete s.keys[provider.id]; delete s.accounts[provider.id]; }
+    if (account !== null && !gone) throw new HttpError(404, 'That account is not signed in here.');
+    if (gone && retries && provider.id === 'openfilm' && provider.signIn) {
+      receipt = queueDeviceLogout(s, gone, provider.signIn.revoke);
+    }
     /* one not in use signed out of, or another account of it used now: it stays connected */
     if (!inUse || Object.hasOwn(s.keys, provider.id)) return;
     /* one connected without a kept key (the environment's, or none at all) stays off until connected again */
@@ -336,8 +345,14 @@ async function signOutOf(provider, account) {
        person chose for it goes with it */
     if (!providerKey(provider, s)) s.pin = s.pin.filter((verb) => s.use[verb] !== provider.id);
   });
-  if (gone && provider.signIn) await signOut(/** @type {Provider & { signIn: NonNullable<Provider['signIn']> }} */ (provider), gone);
-  return account === null || gone !== null;
+  if (!gone || !provider.signIn) return { revoked: Promise.resolve(true) };
+  if (provider.id === 'openfilm') {
+    forgetAccountProfile(gone);
+    forgetAccountConnection(gone);
+  }
+  const revoked = signOut(/** @type {Provider & { signIn: NonNullable<Provider['signIn']> }} */ (provider), gone);
+  if (receipt && retries) void revoked.then(retries.finish.bind(null, receipt));
+  return { revoked, queued: Boolean(receipt) };
 }
 
 /**
@@ -372,8 +387,8 @@ async function signOutOf(provider, account) {
  *   GET    /api/providers/:id/accounts → { accounts: [{ id, account, current, profile? }] }  the accounts signed in to
  *                                       it here, the one in use first, then the last used
  *   POST   /api/providers/:id/accounts/:account/use   that account used from now on (the one in use stays signed in)
- *   DELETE /api/providers/:id/accounts/:account       signed out of that account: its key revoked there, then
- *                                       forgotten; the one in use: the last used other one is used in its place
+ *   DELETE /api/providers/:id/accounts/:account       forget the account here and revoke its device key.
+ *                                       OpenFilm local-first: headers confirm removal, body confirms revocation.
  *   (DELETE /api/providers/:id/key signs a signed-in provider out of the account in use, the same way)
  *   POST   /api/providers/custom   { name, url, key?, auth?, note? }   one of the person's own services added
  *                                       (custom-services.mjs); the state has `custom: [{ id, name, url, auth, note,
@@ -381,12 +396,25 @@ async function signOutOf(provider, account) {
  *   PUT    /api/providers/custom/:id  the same fields, changed (no `key`: kept as it is; '': none)
  *   DELETE /api/providers/custom/:id  taken away
  * @param {Req} req @param {Res} res @param {string[]} parts the path after /api/providers
- * @param {{ openBrowser: (url: string) => void }} options
+ * @param {{ openBrowser: (url: string) => void, logoutRetries?: LogoutRetries }} options
  */
-export async function providersRoute(req, res, parts, { openBrowser }) {
+export async function providersRoute(req, res, parts, { openBrowser, logoutRetries }) {
   await servicesReady();
   if (!parts.length && req.method === 'GET') return json(res, 200, await state());
+  if (parts.length === 2 && parts[0] === 'openfilm' && parts[1] === 'pending-logout') {
+    if (req.method === 'POST') await logoutRetries?.retry();
+    else if (req.method === 'DELETE') await logoutRetries?.dismissReminder();
+    else if (req.method !== 'GET') throw new HttpError(405, 'Method not allowed');
+    return json(res, 200, logoutRetries ? await logoutRetries.status() : { pending: false });
+  }
   if (parts.length === 2 && parts[0] === 'openfilm' && parts[1] === 'account' && req.method === 'GET') return json(res, 200, await localAccount());
+  /* the person's ComfyUI: where it is, and the workflows it runs (comfyui.mjs); one added connects it again */
+  if (parts[0] === 'comfyui' && (parts.length === 1 || parts[1] === 'workflows')) {
+    return comfyuiRoute(req, res, parts.slice(1), async () => {
+      await changeSettings((s) => { s.off = s.off.filter((id) => id !== comfyui.id); });
+      await freshProviders();
+    });
+  }
   if (parts[0] === 'custom' && parts.length <= 2) {
     const id = parts[1] ?? null;
     if (id === null ? req.method !== 'POST' : req.method !== 'PUT' && req.method !== 'DELETE') throw new HttpError(405, 'POST to add, PUT or DELETE one');
@@ -419,15 +447,23 @@ export async function providersRoute(req, res, parts, { openBrowser }) {
       await startSignIn(signing, {
         openBrowser,
         add: add === true,
-        done: async ({ key, email }) => {
-          await provider.refresh?.({ force: true });
+        desktop: canKeepAccountView(),
+        done: async ({ key, email, accountToken }, current) => {
           let dropped = /** @type {string[]} */ ([]);
           await changeSettings((s) => {
+            // Recheck at the start of the atomic write, after any queued settings changes.
+            if (!current()) throw new Error('Sign-in cancelled.');
             dropped = signedIn(s, id, { key, email }, { add: add === true });
+            if (id === 'openfilm' && accountToken) keepAccountView(s, accountToken);
             s.off = s.off.filter((x) => x !== id);
-          });
-          /* a key replaced (the same account signed in again, or the one before when not adding) is of no use now */
-          await Promise.all(dropped.map((old) => signOut(signing, old)));
+          }, undefined, current);
+          /* kept: the sign-in ends now and the app shows the account at once; what the service offers is read again
+             after, and a key replaced (the same account signed in again, or the one before when not adding), of no use
+             now, revoked */
+          void (async () => {
+            await Promise.resolve(provider.refresh?.({ force: true })).catch(() => {});
+            await Promise.all(dropped.map((old) => signOut(signing, old)));
+          })();
         },
       });
     } else throw new HttpError(404, 'no such API');
@@ -457,7 +493,17 @@ export async function providersRoute(req, res, parts, { openBrowser }) {
       return json(res, 200, await state());
     }
     if (parts.length === 3 && req.method === 'DELETE') {
-      if (!await signOutOf(provider, account)) throw new HttpError(404, 'That account is not signed in here.');
+      const { revoked, queued } = await signOutOf(provider, account, logoutRetries);
+      if (provider.id === 'openfilm' && req.headers['x-openfilm-sign-out'] === 'local-first') {
+        // Headers acknowledge the atomic write. The body reports only the remote outcome.
+        res.writeHead(200, { 'x-openfilm-sign-out': 'local', 'content-type': 'application/json',
+          'x-content-type-options': 'nosniff', 'cache-control': 'no-store' });
+        res.flushHeaders();
+        const confirmed = await revoked;
+        res.end(JSON.stringify({ revoked: confirmed, ...(!confirmed && queued ? { pending: true } : {}) }));
+        return;
+      }
+      await revoked;
       return json(res, 200, await state());
     }
     throw new HttpError(404, 'no such API');
@@ -475,23 +521,36 @@ export async function providersRoute(req, res, parts, { openBrowser }) {
         return json(res, 200, await state());
       }
       let key;
-      try { key = (provider.keyless || provider.ready) && body.key === '' ? '' : cleanKey(body.key); if (key) provider.checkKey?.(key); } catch (e) { throw new HttpError(400, /** @type {Error} */ (e).message); }
+      try { key = (provider.keyless || provider.ready) && body.key === '' ? '' : cleanKey(body.key); if (key) await provider.checkKey?.(key); } catch (e) { throw new HttpError(400, /** @type {Error} */ (e).message); }
       await provider.refresh?.();
       /* one that takes no key at all (`ready`) is connected again by being on, with nothing kept */
-      await changeSettings((s) => { if (!provider.ready) s.keys[provider.id] = key; on(s); });
+      await changeSettings((s) => {
+        if (!provider.ready) {
+          // A pasted key has no verified link to the previously signed-in email.
+          if (provider.id === 'openfilm' && s.keys[provider.id] !== key) delete s.accounts[provider.id];
+          s.keys[provider.id] = key;
+        }
+        on(s);
+      });
       return json(res, 200, await state());
     }
     if (req.method === 'DELETE') {
-      await signOutOf(provider, null);
+      const { revoked } = await signOutOf(provider, null, logoutRetries);
+      await revoked;
       return json(res, 200, await state());
     }
   }
-  /* the agent, model and thinking that translate (subtitles, posts, comments): { model: { agent, options } | null } */
+  /* the agent, model and thinking that translate (subtitles, posts, comments): { model: { agent, options } | null },
+     or { off: true }: nothing translates */
   if (parts.length === 1 && parts[0] === 'translate-with' && req.method === 'PUT') {
-    const { model } = /** @type {{ model?: unknown }} */ (await readJson(req));
+    const { model, off } = /** @type {{ model?: unknown, off?: unknown }} */ (await readJson(req));
+    if (off === true) {
+      await changeSettings((s) => { s.translateOff = true; });
+      return json(res, 200, await state());
+    }
     const chosen = model == null ? null : translateWithOf(model);
     if (model != null && !chosen) throw new HttpError(400, 'model: { agent, options } as the agent\'s model picker says it, or null');
-    await changeSettings((s) => { s.translateWith = chosen; });
+    await changeSettings((s) => { s.translateWith = chosen; s.translateOff = false; });
     return json(res, 200, await state());
   }
   if (parts.length === 1 && parts[0] === 'library-search' && req.method === 'PUT') {
@@ -502,7 +561,7 @@ export async function providersRoute(req, res, parts, { openBrowser }) {
   }
   if (parts.length === 1 && parts[0] === 'use' && req.method === 'PUT') {
     await freshProviders();
-    const body = /** @type {{ verb?: unknown, provider?: unknown, model?: unknown, key?: unknown, via?: unknown }} */ (await readJson(req));
+    const body = /** @type {{ verb?: unknown, provider?: unknown, model?: unknown, key?: unknown, via?: unknown, off?: unknown }} */ (await readJson(req));
     const kind = USE_VERBS.find((v) => v === body.verb);
     if (!kind) throw new HttpError(400, `verb: one of ${USE_VERBS.join(', ')}`);
     /* a model by its key (catalog.mjs), run its first ready way; `via`: that way, chosen too (pinned) */
@@ -520,6 +579,11 @@ export async function providersRoute(req, res, parts, { openBrowser }) {
         s.pin = s.pin.filter((v) => v !== kind);
         if (via) s.pin.push(kind);
       });
+      return json(res, 200, await state());
+    }
+    /* None: nothing makes this kind, until the person chooses a model again (every kind can be turned off) */
+    if (body.off === true) {
+      await changeSettings((s) => { s.use[kind] = ''; delete s.model[kind]; s.pin = s.pin.filter((v) => v !== kind); });
       return json(res, 200, await state());
     }
     const { provider, model } = body;

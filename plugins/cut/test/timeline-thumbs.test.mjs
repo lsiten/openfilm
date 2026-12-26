@@ -72,7 +72,13 @@ test('a page clip edited, or written by an agent, keeps its thumbnails until the
     const gaps = () => page.evaluate(() => { const n = window.thumbFrames.filter((count) => count <= 0).length; window.thumbFrames = []; return n; });
 
     /* a layer moved in the picture: the clip's pictures are drawn again with the move; the old ones stay meanwhile */
-    const film = await page.locator('[data-viewer-picture] iframe').first().boundingBox();
+    /* the film the viewer shows now: a frame still loading, or one leaving, may be gone before its box is read */
+    const shownFilm = page.locator('[data-viewer-picture] iframe[title="film"]:not([data-loading]):not([data-leaving])');
+    let film;
+    await until(async () => {
+      film = await shownFilm.boundingBox();
+      return film?.width > 0 && film.height > 0;
+    }, 'the current preview has a visible picture to click');
     const scale = film.width / 1080;
     await page.mouse.click(film.x + 200 * scale, film.y + 440 * scale);
     await page.waitForTimeout(400);
@@ -92,7 +98,7 @@ test('a page clip edited, or written by an agent, keeps its thumbnails until the
       if (value === undefined) delete process.env[name];
       else process.env[name] = value;
     }
-    await rm(scratch, { recursive: true, force: true });
+    await rm(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });
 
@@ -142,9 +148,21 @@ test('a compound clip shows its mixed audio and opens from its menu or a double-
     assert.equal(response.status(), 200);
     const envelope = await response.json();
     assert.equal(envelope.duration, 4);
-    assert.ok(envelope.peaks.slice(0, 39).every((peak) => peak === 0), 'the source mix keeps the lead-in');
-    assert.ok(envelope.peaks.slice(41, 98).some((peak) => peak > 0), 'the compound includes its background music');
-    assert.ok(envelope.peaks.slice(101).every((peak) => peak === 0), 'the source mix keeps the tail');
+    /* a short mix comes with finer peaks than a file's overview: each says how long it is (peakMs) */
+    const between = (from, to = envelope.duration) => envelope.peaks.slice(Math.round((from * 1000) / envelope.peakMs), Math.round((to * 1000) / envelope.peakMs));
+    assert.ok(between(0, .975).every((peak) => peak === 0), 'the source mix keeps the lead-in');
+    assert.ok(between(1.025, 2.45).every((peak) => peak > 0), 'the compound includes its background music');
+    assert.ok(between(2.525).length > 0 && between(2.525).every((peak) => peak === 0), 'the source mix keeps the tail');
+
+    // Opening this already loaded tab without preview removes its waveform. Resuming restores it in place.
+    await page.evaluate(() => {
+      document.documentElement.setAttribute('data-openfilm-preview-paused', '');
+      window.dispatchEvent(new CustomEvent('openfilm:preview-paused'));
+    });
+    await page.locator('[data-preview-paused]').waitFor();
+    await wave.waitFor({ state: 'detached', timeout: 5000 });
+    await page.locator('[data-resume-preview]').click();
+    await wave.waitFor();
 
     const back = page.locator('[data-compound-back]');
     await compound.click({ button: 'right' });

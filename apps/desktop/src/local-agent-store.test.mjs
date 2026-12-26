@@ -51,6 +51,15 @@ async function harness(t) {
   };
 }
 
+test("the agent picked stays the chat's while it is held up on its own side; signed out, switched off or not found, the first ready one is used", async () => {
+  const { currentAgent } = await import(`../chat/src/state/local-agent-store.ts?test=${serial++}`);
+  const roster = (status) => [{ id: 'codex', name: 'Codex', shown: true, status: 'ready' }, { id: 'openfilm', name: 'OpenFilm', shown: true, status }];
+  /* OpenFilm's service not reached for a moment (as a first check can be, just after the app starts): never Codex */
+  for (const status of ['ready', 'checking', 'waiting', 'offline', 'unavailable']) assert.equal(currentAgent({ picked: 'openfilm', roster: roster(status) }), 'openfilm', status);
+  for (const status of ['sign-in', 'off', 'missing']) assert.equal(currentAgent({ picked: 'openfilm', roster: roster(status) }), 'codex', status);
+  assert.equal(currentAgent({ picked: 'openfilm', roster: null }), 'openfilm', 'the roster not read yet');
+});
+
 test('a saved model catalog is refreshed on launch without changing the selected model', async (t) => {
   const h = await harness(t);
   h.catalog('5.2');
@@ -73,6 +82,7 @@ test('switching models reads their cached effort and speed immediately, without 
   h.store.getState().setPref('claude', 'model', 'fable-5.2');
   const options = h.agentOptions(h.store.getState(), 'claude');
   assert.equal(options.find((o) => o.category === 'thought_level').options.length, 5);
+  assert.equal(options.find((o) => o.category === 'thought_level').options.find((o) => o.value === 'xhigh').name, 'Extra');
   assert.equal(options.some((o) => o.category === 'speed'), false);
   assert.deepEqual(h.offeredChoices('claude', options[0], 'fable-5.2').map((o) => o.value), ['fable-5.2']);
   assert.equal(h.calls.length, 0);

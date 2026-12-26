@@ -2,8 +2,9 @@
 // @ts-check
 /**
  * `node scripts/service-plugins.mjs [--write]`: OpenFilm's own services' plugins, `plugins/<id>/plugin.json`, each
- * declaring what its code says (`plugins/<id>/<id>.mjs`): what it makes and with which models, how its key is used and
- * its own pages (packages/openfilm/src/service-manifest.mjs). What people read of it is the manifest's own: its name and
+ * declaring what its code says (`plugins/<id>/<id>.mjs`, which its server.mjs gives the plugin host as its `service`):
+ * what it makes and with which models (and what each makes), how its key is used, its own pages, and what else Studio
+ * needs of it before its code runs (packages/openfilm/src/service-manifest.mjs). What people read of it is the manifest's own: its name and
  * what it is in each language, its website, the service it is shown with and whether it comes with OpenFilm (first
  * taken from Studio's words, then kept and written there).
  *
@@ -21,7 +22,7 @@ const WORDS = join(ROOT, 'packages', 'openfilm', 'studio', 'ui', 'src', 'i18n');
 
 /** OpenFilm's own services, in the order Settings lists them (after them, the kernel's two: OpenFilm, Local services). */
 export const OFFICIAL_SERVICES = Object.freeze(['elevenlabs', 'inworld', 'cartesia', 'openai', 'google', 'fal', 'openrouter', 'volcengine', 'pexels',
-  'pixabay', 'brave', 'tavily', 'groq', 'azure', 'doubao', 'dashscope', 'mimo', 'keenable']);
+  'pixabay', 'brave', 'tavily', 'groq', 'azure', 'doubao', 'dashscope', 'mimo', 'keenable', 'fishaudio', 'firecrawl', 'wikimedia-commons', 'nasa', 'internet-archive']);
 const LANGUAGES = /** @type {const} */ (['en', 'zh-CN', 'ja', 'ko', 'es']);
 const TABLES = /** @type {const} */ ({ en: ['en.ts', 'en'], 'zh-CN': ['zh-CN.ts', 'zhCN'], ja: ['ja.ts', 'ja'], ko: ['ko.ts', 'ko'], es: ['es.ts', 'es'] });
 
@@ -30,6 +31,7 @@ const SITES = /** @type {Record<string, string>} */ ({
   openai: 'openai.com', google: 'ai.google.dev', azure: 'azure.microsoft.com', elevenlabs: 'elevenlabs.io', inworld: 'inworld.ai', cartesia: 'cartesia.ai',
   openrouter: 'openrouter.ai', fal: 'fal.ai', groq: 'groq.com', mimo: 'platform.xiaomimimo.com', dashscope: 'alibabacloud.com', doubao: 'volcengine.com',
   volcengine: 'volcengine.com', pexels: 'pexels.com', pixabay: 'pixabay.com', brave: 'brave.com/search/api', tavily: 'tavily.com', keenable: 'keenable.ai',
+  fishaudio: 'fish.audio', firecrawl: 'firecrawl.dev', 'wikimedia-commons': 'commons.wikimedia.org', nasa: 'images.nasa.gov', 'internet-archive': 'archive.org',
 });
 const GROUPS = /** @type {Record<string, string>} */ ({ doubao: 'volcengine' });
 const COMES_WITH = new Set(['openai', 'google', 'elevenlabs']);
@@ -51,15 +53,30 @@ async function studioWords() {
  */
 export function declaredOf(p) {
   const models = Object.fromEntries(Object.entries(p.models ?? {}).map(([verb, list]) => [verb,
-    (/** @type {any[]} */ (list ?? [])).map((m) => ({ id: m.id, name: m.name, ...(m.dialogue ? { dialogue: true } : {}) }))]));
+    (/** @type {any[]} */ (list ?? [])).map((m) => {
+      /* what it makes where its files can be linked (OpenFilm's service runs it): its code's modelSpec, where that differs */
+      const linked = p.modelSpec?.(verb, m.id);
+      return { id: m.id, name: m.name, ...(m.spec ? { spec: structuredClone(m.spec) } : {}),
+        ...(linked && !isDeepStrictEqual(linked, m.spec) ? { linkedSpec: structuredClone(linked) } : {}),
+        ...(m.dialogue ? { dialogue: true } : {}), ...(m.clones === 'also' || m.clones === 'only' ? { clones: m.clones } : {}),
+        ...(m.legacy ? { legacy: true } : {}) };
+    })]));
   const { hosts = [], ...rest } = p.key ?? {};
   return {
     name: p.name,
     verbs: [...p.verbs],
     models,
-    key: { env: p.env, hosts: [...hosts], ...rest },
+    key: { ...(p.env ? { env: p.env } : {}), hosts: [...hosts], ...rest },
     ...(p.keyless ? { keyless: true } : {}),
-    links: { keys: p.keysUrl, billing: p.billingUrl, ...(p.pricingUrl ? { pricing: p.pricingUrl } : {}) },
+    ...(p.takes && Object.keys(p.takes).length ? { takes: structuredClone(p.takes) } : {}),
+    links: { ...(p.keysUrl ? { keys: p.keysUrl } : {}), ...(p.billingUrl ? { billing: p.billingUrl } : {}), ...(p.pricingUrl ? { pricing: p.pricingUrl } : {}) },
+    /* what Studio needs of it before its code runs (src/service-manifest.mjs), its code then run in the plugin host */
+    ...(p.speechFormat ? { speechFormat: p.speechFormat } : {}),
+    ...(p.clones ? { clones: true } : {}),
+    ...(typeof p.checkAccount === 'function' ? { checksAccount: true } : {}),
+    ...(typeof p.look === 'function' ? { looks: true } : {}),
+    ...(Array.isArray(p.libraryVoices) && p.libraryVoices.length ? { libraryVoices: structuredClone(p.libraryVoices) } : {}),
+    ...(Array.isArray(p.samples) && p.samples.length ? { samples: [...p.samples] } : {}),
   };
 }
 

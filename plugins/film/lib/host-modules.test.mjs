@@ -19,7 +19,7 @@ test('every module a film\'s page loads from its host is served, and so is each 
   t.after(() => site.close());
   const seen = new Set();
   /* the timeline (the film's player), and what a page clip and Studio's thumbnails import of the host themselves */
-  const todo = ['timeline.mjs', 'overrides.mjs', 'captions.mjs'];
+  const todo = ['timeline.mjs', 'overrides.mjs', 'captions.mjs', 'player.mjs', 'player-worklet.mjs'];
   while (todo.length) {
     const name = /** @type {string} */ (todo.pop());
     if (seen.has(name)) continue;
@@ -34,4 +34,31 @@ test('every module a film\'s page loads from its host is served, and so is each 
     }
   }
   assert.ok(seen.has('film-doc.mjs') && seen.has('media-kind.mjs'), [...seen].sort().join(' '));
+});
+
+test('a range request for media first encountered while drawing waits for its prepared copy', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'film-deferred-media-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const source = join(dir, 'video.mp4'), copy = join(dir, 'prepared.mp4');
+  writeFileSync(source, 'original');
+  writeFileSync(copy, 'prepared');
+  let ready = false;
+  const start = Promise.withResolvers(), release = Promise.withResolvers();
+  const site = await serve(dir, {
+    prepare: (file) => {
+      if (file !== source) return;
+      start.resolve();
+      return release.promise.then(() => { ready = true; });
+    },
+    swap: (file) => file === source && ready ? copy : null,
+  });
+  t.after(() => site.close());
+  const response = fetch(site.url + '/video.mp4', { headers: { range: 'bytes=0-3' } });
+  await start.promise;
+  const original = await fetch(site.url + '/video.mp4?of-original');
+  assert.equal(await original.text(), 'original');
+  release.resolve();
+  const part = await response;
+  assert.equal(part.status, 206);
+  assert.equal(await part.text(), 'prep');
 });

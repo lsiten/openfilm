@@ -4,7 +4,7 @@
  * own voice, a cloud API OpenFilm has no provider for), added in Settings → Services with its address, a key when it
  * takes one, where the key goes, and a few words about what it does.
  *
- * `openfilm get call` sends a request to one through Studio, which adds the key (the agent never sees it) and lands
+ * `openfilm media get call` sends a request to one through Studio, which adds the key (the agent never sees it) and lands
  * what comes back: a file under assets/<service>/, or text and JSON as they are, for the agent to read. OpenFilm knows
  * nothing about what a service answers; the agent does, from the person's words and the service's own docs. The key
  * goes where the agent writes {key} (a header, the path's query), as the docs say; else as `Authorization: Bearer`
@@ -115,7 +115,7 @@ export function withService(services, id, input) {
 /** A service as Settings shows it: never its key, only its last four characters. @param {CustomService} s */
 export const shownService = (s) => ({ id: s.id, name: s.name, url: s.url, auth: s.auth, note: s.note, last4: s.key ? s.key.slice(-4) : null });
 
-/** The services as `openfilm get` lists them for the agent. @param {CustomService[]} services */
+/** The services as `openfilm media get` lists them for the agent. @param {CustomService[]} services */
 export const servicesHelp = (services) => services.map((s) => `--service ${s.id}: ${s.name} at ${s.url}${s.note ? `. ${s.note.replace(/\s+/g, ' ')}` : ''}`);
 
 /* ── a request ───────────────────────────────────────────────────────────── */
@@ -268,6 +268,8 @@ export async function callService(root, service, args, signal) {
 
 /** Write a stream under the project's assets/ (a hidden name until it is whole); resolves with its size. */
 async function land(/** @type {string} */ root, /** @type {string} */ rel, /** @type {Readable} */ from, /** @type {AbortSignal | undefined} */ signal = undefined) {
+  /* cut before it is written: the write fails with it then, and not all of Studio */
+  from.on('error', () => {});
   const abs = inside(root, rel);
   await mkdir(dirname(abs), { recursive: true });
   const part = join(dirname(abs), `.${basename(abs)}.${process.pid}.part`);

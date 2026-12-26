@@ -8,7 +8,9 @@
  * watched.
  */
 import { readdirSync, statSync, watch } from 'node:fs';
+import { readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
+import { mediaReferences, readableLink, referenceSource } from '../../src/media-links.mjs';
 
 /* a dot folder is a tool's (Studio's own .openfilm, .git…, a compound clip's film's own too, in parts/), and what builds
    and packages make is not the project's work */
@@ -19,6 +21,14 @@ const SETTLE_MS = 120;
 const GONE_RECHECK_MS = 400;
 /** A native watcher can miss an edit, a replacement, or the loss of its root. */
 const PRESENCE_MS = 1000;
+/**
+ * How often the project's files are read again for a change the native watcher did not report, and how many at most.
+ * Windows' watcher drops events now and then (its buffer full, a program that writes in its own way): a page an agent
+ * outside the app rewrote stayed as it was in the preview (people, 2026-12-02: the preview now and then did not update). A
+ * read that takes long (a slow disk, a huge folder) waits that much longer before the next.
+ */
+const SCAN_MS = 2000;
+const SCAN_MAX = 4000;
 
 /* Studio's own half-written files (a file written whole through a random-named sibling, atomic.mjs; an import
    streaming in, files.mjs): only the result is a change */
@@ -30,16 +40,20 @@ const WRITING = /(^|[/\\])([^/\\]+\.[0-9a-f-]{8,}\.tmp|\.\d+\.\d+\.importing)$/;
  * is told, such as a provider with no balance left (get.mjs).
  * `history`: the version history changed (history.mjs); `moved`: its action changed the folder's files (a version
  * restored), so what Studio and its plugins keep of the project is read again. `history-progress`: how far an action is, `op` which
- * ('save', 'restore'…).
+ * ('save', 'restore'…). `history-auto`: a version Studio saves on its own could not be saved (`ok` false, why in `error` and
+ * `code`), or one was again since.
  * `project`: the project renamed, as it is now. `restored`: files in Studio's folder put back (an agent's turn
  * undone), which the folder's watch does not see: the workbenches that show them read them again.
  * `plugin`: what one of OpenFilm's own plugins told the pages, from its server code (plugin-servers.mjs).
  * @typedef {{ type: 'followed', file: string | null, rev?: string, missing?: true } | { type: 'files', paths?: string[], reconnected?: number, made?: boolean } | { type: 'history', moved?: boolean } | { type: 'export', job: object }
- *   | { type: 'history-progress', op: string, phase: string, done: number, total: number } | { type: 'project', project: object }
+ *   | { type: 'history-progress', op: string, phase: string, done: number, total: number }
+ *   | { type: 'history-auto', ok: boolean, error?: string, code?: string } | { type: 'project', project: object, parent?: object }
  *   | { type: 'ask', ask: object } | { type: 'asked', id: string } | { type: 'notice', notice: object }
  *   | { type: 'restored', paths: string[] } | { type: 'gone' }
+ *   | { type: 'writes', writes: { path: string, turns: string[] }[] }
  *   | { type: 'plugin', plugin: string, data: unknown }} FolderEvent   `gone`: the project was deleted, or
- *   its folder is missing. `followed`: a file a plugin follows (`file`, its path) changed, settled, with its revision;
+ *   its folder is missing. `writes`: files written by an agent while its turns ran, and by which turns (turn-journal.mjs).
+ *   `followed`: a file a plugin follows (`file`, its path) changed, settled, with its revision;
  *   `missing`, its folder is there but the file is not (being written again, or lost): the project stays open, and its
  *   pages hear of the file once it is back. `file` null: any of them may have changed (the events were missed)
  */
@@ -60,12 +74,54 @@ const WRITING = /(^|[/\\])([^/\\]+\.[0-9a-f-]{8,}\.tmp|\.\d+\.\d+\.importing)$/;
  */
 
 /**
+ * The project's files as they are, each its size and time, by folder-relative path: what the watch watches (not dot
+ * folders, dependencies or builds), eight folders deep, `max` files at most. Media linked from elsewhere (a NAS, another
+ * disk: src/media-links.mjs) is read too, where the person linked it, after the project's own files: no system watches
+ * through a link, so a video put in a linked folder was seen only once Studio started again (#674).
+ * @param {string} root @param {number} [max] @returns {Promise<Map<string, string>>}
+ */
+export async function fileStamps(root, max = SCAN_MAX) {
+  /** @type {Map<string, string>} */
+  const stamps = new Map();
+  /** @type {[string, string, number][]} linked folders, to read after the rest: by their project path, where they are, how deep */
+  const linked = [];
+  const walk = async (/** @type {string} */ rel, /** @type {number} */ depth, dir = rel ? join(root, rel) : root) => {
+    let entries;
+    try { entries = await readdir(dir, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      if (stamps.size >= max) return;
+      const path = rel ? `${rel}/${entry.name}` : entry.name;
+      if (IGNORED.test(path) || WRITING.test(path)) continue;
+      const abs = join(dir, entry.name);
+      if (entry.isDirectory()) { if (depth < 8) await walk(path, depth + 1, abs); continue; }
+      const link = entry.isSymbolicLink() && readableLink(root, abs);
+      if (!entry.isFile() && !link) continue;
+      const info = await stat(abs).catch(() => null);
+      if (link && info?.isDirectory()) { if (depth < 8) linked.push([path, abs, depth + 1]); continue; }
+      if (info?.isFile()) stamps.set(path, `${info.size}:${info.mtimeMs}`);
+    }
+  };
+  await walk('', 0);
+  /* and what is linked where no link could be made on the disk (a reference, kept in Studio's folder) */
+  for (const ref of mediaReferences(root)) {
+    const source = referenceSource(root, join(root, ...ref.name.split('/')));
+    const info = source ? await stat(source).catch(() => null) : null;
+    if (!source || !info) continue;
+    if (info.isDirectory()) linked.push([ref.name, source, ref.name.split('/').length]);
+    else if (info.isFile() && stamps.size < max) stamps.set(ref.name, `${info.size}:${info.mtimeMs}`);
+  }
+  for (const [path, dir, depth] of linked) if (depth <= 8) await walk(path, depth, dir);
+  return stamps;
+}
+
+/**
  * Watch `root`; `send` gets each change once it settles. `follows`: the files plugins follow on their own (Follow).
  * Returns `close`.
  * @param {string} root @param {(event: FolderEvent) => void} send
- * @param {{ watch?: typeof watchTree, follows?: readonly Follow[] }} [options]
+ * `scanMs`: how often the files are read again for what the native watcher missed (fileStamps).
+ * @param {{ watch?: typeof watchTree, follows?: readonly Follow[], scanMs?: number }} [options]
  */
-export function watchFolder(root, send, { watch: watchFiles = watchTree, follows = [] } = {}) {
+export function watchFolder(root, send, { watch: watchFiles = watchTree, follows = [], scanMs = SCAN_MS } = {}) {
   let pendingFiles = false;
   /** @type {Set<string> | null} null: some change could not say which file */
   let paths = new Set();
@@ -148,8 +204,13 @@ export function watchFolder(root, send, { watch: watchFiles = watchTree, follows
   };
   const schedule = () => { if (!timer && !checking && !closed && !gone) timer = setTimeout(flush, SETTLE_MS); };
 
-  const close = watchFiles(root, (name) => {
+  /* what the native watcher reported since the last read of the files (`heardAll`: a change it could not name), so a
+     read reports only what it missed */
+  let heard = new Set();
+  let heardAll = false;
+  const changed = (/** @type {string | null} */ name) => {
     if (closed || gone) return;
+    if (name) heard.add(name); else heardAll = true;
     if (!name) { pendingFiles = true; for (const f of followed) f.pending = true; paths = null; }
     else {
       const rel = name;
@@ -159,7 +220,8 @@ export function watchFolder(root, send, { watch: watchFiles = watchTree, follows
       else { pendingFiles = true; paths?.add(rel); }
     }
     schedule();
-  });
+  };
+  let close = watchFiles(root, changed);
   /* The folder gone, a file followed gone or back, or a write the native watcher did not report. */
   const presence = setInterval(() => {
     if (closed || gone) return;
@@ -175,7 +237,47 @@ export function watchFolder(root, send, { watch: watchFiles = watchTree, follows
     } catch { for (const f of followed) f.checkedStamp = null; }
   }, PRESENCE_MS);
   presence.unref();
-  return () => { closed = true; clearInterval(presence); if (timer) clearTimeout(timer); close(); };
+  /* The files read again for what the native watcher missed: a file whose size or time changed, one that came or went,
+     and which it did not report, is a change as if it had (a file followed is presence's to check) */
+  /** @type {Map<string, string> | null} */
+  let stamps = null;
+  let scanTimer = /** @type {NodeJS.Timeout | null} */ (null);
+  const scan = async () => {
+    scanTimer = null;
+    if (closed || gone) return;
+    const started = Date.now();
+    /* what was reported before this read; what is reported while it reads is kept for the next */
+    const known = heard, knownAll = heardAll;
+    heard = new Set();
+    heardAll = false;
+    const now = await fileStamps(root).catch(() => null);
+    if (closed || gone) return;
+    if (now && stamps) {
+      const missed = [];
+      for (const [path, stamp] of now) if (stamps.get(path) !== stamp) missed.push(path);
+      for (const path of stamps.keys()) if (!now.has(path)) missed.push(path);
+      const own = new Set(follows.map((f) => f.file));
+      const unheard = knownAll || heardAll ? [] : missed.filter((path) => !known.has(path) && !heard.has(path) && !own.has(path));
+      if (unheard.length) { pendingFiles = true; for (const path of unheard) paths?.add(path); schedule(); }
+    }
+    if (now) stamps = now;
+    scanTimer = setTimeout(() => void scan(), Math.max(scanMs, (Date.now() - started) * 10));
+    scanTimer.unref();
+  };
+  void scan();
+  const stop = () => { closed = true; clearInterval(presence); if (timer) clearTimeout(timer); if (scanTimer) clearTimeout(scanTimer); close(); };
+  // Windows can rename a watched directory but refuses to rename its parent.
+  // Keep subscriptions and pending edits while the native handle is released.
+  stop.pause = () => {
+    close();
+    close = () => {};
+    return () => {
+      if (closed) return;
+      close = watchFiles(root, changed);
+      changed(null);
+    };
+  };
+  return stop;
 }
 
 /**
@@ -224,15 +326,15 @@ export function watchTree(root, onChange, native = process.platform === 'darwin'
 /**
  * Every project someone is watching, and who: `subscribe` starts the folder's watcher with its first listener and stops
  * it with its last. `onChange` hears every change of a watched folder itself (not what `emit` tells); `follows`: the
- * files plugins follow on their own as a folder's watcher starts (Follow).
- * @param {{ onChange?: (root: string, e: FolderEvent) => void, follows?: () => readonly Follow[] }} [o]
+ * files plugins follow on their own as a folder's watcher starts (Follow). `scanMs`: as watchFolder's.
+ * @param {{ onChange?: (root: string, e: FolderEvent) => void, follows?: () => readonly Follow[], scanMs?: number }} [o]
  */
-export function createWatchers({ onChange, follows = () => [] } = {}) {
+export function createWatchers({ onChange, follows = () => [], scanMs } = {}) {
   /** @typedef {{ root: string, listener: (e: FolderEvent) => void }} Subscription */
-  /** @type {Map<string, { close: () => void, listeners: Set<Subscription> }>} */
+  /** @type {Map<string, { close: ReturnType<typeof watchFolder>, listeners: Set<Subscription> }>} */
   const byRoot = new Map();
   /** @param {string} root @param {Set<Subscription>} listeners */
-  const start = (root, listeners) => ({ listeners, close: watchFolder(root, (e) => { onChange?.(root, e); for (const { listener } of listeners) listener(e); }, { follows: follows() }) });
+  const start = (root, listeners) => ({ listeners, close: watchFolder(root, (e) => { onChange?.(root, e); for (const { listener } of listeners) listener(e); }, { follows: follows(), scanMs }) });
   return {
     /** @param {string} root @param {(e: FolderEvent) => void} listener */
     subscribe(root, listener) {
@@ -249,6 +351,12 @@ export function createWatchers({ onChange, follows = () => [] } = {}) {
         current.listeners.delete(subscription);
         if (!current.listeners.size) { current.close(); byRoot.delete(subscription.root); }
       };
+    },
+    /** Release open parts before moving their parent. Restore on failure unless the page has closed.
+     * @param {string[]} roots */
+    pause(roots) {
+      const restore = [...new Set(roots)].map(root => byRoot.get(root)?.close.pause());
+      return () => { for (const resume of restore.splice(0)) resume?.(); };
     },
     /** A renamed folder: keep its pages subscribed, but watch and read the new path. */
     move(/** @type {string} */ from, /** @type {string} */ to) {

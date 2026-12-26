@@ -2,15 +2,19 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { applyDrag } from '@openfilm/film/page';
 import {
-  SPEED_STOPS, canChangeSpeed, edgeHeld, exactSpeed, lengthAtSpeed, roundSpeed, sliderKeyPosition, speedAtPosition, speedDragEdge, speedForLength,
+  SPEED_STOPS, canChangeSpeed, edgeHeld, exactSpeed, lengthAtSpeed, roundSpeed, sliderKeyPosition, speedAtPosition, speedDragEdge, speedForLength, speedLasting,
   speedPosition, speedRoomMs,
 } from './clip-speed.ts';
 
-test('videos and sounds playing a part of their source have a speed; stills and pages do not', () => {
+test('videos and sounds playing a part of their source have a speed, and pages; stills do not', () => {
   assert.equal(canChangeSpeed({ kind: 'video', src: 'a.mp4', anchor: { trimFrom: 0 } }), true);
   assert.equal(canChangeSpeed({ kind: 'music', src: 'a.wav', anchor: { trimFrom: 2 } }), true);
   assert.equal(canChangeSpeed({ kind: 'video', src: 'a.png', anchor: { trimFrom: 0 } }), false);
   assert.equal(canChangeSpeed({ kind: 'video', src: 'a.mp4', anchor: { trimFrom: 0, still: true } }), false);
+  /* a page, an MG of the library's (held as a still on the timeline), a compound clip: their seconds faster or slower */
+  assert.equal(canChangeSpeed({ kind: 'mg', src: 'title.html', anchor: { trimFrom: 0 } }), true);
+  assert.equal(canChangeSpeed({ kind: 'mg', src: 'saved/openfilm/rise.html', anchor: { trimFrom: 0, still: true } }), true);
+  assert.equal(canChangeSpeed({ kind: 'mg', src: 'parts/compound-1/film.html', anchor: { trimFrom: 1.5 } }), true);
   assert.equal(canChangeSpeed({ kind: 'mg', src: 'title.html', anchor: {} }), false);
   assert.equal(canChangeSpeed({ kind: 'video', src: 'a.mp4' }), false);
 });
@@ -123,4 +127,15 @@ test('the slider\'s keys: the arrows a step (⇧ five), Page Up / Down a tenth, 
   assert.equal(sliderKeyPosition('a', 0.5), null);
   /* End is the fastest there is */
   assert.equal(speedAtPosition(sliderKeyPosition('End', 0.3)!, 0), 100);
+});
+
+test('several clips together: the speed they last so long at, never longer than asked', () => {
+  /* two of 6 s of source on one track, and one of 4 s on another */
+  const lengthAt = (speed: number) => Math.max(12_000 / speed, 4000 / speed);
+  assert.equal(speedLasting(lengthAt, 6000), 2);
+  assert.equal(speedLasting(lengthAt, 24_000), 0.5);
+  const odd = speedLasting(lengthAt, 4789);
+  assert.ok(lengthAt(odd) <= 4789 && lengthAt(odd - 0.0001) > 4789, `${odd}`);
+  assert.equal(speedLasting(lengthAt, 1), 100, 'no faster than a clip can be');
+  assert.equal(speedLasting(lengthAt, 1e9, 0.4), 0.4, 'nor slower than there is room for');
 });

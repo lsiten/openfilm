@@ -8,11 +8,85 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { BrowserPool } from './browser-pool.mjs';
 import { encoders, hardwareEncoder } from 'openfilm/kernel/encoders';
 import { filmHtml } from './film-doc.mjs';
-import { launch } from './host.mjs';
-import { defaultWorkers, machine, outOfMemory, render, renderWorkerLimit, workerMemory } from './render.mjs';
+import { randomUUID } from 'node:crypto';
+import { BrowserMemoryError, guard, MEMORY_MAX_MB } from 'openfilm/kernel/browser-memory';
+import { FilmPage, launch } from './host.mjs';
+import { AS_DRAWN, decoderMemory, encodeHighAac, defaultWorkers, machine, moreWorkers, outOfMemory, peakDecoderMemory, peakWorkerMemory, render, workerMemory } from './render.mjs';
 import { chunkFolder } from './render-resume.mjs';
 
 const hasFfmpeg = (() => { try { execFileSync('ffmpeg', ['-version'], { stdio: 'ignore' }); return true; } catch { return false; } })();
+
+for (const compose of [true, false]) {
+  test(`a ${compose ? 'composed' : 'direct'} export shows the incoming picture at a rounded cut`, { skip: !hasFfmpeg && 'no ffmpeg', timeout: 60_000 }, async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'of-render-cut-'));
+    try {
+      // Composed, no middle tones: a browser on a Mac draws them lighter in a small film like this one, and what it
+      // draws unlike FFmpeg is not composed.
+      const first = compose ? 'blue' : 'gray';
+      // The color source makes BT.601 samples. Convert and tag the composed pair so Windows Chromium
+      // and FFmpeg agree on the blue, otherwise the colour check rejects composition before the cut is tested.
+      const colors = compose ? ['-vf', 'scale=in_color_matrix=bt601:out_color_matrix=bt709',
+        '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv'] : [];
+      for (const color of [first, 'white']) {
+        execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', `color=${color}:s=160x90:r=30:d=2`,
+          ...colors, '-pix_fmt', 'yuv420p', join(dir, color + '.mp4')]);
+      }
+      writeFileSync(join(dir, 'film.html'), filmHtml({ stage: { w: 160, h: 90 }, tracks: [
+        { clips: [{ id: 'first', src: `${first}.mp4`, time: [0, 32 / 30] }, { id: 'next', src: 'white.mp4', at: 1.067, time: [0, 0.5] }] },
+      ] }));
+      const result = await render([dir], { out: join(dir, 'cut.mp4'), compose, fps: 30, workers: 1, hardware: false, silent: true, onProgress() {} });
+      assert.equal(compose ? result.composed : result.straight, 47, result.lines.join('\n'));
+      const rgb = execFileSync('ffmpeg', ['-v', 'error', '-i', result.out, '-vf', 'scale=1:1:flags=area', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-']);
+      assert.equal(rgb.length, 47 * 3);
+      const [red, , blue] = rgb.subarray(31 * 3);
+      assert.ok(compose ? red < 80 && blue > 200 : red > 80 && red < 180, `last ${first} frame`);
+      assert.ok(rgb[32 * 3] > 200, 'first white frame at the cut');
+      assert.ok(rgb[33 * 3] > 200, 'next white frame');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test(`a single ${compose ? 'composed' : 'direct'} chunk keeps the cut's duration and drops source chapters and tags`, { skip: !hasFfmpeg && 'no ffmpeg', timeout: 60_000 }, async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'of-render-chapters-'));
+    try {
+      execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'color=black:s=96x64:r=25:d=4',
+        '-f', 'lavfi', '-i', 'sine=duration=4', '-f', 'ffmetadata', '-i', 'pipe:0', '-map_metadata', '2', '-map_chapters', '2',
+        '-c:v', 'libx264', '-c:a', 'aac', join(dir, 'shot.mp4')],
+        { input: ';FFMETADATA1\ntitle=Source\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=3500\ntitle=Chapter\n' });
+      writeFileSync(join(dir, 'film.html'), filmHtml({ stage: { w: 96, h: 64 }, tracks: [
+        { clips: [{ id: 'shot', src: 'shot.mp4', time: [0, 3] }] },
+      ] }));
+      const result = await render([dir], { out: join(dir, 'cut.mp4'), compose, fps: 25, partSeconds: 5, workers: 1, hardware: false, onProgress() {} });
+      assert.equal(compose ? result.composed : result.straight, 75, result.lines.join('\n'));
+      const { streams, chapters, format } = JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-show_chapters',
+        '-show_entries', 'stream=codec_type:format=duration:format_tags=title', '-of', 'json', result.out], { encoding: 'utf8' }));
+      assert.deepEqual(streams.map(s => s.codec_type), ['video', 'audio']);
+      assert.deepEqual(chapters, []);
+      assert.equal(format.tags?.title, undefined);
+      assert.equal(Number(format.duration), 3);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
+test('a multi-part export joins picture and sound in a project whose folder contains a hash', { skip: !hasFfmpeg && 'no ffmpeg', timeout: 60_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "外拍 #1 O'Brien-"));
+  try {
+    execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'color=red:s=96x64:r=25:d=3',
+      '-f', 'lavfi', '-i', 'sine=frequency=440:duration=3', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', join(dir, 'shot.mp4')]);
+    writeFileSync(join(dir, 'film.html'), filmHtml({ stage: { w: 96, h: 64 }, tracks: [
+      { clips: [{ id: 'shot', src: 'shot.mp4', time: [0, 3] }] },
+    ] }));
+    const { out } = await render([dir], { out: join(dir, 'joined.mp4'), fps: 25, workers: 1, hardware: false, onProgress() {} });
+    const { streams } = JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-count_frames', '-show_entries', 'stream=codec_type,nb_read_frames', '-of', 'json', out], { encoding: 'utf8' }));
+    assert.equal(Number(streams.find(s => s.codec_type === 'video').nb_read_frames), 75);
+    assert.ok(Number(streams.find(s => s.codec_type === 'audio').nb_read_frames) > 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test('movie export draws a trimmed, sped-up reverse from its last source frame and reverses its embedded audio', { skip: !hasFfmpeg && 'no ffmpeg', timeout: 60_000 }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'of-render-reverse-'));
@@ -48,12 +122,12 @@ test('the render command accepts decimal frame rates and still rejects invalid r
   try {
     const cli = fileURLToPath(new URL('bin/openfilm.mjs', import.meta.resolve('openfilm/package.json')));
     for (const fps of ['1', '23.976', '29.97', '59.94', String(30000 / 1001), '240']) {
-      const result = spawnSync(process.execPath, [cli, 'render', `--fps=${fps}`], { cwd: dir, encoding: 'utf8' });
+      const result = spawnSync(process.execPath, [cli, 'film', 'render', `--fps=${fps}`], { cwd: dir, encoding: 'utf8' });
       assert.equal(result.status, 2, result.stderr);
       assert.match(result.stderr, /is not in a project/, `--fps ${fps} passes option validation`);
     }
     for (const fps of ['0', '-1', '0.99', '240.1', 'NaN', 'Infinity']) {
-      const result = spawnSync(process.execPath, [cli, 'render', `--fps=${fps}`], { cwd: dir, encoding: 'utf8' });
+      const result = spawnSync(process.execPath, [cli, 'film', 'render', `--fps=${fps}`], { cwd: dir, encoding: 'utf8' });
       assert.equal(result.status, 2, result.stderr);
       assert.match(result.stderr, /--fps is a number from 1 to 240/, `--fps ${fps} is rejected`);
     }
@@ -72,7 +146,7 @@ test('the render command renders 29.97 as exactly 30000/1001, and keeps another 
     const cli = fileURLToPath(new URL('bin/openfilm.mjs', import.meta.resolve('openfilm/package.json')));
     for (const [fps, rate, workers, samples] of [[29.97, '30000/1001', 1, 1], [30000 / 1001, '30000/1001', 2, 2], [12.5, '25/2', 1, 1]]) {
       const out = join(dir, `${fps}.mp4`);
-      execFileSync(process.execPath, [cli, 'render', '--fps', String(fps), '--workers', String(workers), '--samples', String(samples), '--out', out], { cwd: dir, timeout: 60_000, stdio: 'pipe' });
+      execFileSync(process.execPath, [cli, 'film', 'render', '--fps', String(fps), '--workers', String(workers), '--samples', String(samples), '--out', out], { cwd: dir, timeout: 60_000, stdio: 'pipe' });
       const { streams: [video] } = JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-count_frames', '-select_streams', 'v:0', '-show_entries', 'stream=r_frame_rate,avg_frame_rate,nb_read_frames', '-of', 'json', out], { encoding: 'utf8' }));
       assert.equal(video.r_frame_rate, rate);
       assert.equal(video.avg_frame_rate, rate);
@@ -333,11 +407,16 @@ test('a failed encode is the error told, even when its chunk folder cannot be re
 
 test('an encoder out of memory is said plainly, with fewer browsers to try', () => {
   const x264 = new Error('ffmpeg: x264 [error]: malloc of size 6220800 failed\nError while opening encoder');
+  assert.equal(outOfMemory(x264, 4).code, 'ENCODER_OOM');
   assert.match(outOfMemory(x264, 5).message, /^ffmpeg ran out of memory with 5 browsers rendering at once: try fewer, for example --workers 2\nffmpeg: x264/);
   assert.match(outOfMemory(new Error('ffmpeg: exit 3221225495'), 2).message, /--workers 1\n/, 'Windows ended it for lack of memory');
   assert.match(outOfMemory(x264, 1).message, /^ffmpeg ran out of memory: close other apps and try again\n/);
   const other = new Error('ffmpeg: Unknown encoder');
   assert.equal(outOfMemory(other, 5), other, 'any other error is told as it is');
+  const gpu = new Error('ffmpeg: OpenEncodeSessionEx failed: out of memory (10)');
+  assert.equal(outOfMemory(gpu, 4), gpu, 'an NVENC session failure keeps the CPU fallback');
+  const busy = new Error('ffmpeg: OpenEncodeSessionEx failed: out of memory (10)');
+  assert.equal(outOfMemory(busy, 5, 'h264_nvenc'), busy, 'a full NVENC session pool is not system memory exhaustion');
 });
 
 test('automatic browser count fits the CPU, free memory and number of frames', () => {
@@ -362,13 +441,28 @@ test('automatic browser count fits the CPU, free memory and number of frames', (
   assert.ok(cores >= 1 && available > 0 && available <= totalmem(), `this machine: ${cores} cores, ${available} bytes free`);
 });
 
-test('Studio manual limits override Auto without multiplying short pages or changing the default budget', () => {
-  const budget = { cores: 4, available: 8 * 2 ** 30 };
-  assert.equal(renderWorkerLimit(undefined, 1000, budget), defaultWorkers(budget, 1000));
-  assert.equal(renderWorkerLimit(1, 1000, budget), 1);
-  assert.equal(renderWorkerLimit(8, 1000, budget), 8);
-  assert.equal(renderWorkerLimit(8, 180, budget), 3);
-  assert.equal(renderWorkerLimit(8, 30, budget), 1);
+test('Windows counts simultaneous source decoders and both encoders when choosing browsers', () => {
+  const GB = 2 ** 30;
+  const size = { w: 2560, h: 1440 };
+  assert.equal(machine(0).available, 0, 'exhausted commit headroom is respected even with free RAM');
+  assert.ok(machine(1 * GB).available <= GB, 'physical RAM and commit headroom are never added together');
+  const source = { w: 2160, h: 3840 };
+  const layers = [
+    { ...source, at: 0, end: 2 }, { ...source, at: 2, end: 5 },
+    { ...source, at: 3, end: 4 }, { ...source, at: 3, end: 5 }, { ...source, at: 3, end: 6 },
+  ];
+  const peak = peakDecoderMemory(layers);
+  assert.equal(peak, 4 * decoderMemory(source));
+  assert.equal(peakDecoderMemory(layers, [[0, 3], [5, 6]]), decoderMemory(source), 'cuts and omitted ranges use no extra surfaces');
+  assert.equal(peakDecoderMemory(layers, [[3.5, 3.6]]), peak, 'selection starts inside a stack');
+  const cost = peakWorkerMemory(size, peak);
+  const workers = (gb, each) => defaultWorkers({ cores: 8, available: gb * GB }, 277, each);
+  assert.equal(workers(12, workerMemory(size)), 4, 'historical 1440p estimate');
+  assert.equal(workers(12, peakWorkerMemory(size)), 2);
+  assert.equal(workers(12, cost), 1, 'four 4K layers');
+  assert.equal(workers(28, cost), 4, 'enough physical RAM for all four browsers');
+  assert.equal(moreWorkers(1, 4, cost, { available: 6 * GB }), 0, 'a draft cannot grow into postprocessing space');
+  assert.equal(moreWorkers(1, 4, cost, { available: 9 * GB }), 1);
 });
 
 test('a render runs below the person\'s own apps, with every process it starts', { skip: !hasFfmpeg && 'no ffmpeg', timeout: 120_000 }, async () => {
@@ -379,7 +473,7 @@ test('a render runs below the person\'s own apps, with every process it starts',
     writeFileSync(join(dir, 'film.html'), filmHtml({ stage: { w: 320, h: 180 }, tracks: [{ clips: [{ id: 'p', src: 'p.html', at: 0, time: [0, 3] }] }] }));
     mkdirSync(join(dir, '.openfilm'));
     writeFileSync(join(dir, '.openfilm', 'opened'), '');
-    const child = spawn(process.execPath, [fileURLToPath(new URL('bin/openfilm.mjs', import.meta.resolve('openfilm/package.json'))), 'render', '0-3', '--workers', '1', '--out', join(dir, 'out.mp4')], { cwd: dir, stdio: 'ignore' });
+    const child = spawn(process.execPath, [fileURLToPath(new URL('bin/openfilm.mjs', import.meta.resolve('openfilm/package.json'))), 'film', 'render', '0-3', '--workers', '1', '--out', join(dir, 'out.mp4')], { cwd: dir, stdio: 'ignore' });
     const ended = new Promise((done) => child.on('exit', done));
     /* read until it is lowered: the process may start at another nice value (a CI runner's is not 0) */
     let priority = null;
@@ -451,6 +545,56 @@ test('static picture holds retain all frame pixels and the clock across chunk bo
     assert.equal(pixels(held.out), pixels(plain.out));
     assert.equal(held.heldFrames, 50);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('frames as the browser drew them are its PNGs as they came; a stretch its documents say stands still is drawn once at its end, the frames the same as drawn whole; a page moved by its style sheet\'s rules or its own requestAnimationFrame loop is drawn frame by frame', { skip: !hasFfmpeg && 'no ffmpeg', timeout: 180_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'of-render-as-drawn-'));
+  try {
+    /* a card that comes in over 0.8 s and then stands; at 2.2 s its body's data changes, and nothing shows it */
+    writeFileSync(join(dir, 'card.html'), `<!doctype html><style>html,body{margin:0;width:320px;height:180px;background:transparent}
+.c{position:absolute;left:40px;top:60px;width:160px;height:50px;border-radius:14px;background:rgba(240,240,255,.85);box-shadow:0 4px 14px rgba(0,0,0,.5);animation:in .8s ease-out both}
+@keyframes in{from{opacity:0;transform:translateY(20px)}to{opacity:1;transform:none}}</style><div class="c"></div>
+<script>window.film={duration:3,width:320,height:180,frame(t){document.body.dataset.s=t<2.2?'a':'b'}}</script>`);
+    /* a box the page moves by its style sheet's rule: its document's markup never changes */
+    writeFileSync(join(dir, 'rule.html'), `<!doctype html><style>html,body{margin:0;width:320px;height:180px;background:transparent}
+.box{position:absolute;left:0;top:50px;width:40px;height:40px;background:#fa0}</style><div class="box"></div>
+<script>window.film={duration:3,width:320,height:180,frame(t){document.styleSheets[0].cssRules[1].style.left=Math.round(t*80)+'px'}}</script>`);
+    /* a box its own requestAnimationFrame loop moves (frame() does nothing), back where it was every 29 frames: the
+       last frame of each second's part is its first's */
+    writeFileSync(join(dir, 'loop.html'), `<!doctype html><style>html,body{margin:0;width:320px;height:180px;background:transparent}
+.box{position:absolute;left:0;top:50px;width:40px;height:40px;background:#0af}</style><div class="box"></div>
+<script>const box=document.querySelector('.box');(function loop(){box.style.transform='translateX('+(Math.round(performance.now()/1000*30)%29)*8+'px)';requestAnimationFrame(loop)})();
+window.film={duration:3,width:320,height:180,frame(t){}}</script>`);
+    const sums = (file) => execFileSync('ffmpeg', ['-v', 'error', '-i', file, '-vf', 'format=rgba', '-f', 'framemd5', '-']).toString().split('\n').filter((l) => l && !l.startsWith('#'));
+    const options = { alpha: true, silent: true, fps: 30, workers: 1, onProgress() {}, format: AS_DRAWN };
+    const held = {};
+    for (const name of ['card', 'rule', 'loop']) {
+      writeFileSync(join(dir, 'film.html'), filmHtml({ stage: { w: 320, h: 180 }, tracks: [{ clips: [{ id: name, src: `${name}.html` }] }] }));
+      const whole = await render([dir], { ...options, out: join(dir, `${name}-whole.mov`) });
+      const still = await render([dir], { ...options, out: join(dir, `${name}-held.mov`), holdStill: true });
+      assert.equal(execFileSync('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=codec_name,nb_frames', '-of', 'csv=p=0', still.out]).toString().trim(), 'png,90');
+      assert.deepEqual(sums(still.out), sums(whole.out), `${name}: every frame as drawn whole`);
+      held[name] = still.heldFrames ?? 0;
+      /* what drawing took, for an export's log: every frame sought and captured once, with each part's two first;
+         a frame held is neither */
+      assert.ok(whole.drawing.seeks === whole.drawing.captures && whole.drawing.captures >= 90 && whole.drawing.captureMs > 0, JSON.stringify(whole.drawing));
+      assert.equal(still.drawing.captures, whole.drawing.captures - held[name], `${name}: ${JSON.stringify(still.drawing)}`);
+      assert.ok(whole.gpu.renderer && whole.gpu.switches.some((s) => /gpu-rasterization$/.test(s)), JSON.stringify(whole.gpu));
+    }
+    /* the card stands from 0.8 s: all but the frame each part starts with and the one that checks its stretch (58 in
+       three parts of a second) */
+    assert.ok(held.card > 40, `${held.card} frames held`);
+    assert.deepEqual([held.rule, held.loop], [0, 0], 'drawn frame by frame');
+    await assert.rejects(render([dir], { ...options, samples: 2, out: join(dir, 'blur.mov') }), /one PNG a frame/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('more browsers join a render as memory frees, never past its most nor into what the machine keeps', () => {
+  const gb = 2 ** 30;
+  assert.equal(moreWorkers(2, 6, 1.5 * gb, { available: 8 * gb }), 4, 'four fit in the 6 GB over what is kept');
+  assert.equal(moreWorkers(2, 3, 1.5 * gb, { available: 8 * gb }), 1, 'no more than its most');
+  assert.equal(moreWorkers(2, 6, 1.5 * gb, { available: 3 * gb }), 0, 'none into what the machine keeps');
+  assert.equal(moreWorkers(6, 6, 1.5 * gb, { available: 64 * gb }), 0);
 });
 
 test('a render is written once: its chunks straight into the file with the sound, and one chunk with nothing to add moved there', { skip: !hasFfmpeg && 'no ffmpeg', timeout: 180_000 }, async () => {
@@ -551,6 +695,41 @@ test('--subtitles burns the project\'s subtitles into its film, named as its ren
   }
 });
 
+test('a sound\'s volume over its time is heard in the exported movie as the film has it: each point\'s level, its line between them', { skip: !hasFfmpeg && 'no ffmpeg', timeout: 180_000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'of-render-levels-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, 'assets'));
+  writeFileSync(join(dir, 'page.html'), '<!doctype html><body style="margin:0;background:#204080"><script>window.film = { duration: 6, width: 160, height: 90, frame() {} };</script>');
+  execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'sine=frequency=1000:duration=8:sample_rate=48000', '-ac', '2', join(dir, 'assets', 'bed.wav')]);
+  /* the file from its second 1, on the film from 0: full until the film's 1 s (the file's 2 s), down to 1/8 at 2 s,
+     held, up again from 4 s to 5 s */
+  writeFileSync(join(dir, 'film.html'), filmHtml({ stage: { w: 160, h: 90 }, tracks: [
+    { clips: [{ id: 'p', src: 'page.html' }] },
+    { clips: [{ id: 'bed', src: 'assets/bed.wav', time: [1, 7], overrides: [{ volume: [[2, 1], [3, 0.125], [5, 0.125], [6, 1]] }] }] },
+  ] }));
+  const done = await render([dir], { workers: 1, silent: false, onProgress() {}, fps: 10, hardware: false, out: join(dir, 'film.mp4') });
+  const wav = join(dir, 'heard.wav');
+  execFileSync('ffmpeg', ['-v', 'error', '-y', '-i', done.out, '-map', '0:a', '-ac', '1', '-c:a', 'pcm_s16le', wav]);
+  const data = readFileSync(wav);
+  let at = 12;
+  while (data.toString('ascii', at, at + 4) !== 'data') at += 8 + data.readUInt32LE(at + 4);
+  const rate = data.readUInt32LE(24);
+  const level = (/** @type {number} */ s) => {
+    const from = Math.round((s - 0.05) * rate), to = Math.round((s + 0.05) * rate);
+    let sum = 0;
+    for (let i = from; i < to; i++) { const v = data.readInt16LE(at + 8 + i * 2) / 32768; sum += v * v; }
+    return Math.sqrt(sum / (to - from));
+  };
+  const full = level(0.5);
+  assert.ok(full > 0.01, `the sound is heard: ${full}`);
+  const db = (/** @type {number} */ s) => 20 * Math.log10(level(s) / full);
+  const near = (/** @type {number} */ s, /** @type {number} */ want, /** @type {string} */ what) => assert.ok(Math.abs(db(s) - want) < 0.3, `${what}: ${db(s).toFixed(2)} dB, not ${want.toFixed(2)} dB`);
+  near(3, 20 * Math.log10(0.125), 'held at 1/8 between two points at it');
+  /* half way down: cube roots 1 and 1/2 meet at 3/4, a level of 27/64 */
+  near(1.5, 20 * Math.log10(27 / 64), 'half way down');
+  near(5.5, 0, 'back up after its last point');
+});
+
 test('sounds that add up past full scale are caught under the ceiling in any render: a film never clips', { skip: !hasFfmpeg && 'no ffmpeg', timeout: 120_000 }, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'of-render-limit-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -625,4 +804,191 @@ test('a render at a scale between two pixels writes an even picture, and says th
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('an SDR MP4 drawn from a browser page carries BT.709 container color', { skip: !hasFfmpeg }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'of-page-mp4-color-'));
+  try {
+    writeFileSync(join(dir, 'film.html'), '<meta name="viewport" content="width=256,height=144"><section><iframe src="paint.html#t=0,0.2"></iframe></section>');
+    writeFileSync(join(dir, 'paint.html'), '<style>body{margin:0;background:#888}</style><script>window.film={width:256,height:144,duration:.2,frame(t){document.body.style.background=t<.1?"#888":"#aaa"}}</script>');
+    const out = join(dir, 'page.mp4');
+    await render([dir], { out, fps: 10, workers: 1, hardware: false, silent: true });
+    const probe = JSON.parse(execFileSync('ffprobe', [
+      '-v', 'error', '-select_streams', 'v:0', '-show_entries',
+      'stream=nb_frames,color_space,color_primaries,color_transfer,color_range:stream_side_data=side_data_type',
+      '-of', 'json', out,
+    ], { encoding: 'utf8' }));
+    const stream = probe.streams[0];
+    assert.equal(Number(stream.nb_frames), 2);
+    assert.deepEqual([stream.color_space, stream.color_primaries, stream.color_transfer, stream.color_range],
+      ['bt709', 'bt709', 'bt709', 'tv']);
+    assert.ok(!stream.side_data_list?.some((item) => item.side_data_type === 'ICC Profile'));
+    assert.ok(readFileSync(out).includes(Buffer.from('colrnclx')), 'QuickTime reads BT.709 from the MP4 color box');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a Mac export draws the right source at every mid-chunk cut while later copies are prepared', {
+  skip: process.platform !== 'darwin' || !hasFfmpeg, timeout: 60_000,
+}, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'of-render-ahead-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const clips = ['red', 'blue', 'lime', 'yellow'].map((color, i) => {
+    const src = color + '.mp4';
+    execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'color=' + color + ':s=128x72:r=12:d=3',
+      '-c:v', 'libx264', '-g', '36', '-pix_fmt', 'yuv420p', join(dir, src)]);
+    return { id: color, src, at: i * 0.75, time: [1, 1.75] };
+  });
+  const timeline = filmHtml({ stage: { w: 128, h: 72 }, tracks: [{ clips }] });
+  writeFileSync(join(dir, 'film.html'), timeline);
+  const prepare = [];
+  const { out } = await render([dir], { out: join(dir, 'out.mp4'), timeline, fps: 12, workers: 2, silent: true,
+    straight: false, verifyDolbyPicture: { burn: false }, onProgress() {}, onPrepare(k) { prepare.push(k); } });
+  assert.equal(prepare[0], 0);
+  assert.equal(prepare.at(-1), 1);
+  assert.deepEqual(prepare, [...new Set(prepare)].sort((a, b) => a - b));
+  const pixels = execFileSync('ffmpeg', ['-v', 'error', '-i', out, '-vf', 'scale=1:1', '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-']);
+  assert.equal(pixels.length, 36 * 3);
+  for (let i = 0; i < 36; i++) {
+    const rgb = [...pixels.subarray(i * 3, i * 3 + 3)].map(value => Number(value > 127)).join('');
+    assert.equal(rgb, ['100', '001', '010', '110'][Math.floor(i / 9)], 'frame ' + i);
+  }
+});
+test('a Mac memory guard releases a pending frame, retires the browser and allows a clean retry', { skip: process.platform !== 'darwin' || !hasFfmpeg, timeout: 60000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'of-memory-disconnect-'));
+  const pool = new BrowserPool();
+  const out = join(dir, 'page.mp4');
+  const opts = { workers: 1, silent: true, fps: 10, hardware: false, onProgress() {}, browsers: pool, out };
+  const original = FilmPage.prototype.capture;
+  try {
+    writeFileSync(join(dir, 'index.html'), '<!doctype html><body style="margin:0;background:#246"><script>window.film = { duration: 0.5, width: 320, height: 180, frame() {} };</script>');
+    // Drop a warm-up read, then a read while the video encoder owns the output.
+    for (const lost of [2, 4]) {
+      let calls = 0, released = false, disconnected = false, fallback;
+      const capture = t.mock.method(FilmPage.prototype, 'capture', async function (...args) {
+        if (++calls !== lost) return original.apply(this, args);
+        const browser = this.context.browser();
+        return new Promise((_, reject) => {
+          browser.once('disconnected', () => {
+            disconnected = true;
+            fallback = setTimeout(() => { released = true; reject(new Error('late screenshot')); }, 5000);
+          });
+          guard(browser, randomUUID(), { every: 10, read: async () => [MEMORY_MAX_MB + 1] });
+        });
+      });
+      try {
+        await assert.rejects(render([dir], opts), BrowserMemoryError);
+        assert.ok(disconnected);
+        assert.equal(released, false, 'the guard ended the export before the dropped reply');
+        assert.equal(existsSync(out), false);
+        assert.equal(pool.size, 0);
+      } finally {
+        clearTimeout(fallback);
+        capture.mock.restore();
+      }
+    }
+    const retry = await render([dir], opts);
+    assert.equal(retry.out, out);
+    assert.ok(statSync(out).size);
+  } finally {
+    await pool.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a Mac planning read releases both listeners on cancellation, disconnect, rejection and completion', { skip: process.platform !== 'darwin', timeout: 5000 }, async () => {
+  const { EventEmitter, getEventListeners } = await import('node:events');
+  const { pageRead } = await import('./page-read.mjs');
+  const browser = Object.assign(new EventEmitter(), { isConnected: () => true });
+  for (const stop of ['cancel', 'disconnect', 'reject', 'finish', 'already cancelled']) {
+    const controller = new AbortController();
+    const { signal } = controller;
+    const { promise, reject, resolve } = Promise.withResolvers();
+    if (stop === 'already cancelled') controller.abort();
+    const result = pageRead(promise, signal, browser);
+    if (stop === 'cancel') controller.abort();
+    if (stop === 'disconnect') browser.emit('disconnected');
+    if (stop === 'reject') reject(new Error('capture failed'));
+    if (stop === 'finish') resolve('picture');
+    if (stop === 'finish') assert.equal(await result, 'picture');
+    else await assert.rejects(result, stop === 'disconnect' ? /browser.*closed/ : stop === 'reject' ? /capture failed/ : /cancelled/);
+    assert.equal(browser.listenerCount('disconnected'), 0);
+    assert.equal(getEventListeners(signal, 'abort').length, 0);
+    reject(new Error('late picture'));
+  }
+});
+
+test('Mac high AAC retries only an unsupported coder and preserves cancellation and media errors', async () => {
+  const fast = ['-c:a', 'aac', '-b:a', '256k', '-aac_coder', 'fast'];
+  const original = ['-c:a', 'aac', '-b:a', '192k'];
+  const signal = new AbortController().signal;
+  const selected = [];
+  assert.equal(await encodeHighAac(async codec => { selected.push(codec); }, signal), true);
+  assert.deepEqual(selected, [fast]);
+  const missing = "ffmpeg: Unrecognized option 'aac_coder'.";
+  for (const message of [missing, 'ffmpeg: Option aac_coder not found.', 'ffmpeg: [aac @ 0] Error setting option aac_coder to value fast.']) {
+    const calls = [];
+    assert.equal(await encodeHighAac(async codec => {
+      calls.push(codec);
+      if (calls.length === 1) throw new Error(message);
+    }, signal), false);
+    assert.deepEqual(calls, [fast, original]);
+  }
+  let tries = 0;
+  await assert.rejects(encodeHighAac(async () => { tries++; throw new Error(missing); }, signal),
+    e => e.code === 'MOVIE_AUDIO' && e.message === missing);
+  assert.equal(tries, 2);
+  for (const message of ['ffmpeg: Invalid data found when processing input', 'ffmpeg: Unknown encoder aac', "ffmpeg: Unrecognized option 'other'.",
+    'ffmpeg: No space left on device', missing + '\nNo space left on device']) {
+    let calls = 0;
+    await assert.rejects(encodeHighAac(async () => { calls++; throw new Error(message); }, signal),
+      e => e.code === 'MOVIE_AUDIO' && e.message === message);
+    assert.equal(calls, 1);
+  }
+  const stop = new AbortController();
+  let calls = 0;
+  const cancelled = async () => { calls++; stop.abort(); throw new Error(missing); };
+  await assert.rejects(encodeHighAac(cancelled, stop.signal), { name: 'AbortError' });
+  await assert.rejects(encodeHighAac(cancelled, stop.signal), { name: 'AbortError' });
+  assert.equal(calls, 1);
+});
+
+test('Mac high AAC separates repeat mixes from ordinary AAC and reuses each encoded track', {
+  skip: process.platform !== 'darwin' || !hasFfmpeg, timeout: 120_000,
+}, async t => {
+  const help = execFileSync('ffmpeg', ['-hide_banner', '-h', 'encoder=aac'], { encoding: 'utf8' });
+  if (!help.includes('aac_coder') || !help.includes('fast')) return t.skip('no fast AAC encoder');
+  const dir = mkdtempSync(join(tmpdir(), 'of-movie-aac-'));
+  const saved = process.env.OPENFILM_SHARED_HOME;
+  process.env.OPENFILM_SHARED_HOME = join(dir, 'home');
+  t.after(() => {
+    if (saved == null) delete process.env.OPENFILM_SHARED_HOME;
+    else process.env.OPENFILM_SHARED_HOME = saved;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  mkdirSync(join(dir, 'assets'));
+  writeFileSync(join(dir, 'page.html'), '<!doctype html><body style="margin:0;background:#204080"><script>window.film={duration:1,width:160,height:90,frame(){}}</script>');
+  execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'anoisesrc=r=48000:d=1:a=0.1:s=31415', '-ac', '2', join(dir, 'assets', 'tone.wav')]);
+  writeFileSync(join(dir, 'film.html'), filmHtml({ stage: { w: 160, h: 90 }, tracks: [
+    { clips: [{ id: 'picture', src: 'page.html' }] },
+    { clips: [{ id: 'sound', src: 'assets/tone.wav' }] },
+  ] }));
+  const repeatScope = randomUUID();
+  const take = async (name, high, hit) => {
+    const out = join(dir, name + '.mp4');
+    const result = await render([dir], { out, fps: 5, workers: 1, hardware: false, repeatScope, desktopHighAac: high, onProgress() {} });
+    assert.equal(result.drawing.mixes, hit ? 0 : 1);
+    assert.equal(result.drawing.audioHits, hit ? 1 : 0);
+    assert.equal(result.drawing.aacFast256, high ? 1 : undefined);
+    assert.equal(result.drawing.aacFallback192, undefined);
+    const bytes = execFileSync('ffmpeg', ['-v', 'error', '-i', out, '-map', '0:a:0', '-c:a', 'copy', '-f', 'adts', 'pipe:1']);
+    assert.ok(bytes.length);
+    return bytes;
+  };
+  const ordinary = await take('ordinary', false, false);
+  const high = await take('high', true, false);
+  assert.notDeepEqual(high, ordinary);
+  assert.deepEqual(await take('repeat-high', true, true), high);
+  assert.deepEqual(await take('repeat-ordinary', false, true), ordinary);
 });

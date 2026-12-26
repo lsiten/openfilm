@@ -1,7 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { clipSpan, playedAt } from '../lib/film-doc.mjs';
+import { curveAverage } from '../lib/speed-curve.mjs';
 import { applyOps } from './ops.mjs';
-import { compoundFolder, compoundOf, dissolvedOf, srcInto, srcOutOf } from './compound.mjs';
+import { compoundFolder, compoundOf, dissolvedOf, reverseTrimSource, srcInto, srcOutOf } from './compound.mjs';
 
 const film = () => ({
   stage: { w: 1920, h: 1080 },
@@ -66,6 +68,81 @@ test('a compound clip taken apart: its clips back where it plays them, cut to it
   ]);
 });
 
+test('a compound clip at a speed taken apart: its clips play as it played them', () => {
+  const inner = { stage: { w: 1920, h: 1080 }, tracks: [
+    { clips: [{ id: 'title', src: '../../title.html', at: 1, time: [0, 3], style: 'animation: title--scale 1s linear .5s both' }] },
+    { clips: [{ id: 'a', src: '../../assets/a.mp4', time: [0, 4], speed: 1.5, overrides: [{ fade: [0.5, 0], volume: [[1, 1], [2, 0.5]] }] }] },
+    { clips: [{ id: 'shot', src: '../../shot.png', at: 2, time: [0, 2] }] },
+  ] };
+  /* at 2× from 10: its 4 s in 2 */
+  const held = { stage: { w: 1920, h: 1080 }, tracks: [{ clips: [{ id: 'compound-1', src: 'parts/compound-1/film.html', at: 10, speed: 2 }] }] };
+  const back = applyOps(structuredClone(held), dissolvedOf(held, 'compound-1', inner, 'parts/compound-1'));
+  const [title, a, shot] = back.tracks.map((t) => t.clips[0]);
+  assert.deepEqual([title.at, title.time, title.speed, title.style], [10.5, [0, 3], 2, 'animation: title--scale 0.5s linear 0.25s both']);
+  /* its fades in this film's seconds; its volume line on its file's */
+  assert.deepEqual([a.at ?? 0, a.time, a.speed, a.overrides], [10, [0, 4], 3, [{ fade: [0.25, 0], volume: [[1, 1], [2, 0.5]] }]]);
+  assert.deepEqual([shot.at, shot.time, shot.speed], [11, [0, 1], undefined], 'a still: half as long');
+  /* a clip at 1× after it: no speed written */
+  held.tracks[0].clips[0].speed = 1 / 1.5;
+  const slow = applyOps(structuredClone(held), dissolvedOf(held, 'compound-1', inner, 'parts/compound-1'));
+  assert.equal(slow.tracks[1].clips[0].speed, undefined);
+  /* one that would be faster than a clip can be: said, nothing changed */
+  held.tracks[0].clips[0].speed = 80;
+  assert.throws(() => dissolvedOf(held, 'compound-1', inner, 'parts/compound-1'), /"a" would play at 120×, and a clip plays at 0.1× to 100×/);
+});
+
+test('a trimmed compound clip taken apart: its reversed video keeps the part that played', () => {
+  /* plays its file's 12 s back to 2 s, at 2×, from 1 to 6 of the compound */
+  const inner = { stage: { w: 1920, h: 1080 }, tracks: [
+    { clips: [{ id: 'a', src: '../../assets/a.mp4', at: 1, time: [2, 12], speed: 2, reverse: true }] },
+  ] };
+  const partOf = (time) => {
+    const held = { stage: { w: 1920, h: 1080 }, tracks: [{ clips: [{ id: 'compound-1', src: 'parts/compound-1/film.html', at: 10, ...(time ? { time } : {}) }] }] };
+    const [clip] = applyOps(structuredClone(held), dissolvedOf(held, 'compound-1', inner, 'parts/compound-1')).tracks[0].clips;
+    assert.equal(clip.reverse, true);
+    return [clip.at ?? 0, clip.time];
+  };
+  assert.deepEqual(partOf(), [11, [2, 12]], 'whole');
+  assert.deepEqual(partOf([2, 9]), [10, [2, 10]], 'its start cut');
+  assert.deepEqual(partOf([0, 4]), [11, [6, 12]], 'its end cut');
+  assert.deepEqual(partOf([2, 4]), [10, [6, 10]], 'both cut');
+});
+
+test('a reversed video counts back from the file end, even inside a sped-up compound', () => {
+  const folder = 'parts/group';
+  const video = { id: 'video', src: '../../assets/a.mp4', speed: 2, reverse: true };
+  const durations = new Map([['assets/a.mp4', 12]]);
+  const dissolve = (clip, time, lengths) => {
+    const outer = { id: 'group', src: 'parts/group/film.html', at: 5, speed: 1.5, time };
+    const held = { tracks: [{ clips: [outer] }] };
+    const inner = { tracks: [{ clips: [clip] }] };
+    return dissolvedOf(held, outer.id, inner, folder, lengths).find(op => op.op === 'insert');
+  };
+  for (const clip of [video, { ...video, time: [2] }, { ...video, time: [2, 12] }]) {
+    const kept = dissolve(clip, [1, 3], durations);
+    assert.deepEqual([kept.at, kept.clip.time, kept.clip.speed, kept.clip.reverse], [5, [6, 10], 3, true]);
+  }
+  assert.deepEqual(dissolve(video, [0, 3], durations).clip.time, [6], 'a tail cut keeps the implicit out point');
+  assert.deepEqual(dissolve({ ...video, time: [2] }, [1], durations).clip.time, [2, 10]);
+  assert.equal(dissolve(video, [6, 7], durations), undefined, 'the video ended before the cut');
+  assert.equal(dissolve(video, [0, 7], durations).clip.time, undefined, 'the whole file stays open-ended');
+  assert.deepEqual(dissolve({ ...video, time: [2.0001, 12] }, [1]).clip.time, [2.0001, 10]);
+  assert.deepEqual(dissolve({ ...video, reverse: undefined, time: [2] }, [1, 3]).clip.time, [4, 8]);
+  assert.throws(() => dissolve(video, [1, 3]), /duration/);
+  assert.equal(video.time, undefined);
+});
+
+test('only reverse cuts that need a file length request it', () => {
+  const folder = 'parts/group';
+  const video = { id: 'video', src: '../../assets/a.mp4', reverse: true };
+  const outer = { id: 'group', src: 'parts/group/film.html', time: [1, 3] };
+  assert.equal(reverseTrimSource(outer, video, folder), 'assets/a.mp4');
+  assert.equal(reverseTrimSource(outer, { ...video, at: 3 }, folder), null);
+  assert.equal(reverseTrimSource(outer, { ...video, time: [2, 12] }, folder), null);
+  assert.equal(reverseTrimSource(outer, { ...video, reverse: undefined }, folder), null);
+  assert.equal(reverseTrimSource({ ...outer, time: [1] }, { ...video, at: 2 }, folder), null);
+});
+
 test('a clip of its film whose name is taken here gets another, its keyframes renamed with it', () => {
   const value = film();
   const made = compoundOf(value, ['title'], ends, 'parts/compound-1');
@@ -85,4 +162,20 @@ test('a compound clip\'s folder is read from its source at once, however it is m
   assert.equal(compoundFolder('parts/intro/film.html#t=2'), 'parts/intro');
   assert.equal(compoundFolder('parts/intro/film.html'), 'parts/intro');
   assert.equal(compoundFolder('assets/intro.html'), null);
+});
+
+test('a clip whose speed changes, out of a compound clip that plays a part of it, plays what it played there', () => {
+  const speedCurve = [[1, 1], [3, 5], [4, 0.5], [7, 2]];
+  const speed = curveAverage(speedCurve, 1, 7);
+  for (const reverse of [false, true]) for (const k of [1, 2]) for (const open of [false, true]) {
+    const inner = { stage: { w: 1920, h: 1080 }, tracks: [{ clips: [{ id: 'a', src: '../../assets/a.mp4', at: 1, time: open ? [1] : [1, 7], speed, speedCurve, ...(reverse ? { reverse: true } : {}) }] }] };
+    const outer = { id: 'compound-1', src: 'parts/compound-1/film.html', at: 10, time: [1.5, 2.5], ...(k === 1 ? {} : { speed: k }) };
+    const held = { stage: { w: 1920, h: 1080 }, tracks: [{ clips: [outer] }] };
+    assert.equal(reverseTrimSource(outer, inner.tracks[0].clips[0], 'parts/compound-1'), open ? 'assets/a.mp4' : null);
+    const [clip] = applyOps(structuredClone(held), dissolvedOf(held, 'compound-1', inner, 'parts/compound-1', new Map([['assets/a.mp4', 7]]))).tracks[0].clips;
+    assert.deepEqual([clip.at, clip.speedCurve], [10, speedCurve]);
+    const was = clipSpan({ ...inner.tracks[0].clips[0], time: [1, 7] }, 7), now = clipSpan(clip, 7);
+    assert.ok(Math.abs(now.length - 1 / k) < 2e-3, `${now.length}`);
+    for (const at of [0.05, 0.4, 0.95]) assert.ok(Math.abs(playedAt(now, at / k, reverse) - playedAt(was, 0.5 + at, reverse)) < 8e-3, `${reverse} ${k} ${at}`);
+  }
 });

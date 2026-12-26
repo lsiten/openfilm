@@ -5,9 +5,10 @@
  *     its model menu and relays requests to OpenRouter; signing out or switching accounts applies to both places.
  *
  *   · codex, claude, copilot, cursor, opencode, codebuddy, qwen, kimi, minimax, deepseek, antigravity, qoder, grok, kiro,
- *     mimo, devin, muse, hermes — the person's own agents (agents.mjs): Codex, Claude Code, GitHub Copilot, Cursor,
- *     OpenCode, CodeBuddy, Qwen Code, Kimi, MiniMax Code, DeepSeek Harness, Google Antigravity, Qoder, Grok Build,
- *     Kiro, MiMo Code, Devin, Muse Code and Hermes Agent. Each uses the account its own program is signed in
+ *     mimo, devin, muse, hermes, doubao — the person's own agents (agents.mjs): Codex, Claude Code, GitHub Copilot,
+ *     Cursor, OpenCode, CodeBuddy, Qwen Code, Kimi, MiniMax Code, DeepSeek Harness, Google Antigravity, Qoder, Grok
+ *     Build, Kiro, MiMo Code, Devin, Muse Code, Hermes Agent and Doubao (listed only on the computers its maker builds
+ *     it for, offeredOn). Each uses the account its own program is signed in
  *     to: connecting opens Terminal for its own sign-in command only when it is signed out (never Codex's or DeepSeek
  *     Harness's: each is signed in in its own app, so one found is connected), disconnecting only stops OpenFilm
  *     using it, and connecting again uses whichever account is signed in then. `account` says whose it is. One with a
@@ -22,7 +23,9 @@
  *     says it takes and the one it starts on (`auto` alone, sending no reasoning setting, when they said nothing), and
  *     its context length, when they gave one (128K when not). The chat's menu switches between them, the first one to
  *     begin with. Each has to read pictures (the agent looks at its own frames): setting one up sends it one small
- *     request with a picture, and a model that cannot take it is refused.
+ *     request with a picture, and a model that cannot take it is refused. One on the person's own machines (this
+ *     computer or their local network: Ollama, LM Studio, vLLM…, local-models.mjs) needs no key, and may be over
+ *     http://; Settings offers the ones running here, and the models at such an address.
  *
  * One of the person's own agents not found where it is looked for can be pointed at (`locate`): the program they choose
  * is tried (it has to answer `--version`) and used from then on, until they go back to finding it (`useAutomatic`).
@@ -47,11 +50,14 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { PI_APIS, contextLength, modelEffort } from './pi-config.mjs';
 import { agentConnectionIssue } from './agent-connection-issue.mjs';
+import { NO_KEY, localServices, modelsAt, ownNetwork } from './local-models.mjs';
 
-import { AGENT_DEFINITIONS, AGENT_IDS, OWN_AGENT_IDS, isAgentId } from './agent-definitions.mjs';
+import { AGENT_DEFINITIONS, AGENT_IDS, OWN_AGENT_IDS, isAgentId, offeredOn } from './agent-definitions.mjs';
 export { AGENT_IDS, OWN_AGENT_IDS } from './agent-definitions.mjs';
 export const AGENT_NAMES = Object.freeze(Object.fromEntries(AGENT_IDS.map((id) => [id, AGENT_DEFINITIONS[id].name])));
 const isOwn = (id) => OWN_AGENT_IDS.includes(id);
+/** what this computer is, as an agent's `platforms` name it (offeredOn) */
+const THIS_COMPUTER = `${process.platform}-${process.arch}`;
 
 /** The API formats a key can be for, and the address each starts with. */
 export const BYOK_FORMATS = Object.freeze({
@@ -72,7 +78,7 @@ const DEFAULT_DISCONNECTED = Object.freeze(['claude']);
  * few seconds.
  */
 const SIGN_IN_WAIT = { ms: 15 * 60_000, pollMs: 1000 };
-const INSTALL_WAIT = { ms: 15 * 60_000, pollMs: 3000 };
+const INSTALL_WAIT = { ms: 3 * 60_000, pollMs: 3000 };
 
 /** A red 16 × 16 picture, for asking a model whether it reads pictures. */
 const PROBE_PNG = 'iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFklEQVR4nGN4pqFBEmIY1TCqYfhqAACM5TYQULtblwAAAABJRU5ErkJggg==';
@@ -144,16 +150,16 @@ function writeChoices(dataDir, choices) {
 }
 
 /**
- * Whether a key may be sent to `baseUrl`: over https://, or over http:// only to this computer (localhost, 127.x.x.x,
- * ::1), where it crosses no network in the clear.
+ * Whether a model may be asked at `baseUrl`: over https://, or over http:// only on the person's own machines (this
+ * computer, or their local network: local-models.mjs ownNetwork), where it crosses no network but theirs in the clear.
+ * Settings says so when a key would go over their network in the clear.
  */
 export function keyAddress(baseUrl) {
   if (/\s/.test(baseUrl)) return false;
   let url;
   try { url = new URL(baseUrl); } catch { return false; }
   if (url.protocol === 'https:') return true;
-  const host = url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
-  return url.protocol === 'http:' && (host === 'localhost' || host.endsWith('.localhost') || host === '::1' || /^127(\.\d{1,3}){3}$/.test(host));
+  return url.protocol === 'http:' && ownNetwork(baseUrl) !== null;
 }
 
 /** One request, in the format's own shape, carrying a picture. */
@@ -220,9 +226,9 @@ export async function probeModel({ format, baseUrl, key, model, fetch: fetchImpl
  *   dataDir: string,
  *   localAgents: (options?: { ids?: string[], statusIds?: string[], fresh?: boolean, onAgent?: (agent: any) => void }) => Promise<Array<{ id: string, cli: { path: string } | null, signedIn: boolean | null, account?: object | null, problem?: string, outdated?: { version: string, tested: string, update: string | null } | null, install: string | null, setupRequired: string | null, app?: string | null, installer?: string | null }>>,
  *   localAgent?: (id: string, options?: { fresh?: boolean }) => Promise<{ id: string, cli: { path: string } | null, signedIn: boolean | null, account?: object | null, problem?: string, install: string | null, setupRequired: string | null, app?: string | null, installer?: string | null }>,
- *   openSignIn: (id: string) => Promise<{ ok: boolean, error?: string, isOpen?: () => Promise<boolean | null> }>,
+ *   openSignIn: (id: string) => Promise<{ ok: boolean, error?: string, isOpen?: () => Promise<boolean | null>, close?: () => void, completion?: () => Promise<{ code: number } | null> }>,
  *   signOut?: (id: string) => Promise<{ ok: boolean, error?: string }>,
- *   openInstaller?: (id: string) => Promise<{ ok: boolean, error?: string }>,
+ *   openInstaller?: (id: string) => Promise<{ ok: boolean, error?: string, completion?: () => Promise<{code: number | null} | null> }>,
  *   usePaths?: (paths: Record<string, string>) => void,
  *   pickProgram?: (id: string, words?: { title?: string, button?: string, kind?: 'file' | 'folder' }) => Promise<string | null>,
  *   checkProgram?: (id: string, path: string) => Promise<{ ok: boolean, error?: string, code?: string, path?: string, version?: string }>,
@@ -245,7 +251,7 @@ export function createRoster(deps) {
   let choices = readChoices(dataDir);
   deps.usePaths?.(choices.paths);
   /** what is happening now, beyond what is kept: a sign-in or an install waited for, an error to show */
-  const live = { waiting: {}, installing: {}, errors: {}, connectionIssues: {} };
+  const live = { waiting: {}, installing: {}, installIssues: {}, errors: {}, connectionIssues: {} };
   let local = null;
   const revision = new Map();
   const configurationRevision = new Map();
@@ -258,17 +264,18 @@ export function createRoster(deps) {
   const byokKeys = () => {
     try { return existsSync(keysFile) ? JSON.parse(deps.unseal(readFileSync(keysFile))) : {}; } catch { return {}; }
   };
+  /* a model kept with no key (one on the person's own machines that takes none) has none, not the one of a version before */
   const keyOf = (/** @type {string} */ id) => {
-    const key = byokKeys()[id];
-    if (typeof key === 'string' && key) return key;
+    const keys = byokKeys();
+    if (Object.hasOwn(keys, id)) return typeof keys[id] === 'string' && keys[id] ? keys[id] : null;
     try { return existsSync(legacyKeyFile) ? deps.unseal(readFileSync(legacyKeyFile)) : null; } catch { return null; }
   };
   const writeKeys = (keys) => {
     mkdirSync(dataDir, { recursive: true });
     writeFileSync(keysFile, deps.seal(JSON.stringify(keys)), { mode: 0o600 });
   };
-  /** The own models that have a key: the ones the agent can use. */
-  const keyed = () => (choices.byok?.models ?? []).filter((m) => keyOf(m.id));
+  /** The own models the agent can use: those with a key, and those on the person's own machines (which take none). */
+  const keyed = () => (choices.byok?.models ?? []).filter((m) => keyOf(m.id) || ownNetwork(m.baseUrl));
   const enabled = (id) => Boolean(choices.shown[id]) && !choices.disconnected.includes(id);
 
   function stateOf(id) {
@@ -282,7 +289,7 @@ export function createRoster(deps) {
       const where = { path: found.cli?.path ?? null, chosen: choices.paths[id] ?? null };
       if (!found.cli) {
         return { status: 'missing', install: found.install ?? null, setupRequired: found.setupRequired ?? null, app: found.app ?? null, installer: found.installer ?? null,
-          ...(live.installing[id] ? { installing: true } : {}), ...where };
+          ...(live.installing[id] ? { installing: true } : live.installIssues[id] ? { installIssue: live.installIssues[id] } : {}), ...where };
       }
       if (choices.disconnected.includes(id) || !choices.shown[id]) return { status: 'off', ...where };
       if (found.signedIn === false) return { status: live.waiting[id] ? 'waiting' : 'sign-in', ...where };
@@ -296,7 +303,7 @@ export function createRoster(deps) {
   }
 
   function list() {
-    return AGENT_IDS.map((id) => ({
+    return AGENT_IDS.filter((id) => offeredOn(id, THIS_COMPUTER)).map((id) => ({
       id,
       name: AGENT_DEFINITIONS[id].name,
       shown: choices.shown[id] ?? false,
@@ -361,6 +368,7 @@ export function createRoster(deps) {
       configurationRevision.set(target, (configurationRevision.get(target) ?? 0) + 1);
       checking.delete(target);
       delete live.errors[target];
+      delete live.installIssues[target];
       delete live.connectionIssues[target];
       deps.resetAgent?.(target);
     }
@@ -378,6 +386,8 @@ export function createRoster(deps) {
     }
     const found = await pending;
     if (!found || !current()) return;
+    // An inconclusive auth probe must not mark an open QR login ready or hide its Cancel action.
+    if (id === 'doubao' && live.waiting[id] && deps.localAgent && found.signedIn == null) return;
     local = deps.localAgent ? [...(local ?? []).filter((a) => a.id !== id), found] : found;
     if (deps.localAgent) revision.set(id, (revision.get(id) ?? 0) + 1);
     else for (const one of found) revision.set(one.id, (revision.get(one.id) ?? 0) + 1);
@@ -388,7 +398,7 @@ export function createRoster(deps) {
    * Looked at again every few seconds until `done` says so, or for as long as a sign-in is waited for. A wait started
    * again for the same agent (Start again) takes over: the one before stops, and leaves the new one's state alone.
    */
-  async function waitFor(id, kind, done, isOpen) {
+  async function waitFor(id, kind, done, isOpen, completion) {
     live[kind][id]?.abort();
     const mine = new AbortController();
     live[kind][id] = mine;
@@ -396,7 +406,8 @@ export function createRoster(deps) {
     const wait = deps.signInWait ?? (kind === 'waiting' ? SIGN_IN_WAIT : INSTALL_WAIT);
     const current = () => live[kind][id] === mine && !mine.signal.aborted;
     const stopped = new Promise((resolve) => mine.signal.addEventListener('abort', resolve, { once: true }));
-    const timeout = setTimeout(() => mine.abort(), wait.ms);
+    let issue;
+    const timeout = setTimeout(() => { issue = 'timeout'; mine.abort(); }, wait.ms);
     let terminalTimer;
     // Window checks run separately: an ACP sign-in probe may take 30 seconds to answer.
     const checkTerminal = async () => {
@@ -410,6 +421,18 @@ export function createRoster(deps) {
       while (current()) {
         await Promise.race([lookAgain(id, current), stopped]);
         if (!current() || done(local?.find((a) => a.id === id))) break;
+        if (completion) {
+          const exit = await Promise.race([completion().catch(() => null), stopped]);
+          if (!current()) break;
+          if (exit) {
+            // The first probe may have run just before the installer placed the binary.
+            await Promise.race([lookAgain(id, current), stopped]);
+            if (current() && !done(local?.find(a => a.id === id))) {
+              issue = exit.code === 0 ? 'notFound' : exit.code == null ? 'closed' : 'failed';
+            }
+            break;
+          }
+        }
         await delay(wait.pollMs, undefined, { signal: mine.signal }).catch(() => {});
       }
     } finally {
@@ -418,10 +441,15 @@ export function createRoster(deps) {
       mine.abort();
     }
     if (live[kind][id] !== mine) return;
+    if (kind === 'installing' && issue && !done(local?.find(a => a.id === id))) live.installIssues[id] = issue;
     delete live[kind][id];
     changed();
   }
-  const waitForSignIn = (id, isOpen) => waitFor(id, 'waiting', (a) => a?.signedIn !== false, isOpen);
+  // A managed QR window belongs to this attempt. Close it on cancel, restart or timeout,
+  // and wait for a positive status instead of discarding the code on a transient probe failure.
+  const waitForSignIn = (id, opened) => waitFor(id, 'waiting',
+    (a) => opened.close ? a?.signedIn === true : a?.signedIn !== false, opened.isOpen, opened.completion)
+    .finally(() => opened.close?.());
 
   function cancelSignIn(id) {
     if (id === 'openfilm') return deps.openfilm?.cancelSignIn();
@@ -455,6 +483,10 @@ export function createRoster(deps) {
       if (!isAgentId(id)) return { ok: false, error: `No agent ${id}` };
       delete live.errors[id];
       const wasDisconnected = choices.disconnected.includes(id);
+      // "Done" after an external switch reconnects a ready agent. Its status and login method can be unchanged.
+      if (isOwn(id) && stateOf(id).status === 'ready') {
+        configurationRevision.set(id, (configurationRevision.get(id) ?? 0) + 1);
+      }
       /* connecting one is choosing it: it is shown in the chat (and among the person's agents in Settings) */
       save({ ...choices, shown: { ...choices.shown, [id]: true }, disconnected: choices.disconnected.filter((a) => a !== id) });
       if (id === 'openfilm') return deps.openfilm?.connect() ?? { ok: false, error: 'The OpenFilm agent is unavailable.' };
@@ -470,7 +502,7 @@ export function createRoster(deps) {
           if (now?.status !== 'sign-in' && now?.status !== 'waiting') return { ok: true };
           const opened = await deps.openSignIn(id);
           if (!opened.ok) { live.errors[id] = opened.error ?? 'Terminal did not open.'; changed(); return { ok: false, error: live.errors[id] }; }
-          void waitForSignIn(id, opened.isOpen);
+          void waitForSignIn(id, opened);
           return { ok: true };
         }
         changed();
@@ -514,7 +546,7 @@ export function createRoster(deps) {
       changed();
       const opened = await deps.openSignIn(id);
       if (!opened.ok) { live.errors[id] = opened.error ?? 'Terminal did not open.'; changed(); return { ok: false, error: live.errors[id] }; }
-      void waitForSignIn(id, opened.isOpen);
+      void waitForSignIn(id, opened);
       return { ok: true };
     },
 
@@ -556,10 +588,20 @@ export function createRoster(deps) {
     async install(id) {
       if (!isOwn(id) || !deps.openInstaller) return { ok: false, error: `No agent ${id}` };
       delete live.errors[id];
+      delete live.installIssues[id];
       const opened = await deps.openInstaller(id);
       if (!opened.ok) { live.errors[id] = opened.error ?? 'Terminal did not open.'; changed(); return { ok: false, error: live.errors[id] }; }
-      void waitFor(id, 'installing', (a) => Boolean(a?.cli));
+      void waitFor(id, 'installing', (a) => Boolean(a?.cli), undefined, opened.completion);
       return { ok: true };
+    },
+
+    // The terminal belongs to the person. Stop polling without killing their shell.
+    stopInstallCheck(id) {
+      if (!isOwn(id)) return;
+      live.installing[id]?.abort();
+      delete live.installing[id];
+      checking.delete(id);
+      changed();
     },
 
     /** Back to finding the program where it is installed. */
@@ -597,8 +639,9 @@ export function createRoster(deps) {
      * One of the person's own models, set up or changed (`id` names one already set up): its name (the model, when
      * none), its API format, the service's address, the model asked for there, its key, its efforts (pi-config.mjs
      * EFFORTS: the ones it takes and the one it starts on) and its context length (none: 128K). A key left empty keeps
-     * the one it has, or takes the key of another model on the same address. Checked first (the key is taken, the
-     * model reads pictures). What went wrong comes with a code, as probeModel's does.
+     * the one it has, or takes the key of another model on the same address; one on the person's own machines needs
+     * none (local-models.mjs). Checked first (the key is taken, the model reads pictures). What went wrong comes with
+     * a code, as probeModel's does.
      * @param {{ id?: string, name?: string, format: string, baseUrl?: string, model: string, key?: string, levels?: string[], effort?: string, context?: number }} config
      * @returns {Promise<{ ok: true, id: string } | { ok: false, error: string, code?: string, url?: string, status?: number, reason?: string }>}
      */
@@ -606,7 +649,7 @@ export function createRoster(deps) {
       const format = BYOK_FORMATS[config?.format];
       if (!format) return { ok: false, error: 'Choose the API format.', code: 'no-format' };
       const baseUrl = String(config.baseUrl || format.baseUrl).trim().replace(/\/+$/, '');
-      if (!keyAddress(baseUrl)) return { ok: false, error: 'The address has to start with https:// (or http:// for one on this computer).', code: 'address' };
+      if (!keyAddress(baseUrl)) return { ok: false, error: 'The address has to start with https:// (or http:// for one on this computer or your local network).', code: 'address' };
       const model = String(config.model ?? '').trim();
       if (!model) return { ok: false, error: 'Name the model.', code: 'no-model' };
       const models = choices.byok?.models ?? [];
@@ -614,13 +657,13 @@ export function createRoster(deps) {
       if (config.id && !before) return { ok: false, error: 'That model is no longer set up.', code: 'model-gone' };
       const sameService = models.find((m) => m.id !== config.id && m.baseUrl === baseUrl && keyOf(m.id));
       const key = String(config.key ?? '').trim() || (before ? keyOf(before.id) : null) || (sameService ? keyOf(sameService.id) : null);
-      if (!key) return { ok: false, error: 'Paste the key.', code: 'no-key' };
-      const probe = await probeModel({ format: config.format, baseUrl, key, model, fetch: deps.fetch });
+      if (!key && !ownNetwork(baseUrl)) return { ok: false, error: 'Paste the key.', code: 'no-key' };
+      const probe = await probeModel({ format: config.format, baseUrl, key: key ?? NO_KEY, model, fetch: deps.fetch });
       if (!probe.ok) return probe;
       let id = before?.id;
       while (!id || models.some((m) => m.id === id && m !== before)) id = randomBytes(4).toString('hex');
-      const entry = { id, name: String(config.name ?? '').trim() || model, format: config.format, baseUrl, model, ...modelEffort(config.levels, config.effort), ...ownContext(config.context), last4: key.slice(-4) };
-      writeKeys({ ...byokKeys(), [id]: key });
+      const entry = { id, name: String(config.name ?? '').trim() || model, format: config.format, baseUrl, model, ...modelEffort(config.levels, config.effort), ...ownContext(config.context), last4: key ? key.slice(-4) : '' };
+      writeKeys({ ...byokKeys(), [id]: key ?? '' });
       delete live.errors.byok;
       save({
         ...choices,
@@ -631,6 +674,11 @@ export function createRoster(deps) {
       deps.closeSessions('byok');
       return { ok: true, id };
     },
+
+    /** The model services running on this computer (local-models.mjs), for Settings to offer. */
+    localServices: () => localServices({ fetch: deps.fetch }),
+    /** The models at an address on the person's own machines (local-models.mjs), for Settings to offer; null elsewhere. */
+    modelsAt: (/** @type {{ format: string, baseUrl: string }} */ at) => modelsAt({ format: String(at?.format ?? ''), baseUrl: String(at?.baseUrl ?? ''), fetch: deps.fetch }),
 
     /** One of the person's own models no longer set up, and its key gone with it. */
     removeOwnModel(id) {
@@ -656,7 +704,7 @@ export function createRoster(deps) {
       const env = {};
       const own = models.map((m, i) => {
         const keyEnv = `OPENFILM_BYOK_KEY_${i + 1}`;
-        env[keyEnv] = keyOf(m.id);
+        env[keyEnv] = keyOf(m.id) ?? NO_KEY;
         return { id: m.id, name: m.name, api: PI_APIS[m.format], baseUrl: m.baseUrl, keyEnv, model: m.model, levels: [...m.levels], effort: m.effort, ...ownContext(m.context) };
       });
       return { home: join(dataDir, 'agents', 'byok', 'pi'), models: own, model: own[0].id, env };

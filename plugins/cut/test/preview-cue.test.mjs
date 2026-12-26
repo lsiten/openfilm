@@ -48,6 +48,14 @@ test('seeking past a loading chapter responds at once, and playback can still wa
     const viewer = page.locator('[data-project-player]');
     await viewer.getByRole('button', { name: 'Play', exact: true }).waitFor();
     await page.waitForFunction(() => window.studioCommand && document.querySelector('iframe[title="film"]:not([data-loading])'));
+    /* the chapter's page closed when a seek leaves it loading, seen as it happens: the film opens it again once it has
+       stood a moment (warm, 350 ms), and a look after the seek's answer came too late for that on the Mac runner */
+    const filmFrame = await page.locator('[data-viewer-picture] iframe[title="film"]:not([data-loading]):not([data-leaving])').elementHandle().then((el) => el.contentFrame());
+    await filmFrame.evaluate(() => {
+      const chapter = document.querySelector('iframe[data-film-src^="chapter.html"]');
+      window.chapterClosed = false;
+      new MutationObserver(() => { if (chapter.getAttribute('src') === 'about:blank') window.chapterClosed = true; }).observe(chapter, { attributes: true, attributeFilter: ['src'] });
+    });
     await page.evaluate(async () => {
       window.studioCommand({ type: 'seek', time: 14 });
       await new Promise((resolve) => setTimeout(resolve, 100));
@@ -55,9 +63,8 @@ test('seeking past a loading chapter responds at once, and playback can still wa
     });
     await page.waitForFunction(() => window.returned);
     assert.equal(await page.evaluate(() => window.slowSeeks), 0, 'the new frame did not have to wait out the cold chapter');
-    const film = page.frameLocator('[data-viewer-picture] iframe[title="film"]:not([data-loading]):not([data-leaving])');
-    /* the unused page is closed (at once on a Mac, a moment later on the CI's runners) */
-    await film.locator('iframe[data-film-src^="chapter.html"][src="about:blank"]').waitFor({ state: 'attached', timeout: 10_000 });
+    /* the unused page is closed */
+    await filmFrame.waitForFunction(() => window.chapterClosed, null, { timeout: 10_000 });
     await page.evaluate(() => window.studioCommand({ type: 'seek', time: 14 }));
     await page.waitForFunction(() => window.slowSeeks === 1);
     await viewer.getByRole('button', { name: 'Play', exact: true }).click();
@@ -71,11 +78,13 @@ test('seeking past a loading chapter responds at once, and playback can still wa
        time, Linux and Windows drawing in software and the Mac runner on its three cores alike (to look into); the seek and
        the wait for the slow chapter above are held everywhere */
     const ahead = process.platform === 'darwin' && !process.env.CI;
-    const nextChapter = ahead ? page.waitForRequest((request) => request.resourceType() === 'document' && new URL(request.url()).pathname.endsWith('/next.html')) : null;
     chapter.resolve();
     await page.waitForFunction(() => Number(document.querySelector('[data-timeline] [role="slider"][aria-valuemax]')?.getAttribute('aria-valuenow')) > 14_200);
-    if (nextChapter) {
-      await nextChapter;
+    if (ahead) {
+      /* The film may already have opened this page while waiting at the slow seek. Check the live frame,
+         including a page that navigated then and stayed open when playback started. */
+      const nextChapter = (frame) => frame.parentFrame() === filmFrame && frame.url().split(/[?#]/)[0].endsWith('/next.html');
+      if (!filmFrame.childFrames().some(nextChapter)) await page.waitForEvent('framenavigated', nextChapter);
       assert.ok(Number(await ruler.getAttribute('aria-valuenow')) < 16_000, 'the next page opens well ahead of its cut');
     }
     await viewer.getByRole('button', { name: 'Pause', exact: true }).click();
@@ -96,6 +105,6 @@ test('seeking past a loading chapter responds at once, and playback can still wa
       if (value === undefined) delete process.env[name];
       else process.env[name] = value;
     }
-    await rm(scratch, { recursive: true, force: true });
+    await rm(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });

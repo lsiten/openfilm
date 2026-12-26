@@ -1,9 +1,10 @@
 /**
- * 创作者中心: the person's own place for what they publish, apart from their public profile, as YouTube Studio, TikTok
- * Studio, Bilibili's 创作中心 and Douyin's 创作者中心 are. A side of its own at the left: who they are at its top (their
- * picture beside their name and @name: the way to their public page), Publish as one wide button under it (each kind
+ * 创作者中心: the person's own place for what they publish, apart from their public
+ * profile. A side of its own at the left: who they are at its top (their picture beside their name and @name: the way
+ * to their public page), Publish as one wide button under it (each kind
  * of work in its menu), then its sections, the works' with how many: the dashboard, the works (作品管理,
- * library/MyWorks), the comments on them, the followers, the guide. Each section a column at the right, its name large
+ * library/MyWorks), the collections of their films (library/FilmCollections), the comments on them, the followers,
+ * the guide. Each section a column at the right, its name large
  * over it and what one does with it at its right; every section starts at the same line and keeps one grid.
  *
  * The dashboard reads as a studio's first page does: four numbers (works live, and how many more are in review;
@@ -12,8 +13,12 @@
  * followers and the guides at the right. One with nothing yet says what will be there and the next thing to do. There
  * is no chart: the Community keeps totals, not days.
  */
+import { reviewNote } from '@/lib/community-review';
 import React from 'react';
-import { ArrowUpRight, BookOpen, ChevronRight, FileText, LayoutDashboard, Link2, Loader2, MessageSquare, Search, SquareLibrary, UserRound, Users, type LucideIcon } from 'lucide-react';
+import { studioHost } from '@/lib/host';
+import { socialWords } from '@/i18n/social';
+import { BarChart3, Share2, UsersRound, ArrowUpRight, BookOpen, ChevronRight, FileText, LayoutDashboard, Link2, ListVideo, Loader2, Search, SquareLibrary, UserRound, Users } from 'lucide-react';
+import { ReplyIcon, type IconComponent } from '../ReplyIcon';
 import { useLanguage, useT } from '@/i18n';
 import { showPluginsLine } from '@/lib/plugins-window';
 import { shareApi, type CommunityPerson, type CommunityProfile, type Work } from '@/lib/community-share';
@@ -25,15 +30,17 @@ import { MenuSelect } from '../MenuSelect';
 import { ago } from './CommunitySocial';
 import { Card, CommentThreads, Metrics, answered, compact, useCommentsOn } from './StudioParts';
 import { Toast, useToast } from '../Toast';
-import { FirstWork, TONE, kindOf, readDrafts, useGets, useMyWorks, type WorkLook } from './MyWorks';
+import { FirstWork, TONE, awaitingReview, kindOf, readDrafts, stoppedOf, useGets, useMyWorks, versioned, type WorkLook } from './MyWorks';
 import { GUIDE_KINDS } from './PublishGuide';
 import styles from './CreatorStudio.module.css';
 
-export type StudioSection = 'overview' | 'works' | 'comments' | 'followers' | 'guide';
-const SECTIONS: ReadonlyArray<{ id: StudioSection; icon: LucideIcon; go: () => void }> = [
+export type StudioSection = 'overview' | 'works' | 'collections' | 'comments' | 'followers' | 'guide';
+const SECTIONS: ReadonlyArray<{ id: StudioSection; icon: IconComponent; go: () => void }> = [
   { id: 'overview', icon: LayoutDashboard, go: () => showPluginsLine('studio') },
   { id: 'works', icon: SquareLibrary, go: () => showPluginsLine('publish') },
-  { id: 'comments', icon: MessageSquare, go: () => showPluginsLine('studio', 'comments') },
+  /* the person's collections of their films (library/FilmCollections StudioCollections) */
+  { id: 'collections', icon: ListVideo, go: () => showPluginsLine('studio', 'collections') },
+  { id: 'comments', icon: ReplyIcon, go: () => showPluginsLine('studio', 'comments') },
   { id: 'followers', icon: Users, go: () => showPluginsLine('studio', 'followers') },
   { id: 'guide', icon: BookOpen, go: () => showPluginsLine('studio', 'guide') },
 ];
@@ -43,38 +50,55 @@ const STATE = 'inline-flex items-center gap-1.5 whitespace-nowrap text-[13px] be
 const profileLink = (name: string) => `https://openfilm.dev/@${name}`;
 
 /** The studio's frame: its side (who, Publish, the sections), then the section shown, its name over it and its `actions` at its right (`noHead`: a work's own page, which has its own). */
-export function CreatorStudio({ section, profile, title, note, actions, noHead = false, children }: {
+export function CreatorStudio({ section, profile, title, note, actions, noHead = false, children, social }: {
+  social?: 'overview' | 'works' | 'accounts' | 'analytics';
   section: StudioSection; profile: CommunityProfile | null; title?: string; note?: string | undefined; actions?: React.ReactNode; noHead?: boolean; children: React.ReactNode;
 }) {
   const t = useT();
+  const s = socialWords(useLanguage());
+  const multi = Boolean(studioHost?.social);
   const publish = usePublishItems(false);
+  if (studioHost?.social) publish.unshift({ id: 'social', label: s('distribute') + '…', icon: <Share2 size={17} />, onPick: () => showPluginsLine('studio', 'social:choose') }, { rule: true });
+  const links = [
+    { id: 'overview', label: t('studio.overview'), icon: LayoutDashboard },
+    { id: 'works', label: t('studio.works'), icon: SquareLibrary },
+    { id: 'analytics', label: s('analytics'), icon: BarChart3 },
+    { id: 'accounts', label: s('accounts'), icon: UsersRound },
+  ] as const;
   const read = useMyWorks().read;
   const works = read && read !== 'failed' ? read.works.length : 0;
   return (
-    <div className={styles.studio} data-creator-studio={section}>
+    <div className={styles.studio} data-creator-studio={social ?? section}>
       <nav className={styles.side} aria-label={t('studio.title')}>
         <button type="button" className={styles.who} onClick={() => showPluginsLine('me')} title={t('studio.yourProfile')} data-studio-profile="">
           <span className={styles.face}>
             {profile?.avatar ? <img src={profile.avatar} alt="" referrerPolicy="no-referrer" /> : profile ? <MakerMark name={profile.name} size={40} /> : <UserRound size={20} aria-hidden />}
           </span>
           <span className={styles.whoWords}>
-            <b>{profile ? profile.displayName || profile.name : t('studio.yourProfile')}</b>
-            {profile ? <small>@{profile.name}</small> : null}
+            <b>{profile ? profile.displayName || profile.name : s('local')}</b>
+            {profile ? <small>@{profile.name}</small> : <small>{s('profile')}</small>}
           </span>
         </button>
-        <PublishMenu wide label={t('communityHome.publishShort')} items={publish} />
+        <PublishMenu wide local={Boolean(studioHost?.social)} label={t('communityHome.publishShort')} items={publish} />
         <ul className={styles.places}>
-          {SECTIONS.map(({ id, icon: Icon, go }) => (
+          {multi && links.map(({ id, label, icon: Icon }) => <li key={id}>
+            <button type="button" aria-label={label} title={label} aria-current={social === id ? 'page' : undefined} data-social-section={id}
+              onClick={() => showPluginsLine('studio', id === 'overview' ? null : 'social:' + id)}>
+              <Icon size={18} strokeWidth={1.7} aria-hidden /><span>{label}</span>
+            </button>
+          </li>)}
+          {multi && <li className={styles.group}>{s('community')}</li>}
+          {SECTIONS.filter(({ id }) => !multi || profile || id === 'guide').map(({ id, icon: Icon, go }) => (
             <li key={id}>
-              <button type="button" aria-current={section === id ? 'page' : undefined} onClick={go} data-studio-section={id}>
-                <Icon size={18} strokeWidth={1.7} aria-hidden /><span>{t(`studio.${id}`)}</span>
+              <button type="button" aria-label={multi && id === 'works' ? s('communityWorks') : t(`studio.${id}`)} aria-current={!social && section === id ? 'page' : undefined} onClick={multi && id === 'overview' ? () => showPluginsLine('studio', 'community') : go} data-studio-section={id}>
+                <Icon size={18} strokeWidth={1.7} aria-hidden /><span>{multi && id === 'works' ? s('communityWorks') : t(`studio.${id}`)}</span>
                 {id === 'works' && works ? <i>{works}</i> : null}
               </button>
             </li>
           ))}
         </ul>
       </nav>
-      <div className={styles.main} data-community-scroll="">
+      <div className={styles.main} data-community-scroll="" key={social ?? section}>
         <div className={styles.column}>
           {noHead ? <div className="h-2" /> : (
             <header className={styles.head}>
@@ -161,12 +185,27 @@ export function StudioOverview({ profile, look }: { profile: CommunityProfile | 
 
   const likes = live.reduce((n, w) => n + counts(w).likes, 0);
   const comments = live.reduce((n, w) => n + counts(w).comments, 0);
-  const inReview = works.filter((w) => w.state === 'reviewing' || w.state === 'uploading').length;
-  /* what needs the person first: changes asked for, then reviews under way (the longest waiting first), then drafts */
-  const asked = works.filter((w) => w.state === 'changes' || w.pending === 'changes');
-  const waiting = works.filter((w) => !asked.includes(w) && (w.state === 'reviewing' || w.state === 'uploading' || w.pending === 'reviewing' || w.pending === 'uploading'))
+  const inReview = works.filter(awaitingReview).length;
+  /* what needs the person first: an upload that stopped, changes asked for, then reviews under way (the longest
+     waiting first), then drafts */
+  const stopped = works.filter(stoppedOf);
+  const asked = works.filter((w) => !stopped.includes(w) && (w.state === 'changes' || w.pending === 'changes'));
+  const waiting = works.filter((w) => !stopped.includes(w) && !asked.includes(w) && awaitingReview(w))
     .sort((a, b) => ((a.versions[0]?.at ?? a.at) < (b.versions[0]?.at ?? b.at) ? -1 : 1));
   const todo: Array<{ key: string; row: React.ReactNode; title: string }> = [
+    ...stopped.map((w) => {
+      const l = look(w);
+      return {
+        key: w.key, title: l.title,
+        row: (
+          <button type="button" onClick={() => openWork(w)} data-studio-todo={w.key}>
+            <span className={styles.thumb}>{l.cover}</span>
+            <span className={styles.todoWords}><b>{l.title}</b><small className={styles.todoWhy}>{t('works.interruptedTitle')}</small></span>
+            <span className={styles.todoGo}>{t('works.resume')}</span>
+          </button>
+        ),
+      };
+    }),
     ...asked.map((w) => {
       const l = look(w);
       return {
@@ -174,7 +213,7 @@ export function StudioOverview({ profile, look }: { profile: CommunityProfile | 
         row: (
           <button type="button" onClick={() => openWork(w)} data-studio-todo={w.key}>
             <span className={styles.thumb}>{l.cover}</span>
-            <span className={styles.todoWords}><b>{l.title}</b><small className={styles.todoWhy}>{w.note || w.versions[0]?.note || t('works.changesNone')}</small></span>
+            <span className={styles.todoWords}><b>{l.title}</b><small className={styles.todoWhy}>{reviewNote(w.note || w.versions[0]?.note, t).summary}</small></span>
             <span className={styles.todoGo}>{t('works.fix')}</span>
           </button>
         ),
@@ -235,7 +274,7 @@ export function StudioOverview({ profile, look }: { profile: CommunityProfile | 
                       <b>{l.title}</b>
                       <span className={styles.latestLine}>
                         <span className={`${STATE} ${TONE[latest.state]}`}>{t(`works.${latest.state}`)}</span>
-                        <span>{t(`works.kind_${kindOf(latest)}`)} · v{latest.version} · {when(latest.at)}</span>
+                        <span>{[t(`works.kind_${kindOf(latest)}`), versioned(latest) ? `v${latest.version}` : null, when(latest.at)].filter(Boolean).join(' · ')}</span>
                       </span>
                       <span className={styles.latestActions}>
                         <button type="button" className={styles.ghost} onClick={() => openWork(latest)}>{t('works.details')}</button>
@@ -344,7 +383,7 @@ function Tabs<K extends string>({ tabs, at, onAt, label, data }: { tabs: Readonl
 }
 
 /**
- * Comments, as YouTube Studio's: everything said on the person's live works, the newest first; All, those not
+ * Comments: everything said on the person's live works, the newest first; All, those not
  * answered yet (someone else's with no reply of theirs: what is waiting for them), or those they answered; found by its
  * words or who said it; one work or all. Each a thread (StudioParts), answered here.
  */
@@ -389,7 +428,7 @@ export function StudioComments({ profile, look }: { profile: CommunityProfile | 
       {said === null ? <p className="py-6"><Loader2 size={16} className="animate-spin text-[var(--text-faint)]" aria-hidden /></p> : !shown.length ? (
         /* none at all yet: what will be here; else what is asked finds none (every one answered, in Unanswered) */
         !all.length ? <Empty title={t('studio.noCommentsTitle')} note={t('studio.noCommentsNote')} />
-          : <div className={styles.empty}><MessageSquare size={22} strokeWidth={1.6} aria-hidden /><p>{!words && only === 'all' && view === 'waiting' ? t('studio.allAnswered') : t('studio.noMatch')}</p></div>
+          : <div className={styles.empty}><ReplyIcon size={22} strokeWidth={1.6} aria-hidden /><p>{!words && only === 'all' && view === 'waiting' ? t('studio.allAnswered') : t('studio.noMatch')}</p></div>
       ) : (
         <CommentThreads items={shown} me={me} look={look} onChanged={() => setStamp((n) => n + 1)} onProblem={(x) => toast.showError(x)} />
       )}

@@ -2,12 +2,15 @@
  * The parts of `window.openfilmDesktop` that are this app's own (src/preload-chat.cjs); the parts the copied chat code
  * uses (localAgents, pathForFile) are typed in lib/desktop-bridge.ts.
  */
-import type { CommunityItem, ConversationManagerSlot, HostConversationEdit, HostProjectConversations, HostWorkbench, Reference, ReferenceSelection } from 'openfilm/studio-ui/lib/host.ts';
+import type { CommunityItem, ConversationManagerSlot, FirstMessage, HostAsk, HostConversationEdit, HostProjectConversations, HostWorkbench, Reference, ReferenceSelection } from 'openfilm/studio-ui/lib/host.ts';
 import type { FileChange } from './lib/file-changes';
+import type { PartAimBy, PartTabsAsk, PartTabsShown, PartTurn } from 'openfilm/studio-ui/lib/part-tabs.ts';
 
 /* what Studio and the chat say to each other about what the person points at is Studio's own contract (its lib/host.ts,
    lib/references): references, whoever's things they are */
-export type { Reference, ReferenceCard, ReferenceImage, ReferenceSelection, StudioCommand } from 'openfilm/studio-ui/lib/host.ts';
+export type { FirstMessage, Reference, ReferenceCard, ReferenceImage, ReferenceSelection, StudioCommand } from 'openfilm/studio-ui/lib/host.ts';
+/* a project's parts as Studio's tabs show them (a film's timelines): Studio's own record (lib/part-tabs) */
+export type { PartAimBy, PartTab, PartTabState, PartTabsAsk, PartTabsShown, PartTurn } from 'openfilm/studio-ui/lib/part-tabs.ts';
 
 export type Theme = 'light' | 'dark';
 export interface Project { id: string; name: string; path: string }
@@ -25,18 +28,19 @@ interface AppBridge {
   /** Studio's language (its <html lang>) */
   onLanguage(listener: (language: string) => void): () => void;
   onProject(listener: (project: Project) => void): () => void;
+  switchingConversation: () => void;
   publishConversations: (current: HostProjectConversations | null) => void;
   conversationManagerSlot: () => ConversationManagerSlot | null;
   onConversationManagerSlot: (listener: () => void) => () => void;
   conversationTitleSlot: () => HTMLElement | null;
   onConversationTitleSlot: (listener: () => void) => () => void;
   /** the sidebar shows a conversation of this project (null: a new one, `message` its first, which the chat sends) */
-  onSelectConversation: (projectId: string, select: (sessionId: string | null, message?: string) => void) => () => void;
+  onSelectConversation: (projectId: string, select: (sessionId: string | null, message?: FirstMessage) => void) => () => void;
   /**
    * Show a conversation of a project in its tab (null: a new one), from where no project is open: `message`, a new
    * one's first message, sent by that project's chat as it opens (the chat at home, HomeChat).
    */
-  openConversation?(projectId: string, sessionId: string | null, message?: string): Promise<unknown>;
+  openConversation?(projectId: string, sessionId: string | null, message?: FirstMessage): Promise<unknown>;
   /** the sidebar changes a conversation of this project: false when it cannot (archived while it works) */
   onEditConversation: (projectId: string, edit: (sessionId: string, edit: HostConversationEdit) => boolean) => () => void;
   workbench(): HostWorkbench | null;
@@ -52,6 +56,21 @@ interface AppBridge {
   onFfmpeg(listener: (state: FfmpegState) => void): () => void;
   /** take the person to a reference in Studio */
   showInStudio(reference: Reference): void;
+  /** the folder of the project Studio shows when it is a part of this one (a timeline: `timelines/Vertical/`), else '' */
+  shownPart?(): string;
+  /** the project's parts as Studio's tabs (a film's timelines), the one in front and what turns do to them; null: none */
+  partTabs?(): PartTabsShown | null;
+  onPartTabs?(listener: (parts: PartTabsShown | null) => void): () => void;
+  /** show one of them in Studio */
+  showPart?(id: string): void;
+  /** the agent's turns running now, each by its project's folder, with its conversation and agent (the tabs show who writes them) */
+  setTurnsRunning?(list: ReadonlyArray<PartTurn & { project: string }>): void;
+  /** the conversation shown and its agent, and the parts the message being written names (their ids; none: it is for
+      the parts the conversation holds, lib/part-tabs); null: no conversation shown. Its tabs say where it is while the
+      chat is open */
+  setPartAim?(aim: { by: PartAimBy; last?: readonly string[] } | null): void;
+  /** what a part's tab asks of the chat: name it in the message, show a turn's conversation, undo a turn's changes */
+  onPartAsk?(listener: (ask: PartTabsAsk) => void): () => void;
   /** take the person to what a link of the project names (`film.html#<clip>`, `film.html#t=12.5`, a file), in Studio */
   openInStudio?(link: string): void;
   /** an example's folder on this computer, fetched when needed (a reference to one, as its message is sent) */
@@ -63,7 +82,8 @@ interface AppBridge {
   showExamples?(open?: CommunityItem): void;
   /** a skill picked in the examples, to be named in the message */
   /** a skill picked or tried in Studio's skills: named in the message being written (`newConversation`: in a new one) */
-  onUseSkill?(listener: (skill: { name: string; description: string; title?: string; newConversation?: boolean }) => void): () => void;
+  /** a skill picked in Studio's Community: named in the message; `say`, words to say to it, put after it (not sent) */
+  onUseSkill?(listener: (skill: { name: string; description: string; title?: string; newConversation?: boolean; say?: string }) => void): () => void;
   /** a question Studio writes for the person (lib/host.ts `ask`): its words in the composer, then its references */
   onAsk?(listener: (request: { text: string; refs: Reference[] }) => void): () => void;
   /** "Add a skill" in the examples */
@@ -82,9 +102,15 @@ interface AppBridge {
   draftRefsInStudio(references: Reference[]): void;
   /** what the pointer is over in Studio (null: nothing it points at): pills pointing at the same thing light up */
   onStudioHover(listener: (reference: Reference | null) => void): () => void;
-  /** the skills an empty conversation offers (Studio's, with a cover, not turned off), in their order */
-  /** the project's files (Studio's listing), for the @ menu */
-  projectFiles(): Promise<{ files: Array<{ path: string; kind: string; size: number }>; pages?: Array<{ path: string; size: number }> }>;
+  /** Project-relative files and folders, including empty folders, for the @ menu. */
+  projectFiles(): Promise<{
+    files: Array<{ path: string; kind: string; size: number }>;
+    pages?: Array<{ path: string; size: number }>;
+    others?: Array<{ path: string; kind: string; size: number }>;
+    folders?: string[];
+    otherFolders?: string[];
+    links?: Record<string, { missing?: boolean }>;
+  }>;
   onSelection(listener: (selection: ReferenceSelection) => void): () => void;
   setChatWidth(width: number, done?: boolean): void;
   setChatOpen(open: boolean): void;
@@ -105,6 +131,10 @@ interface AppBridge {
   setMenuOpen(open: boolean): void;
   /** the project's chat record, in its folder: conversations and finished turns (.openfilm/chat), each turn's log (.openfilm/logs) */
   chat: {
+    loadDrafts(projectId: string): Promise<{ last: string | null; drafts: Array<{ id: string; data: unknown }>; failed?: boolean }>;
+    /** Undefined only selects, null clears. A background attachment can finish after switching away. */
+    saveDraft(projectId: string, sessionId: string, data: unknown, current: boolean): Promise<boolean>;
+    onDraftError(listener: (projectId: string) => void): () => void;
     load(project: string): Promise<{ sessions: unknown[]; last: string | null; turns: unknown[] }>;
     saveSessions(project: string, sessions: unknown[], last: string | null): Promise<unknown>;
     /** a conversation deleted: its files to the system's trash (`failed`: those it did not take), then it off the list */
@@ -125,13 +155,14 @@ interface AppBridge {
         `by` the turn's agent and conversation. `undoable`: Studio keeps how the turn found them in the project's history
         (history-turns.mjs), which `undo` takes back whenever, keeping what changed since (`kept`: files whose changes
         made since stand) */
-    snapshot(project: string, turnId: string, recover?: boolean): Promise<unknown>;
+    /** `session`: the conversation the turn is in, so Studio knows whose each write is while several work at once */
+    snapshot(project: string, turnId: string, recover?: boolean, session?: string): Promise<unknown>;
     changes(project: string, turnId: string, by?: { agent?: string; session?: string }): Promise<{ files: FileChange[]; cut: boolean; undoable?: boolean } | null>;
-    undo?(project: string, turnId: string): Promise<{ ok: true; restored: number; missed: string[]; kept: string[] } | { ok: false; code: 'gone' | 'failed'; error?: string }>;
+    undo?(project: string, turnId: string): Promise<{ ok: true; restored: number; missed: string[]; kept: string[]; shared?: string[]; used?: string[] } | { ok: false; code: 'gone' | 'failed'; error?: string }>;
   };
   /** what an agent's command asks before it spends (a video clip), and what it tells the person (a provider with no
       balance left), worded by Studio: shown above the composer until answered; the command waits for a question */
-  asks: { get(): SpendAsk[]; onChange(listener: (asks: SpendAsk[]) => void): () => void; answer(id: string, allow: boolean): void };
+  asks: { get(): HostAsk[]; onChange(listener: (asks: HostAsk[]) => void): () => void; answer(id: string, allow: boolean, feedback?: string): void };
   /** the composer's Skills button (apps/desktop/src/skills-ipc.mjs) */
   skills: {
     list(project: string, agent: string): Promise<SkillListing>;
@@ -187,7 +218,6 @@ export interface SkillListing {
 }
 
 /** A question about spending, as Studio words it. */
-export interface SpendAsk { id: string; title: string; body: string | null; allowLabel: string; denyLabel: string }
 
 /** Where a read of a turn's log stopped: bytes into its events and its model requests, and which model log it was. */
 export interface TurnLogAt { events: number; calls: number; callsFile: number }

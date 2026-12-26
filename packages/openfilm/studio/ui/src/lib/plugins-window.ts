@@ -6,14 +6,15 @@
  */
 import * as React from 'react';
 
-import type { FeatureKind } from '@/components/feature-kinds';
+import type { FeatureKind } from '../components/feature-kinds';
 import { studioHost } from './host';
+import { isKind, type LibraryKind } from './library-kinds';
+import { sideHistory } from './side-history';
 
 /**
- * A place in the window: Mine (the person's plugins and skills); Featured (the Community's first page: the shelves a
- * maintainer picked, then some of each kind); the Community's plugins, its skills, its things for the library
- * (`assets`, or one kind of them, `kind:<kind>`); its examples (whole projects, made to start from); Publish; the
- * Community's sources; an author.
+ * A place in the window: Mine (what the person bookmarked); Featured (the Community's first page: films, posts, the
+ * people who make them); its films (`examples`: whole projects, made to start from); the stores, of plugins, of skills,
+ * of things for the library (`assets`, or one kind of them, `kind:<kind>`); Publish; the stores' sources; an author.
  */
 export type PluginsLine = 'mine' | 'featured' |
   /* the Library page's own, drawn by the Community's pane: its Tools (plugins, skills, connectors) and its saved packs */
@@ -33,6 +34,19 @@ export const PLUGIN_CATEGORIES = [
   { key: 'editors', title: 'assetDrawer.shelfEditors' },
   { key: 'connectors', title: 'assetDrawer.shelfConnectors' },
 ] as const;
+
+/**
+ * A store: what is got there is worked with, and is used in the Library's own places (its skills, its plugins and
+ * services, its things). So it is come to from there, and its pages stand under it, not under the Community.
+ */
+export const isStore = (line: PluginsLine): boolean => line === 'skills' || line === 'plugins' || line === 'assets' || line.startsWith('kind:');
+/** Where in the Library what a store has is used (lib/library-kinds). */
+export function placeOfStore(line: PluginsLine, sub: string | null | undefined): LibraryKind {
+  if (line === 'skills') return 'skill';
+  if (line === 'plugins') return sub === 'connectors' ? 'connector' : 'plugin';
+  const kind = line.slice('kind:'.length);
+  return isKind(kind) ? kind : 'template';
+}
 
 /** Where it opens: what the Community puts forward. */
 export const FIRST_LINE: PluginsLine = 'featured';
@@ -63,6 +77,16 @@ export function openPlugins(how: { line?: PluginsLine | string; page?: string | 
   set({ open: true, line: how.line ? named(how.line) : how.page ? state.line : FIRST_LINE, page: how.page ?? null, ...(how.query ? { query: how.query } : {}), sub: how.sub ?? null });
 }
 export function closePlugins(): void { set({ ...state, open: false, page: null }); }
+/**
+ * The person's own skills (theirs, the projects', those waiting to be allowed), for the chat's Manage skills and the
+ * notice of a project's skills waiting: the Library's 插件和技能 › 技能 in the desktop app's window (studioHost
+ * .conversations: shell/top-bar draws it); else this window on the same list (in a browser, what the desktop app adds
+ * instead). Not the Community's skills, what there is to add.
+ */
+export function openYourSkills(): void {
+  if (studioHost?.conversations) sideHistory.open({ page: 'library', place: 'tools:skills', at: '' });
+  else openPlugins({ line: 'tools', sub: 'skills' });
+}
 export function showPluginsLine(line: PluginsLine | string, sub: string | null = null): void { set({ ...state, line: named(line), page: null, sub }); }
 export function showPluginsPage(page: string | null): void { set({ ...state, page }); }
 
@@ -73,6 +97,11 @@ export const EXAMPLE_PAGE = 'example:';
  * example films (library/ExamplePage), where it is watched, copied into a new project, or pointed at.
  */
 export function openExample(id: string): void { openPlugins({ line: 'examples', page: `${EXAMPLE_PAGE}${id}` }); }
+
+/** The page of a maker's collection of films: `collection:` and its id (library/FilmCollections CollectionPage). */
+export const COLLECTION_PAGE = 'collection:';
+/** A collection opened (its card, its name beside a film it holds): its page, among the films. */
+export function openCollection(id: string): void { openPlugins({ line: 'examples', page: `${COLLECTION_PAGE}${id}` }); }
 
 /**
  * A film's notes (作品说明, the Community's document naming it) opened on their own: read in the Tutorials place

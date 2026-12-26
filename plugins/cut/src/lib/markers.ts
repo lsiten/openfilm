@@ -6,7 +6,7 @@
  * A film marker is a film second. A clip marker is a second of its clip's file, so it stays on the same moment of the
  * footage when the clip is moved or trimmed; it is shown only while that moment is in the clip.
  */
-import { snapToFrame, type TimelineBlock, type TimelineTrack } from '@openfilm/film/page';
+import { localMsOf, snapToFrame, sourceMsAt, type TimelineBlock, type TimelineTrack } from '@openfilm/film/page';
 
 export const MARKER_COLORS = ['blue', 'green', 'yellow', 'orange', 'red', 'purple'] as const;
 export type MarkerColor = (typeof MARKER_COLORS)[number];
@@ -68,12 +68,11 @@ export function markerId(list: readonly Marker[]): string {
 }
 
 /** A clip as a marker on it needs it: where it is on the film and which part of its file it plays. */
-type ClipPlace = Pick<TimelineBlock, 'clipId' | 'startMs' | 'endMs' | 'inMs' | 'speed' | 'reverse'>;
+type ClipPlace = Pick<TimelineBlock, 'clipId' | 'startMs' | 'endMs' | 'inMs' | 'speed' | 'curve' | 'reverse'>;
 
 /** Where a clip marker is on the film (ms), or null while that moment of the file is not in the clip. */
 export function clipMarkerMs(m: Marker, clip: ClipPlace): number | null {
-  const offset = (m.t * 1000 - (clip.inMs ?? 0)) / (clip.speed ?? 1);
-  const ms = clip.reverse ? clip.endMs - offset : clip.startMs + offset;
+  const ms = clip.startMs + localMsOf(clip, m.t * 1000);
   return ms >= clip.startMs - 0.5 && ms <= clip.endMs + 0.5 ? ms : null;
 }
 
@@ -101,7 +100,7 @@ export function placeMarkers(list: readonly Marker[], tracks: readonly TimelineT
 export function addMarker(list: readonly Marker[], atMs: number, clip?: ClipPlace | null, color: MarkerColor = 'blue'): { list: Marker[]; added: Marker } {
   const ms = snapToFrame(Math.max(0, atMs));
   const t = clip?.clipId
-    ? Math.round((clip.inMs ?? 0) + (clip.reverse ? clip.endMs - ms : ms - clip.startMs) * (clip.speed ?? 1)) / 1000
+    ? Math.round(sourceMsAt(clip, ms - clip.startMs)) / 1000
     : Math.round(ms) / 1000;
   const same = list.find((m) => (m.clip ?? null) === (clip?.clipId ?? null) && Math.abs(m.t - t) < 0.0005);
   if (same) return { list: [...list], added: same };
@@ -127,6 +126,33 @@ export function changeMarker(list: readonly Marker[], id: string, change: { name
 
 export function removeMarker(list: readonly Marker[], id: string): Marker[] {
   return list.filter((m) => m.id !== id);
+}
+
+const sameMarker = (a: Marker, b: Marker) =>
+  a.t === b.t && (a.clip ?? '') === (b.clip ?? '') && (a.name ?? '') === (b.name ?? '') && a.color === b.color;
+
+/**
+ * What a change did (`base` became `list`: markers added, changed, taken away), done to the markers as they are now
+ * (`kept`), so markers another page wrote since `base` stay. The server writes a change the same way (markers.mjs
+ * mergeMarkers); this is how it shows before the server answers.
+ */
+export function mergeMarkers(base: readonly Marker[], list: readonly Marker[], kept: readonly Marker[]): Marker[] {
+  const before = new Map(base.map((m) => [m.id, m]));
+  const now = new Set(list.map((m) => m.id));
+  const out = kept.filter((m) => !before.has(m.id) || now.has(m.id));
+  for (const m of list) {
+    const was = before.get(m.id);
+    if (was && sameMarker(was, m)) continue;
+    const at = out.findIndex((x) => x.id === m.id);
+    if (at < 0) out.push(m);
+    else if (was) out[at] = m;
+    else if (!sameMarker(out[at]!, m)) {
+      let n = out.length + 1;
+      while (out.some((x) => x.id === `m${n}`) || now.has(`m${n}`)) n++;
+      out.push({ ...m, id: `m${n}` });
+    }
+  }
+  return out.slice(0, MARKERS_MAX);
 }
 
 /** The next marker after `nowMs` (`dir` 1), or the one before (-1); null when there is none that way. */

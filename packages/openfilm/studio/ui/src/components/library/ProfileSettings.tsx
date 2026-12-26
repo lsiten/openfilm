@@ -1,7 +1,7 @@
 /**
  * The account's page edited, in one window over it, laid out as the page is: its background at the top (one OpenFilm
  * draws, chosen from all of them in the window's second view), its picture under it (any picture, made square; or none,
- * the first letter of the name); then who it is, as GitHub's profile asks it: its shown name and @name, its words (one
+ * the first letter of the name); then who it is: its shown name and @name, its words (one
  * bio, 160 characters), its pronouns (picked, or written), its organisation and where it is; then its accounts
  * elsewhere: each a row of its platform (微信, 哔哩哔哩… the person's language's first) and one's name, page or id there,
  * up to ten. The picture is saved as soon as it is picked; the rest saved together.
@@ -14,7 +14,7 @@ import { createPortal } from 'react-dom';
 import { ArrowLeft, Camera, GripVertical, Loader2, Paintbrush, Plus, X } from 'lucide-react';
 import { useLanguage, useT } from '@/i18n';
 import { nameTyped, worksApi, type CommunityProfile, type CommunityProfileWords } from '@/lib/community-share';
-import { WEBSITE, linkOf, platformName, platformOf, platformsFor, typedOf, type SocialPlatform } from '@/lib/social-links';
+import { WEBSITE, linkOf, platformIn, platformName, platformOf, platformsFor, typedOf, type SocialPlatform } from '@/lib/social-links';
 import { MenuSelect } from '../MenuSelect';
 import { backgroundOf, type Background } from '@/lib/profile-backgrounds';
 import { PROFILE_LIMITS, profileProblems, refusedField, type ProfileField } from '@/lib/profile-check';
@@ -26,7 +26,7 @@ const FIELD = 'h-9 w-full min-w-0 rounded-[8px] border border-[var(--border)] bg
 const LABEL = 'mb-1.5 block text-[12.5px] font-medium text-[var(--text-muted)]';
 const HEADING = 'mb-3 mt-7 text-[13px] font-semibold text-[var(--text)]';
 const MAX_LINKS = 10;
-/** the pronouns to pick from, in the person's language (GitHub's: none, three, or written) */
+/** the pronouns to pick from, in the person's language (none, three, or written) */
 const pronounChoices = (said: string) => said.split('|').map((x) => x.trim()).filter(Boolean);
 
 /** an account elsewhere being written: its platform and what was typed (a name there, or its page's address) */
@@ -159,9 +159,9 @@ export function ProfileSettings({ profile, onSave, onPicture, onClose, choosing 
   );
 
   return createPortal(
-    <div className="fixed inset-0 z-[80] flex items-center justify-center bg-[rgba(0,0,0,0.5)] p-6" onMouseDown={(e) => { if (e.target === e.currentTarget && !saving) onClose(); }} data-profile-settings="">
+    <div className="fixed inset-0 z-[80] flex items-center justify-center bg-[var(--dialog-shade)] p-6" onMouseDown={(e) => { if (e.target === e.currentTarget && !saving) onClose(); }} data-profile-settings="">
       <div role="dialog" aria-modal="true" aria-label={t(view === 'backgrounds' ? 'communityHome.backgroundTitle' : 'communityHome.settingsTitle')}
-        className="flex max-h-[min(820px,92vh)] w-full max-w-[600px] flex-col overflow-hidden rounded-[16px] border border-[var(--border)] bg-[var(--bg-raised)] shadow-[0_24px_64px_rgba(0,0,0,0.45)]">
+        className="flex max-h-[min(820px,92vh)] w-full max-w-[600px] flex-col overflow-hidden rounded-[16px] border border-[var(--dialog-line)] bg-[var(--dialog-bg)] shadow-[var(--dialog-shadow)]">
         <header className="flex items-center gap-2 border-b border-[var(--border)] px-5 py-3.5">
           {view === 'backgrounds' && !choosing ? (
             <button type="button" onClick={() => setView('form')} aria-label={t('works.back')} className="-ml-1.5 rounded-md p-1 text-[var(--text-muted)] hover:bg-[var(--bg-field)] hover:text-[var(--text)]"><ArrowLeft size={18} aria-hidden /></button>
@@ -256,7 +256,14 @@ export function ProfileSettings({ profile, onSave, onPicture, onClose, choosing 
                         <label className={`${FIELD} flex items-center ${wrong ? 'border-[var(--warn)]' : ''}`}>
                           {prefix ? <span className="shrink-0 select-none whitespace-nowrap text-[var(--text-faint)]">{prefix}</span> : null}
                           <input value={a.typed} ref={(el) => { if (el && newest.current === a.key) { newest.current = null; el.focus(); } }} aria-label={platformName(a.platform, language)}
-                            onChange={(e) => setAccounts((now) => now.map((x) => (x.key === a.key ? { ...x, typed: e.target.value, platform: /^https?:\/\//i.test(e.target.value) && platformOf(e.target.value) !== WEBSITE ? platformOf(e.target.value) : x.platform } : x)))}
+                            onChange={(e) => { const typed = e.target.value; setAccounts((now) => now.map((x) => {
+                              if (x.key !== a.key) return x;
+                              /* an address of another platform pasted (whole, or in a share's words) moves the row to it */
+                              const platform = platformIn(typed) ?? x.platform;
+                              /* what an app's "copy link" gives (抖音's 长按复制此条消息… https://v.douyin.com/…): the link in it */
+                              const shared = /\s/.test(typed.trim()) ? linkOf(platform, typed) : null;
+                              return { ...x, platform, typed: shared ? typedOf(platform, shared) : typed };
+                            })); }}
                             placeholder={placeholder(a.platform)} spellCheck={false} autoCapitalize="off" autoCorrect="off"
                             className="h-full min-w-0 flex-1 bg-transparent outline-none placeholder:text-[var(--text-faint)]" />
                         </label>

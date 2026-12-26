@@ -83,6 +83,18 @@ test('voices: the prompt searches, then language and gender narrow; nothing foun
   assert.match(others.receipt.notes[0], /no voice matched "nobody"/);
 });
 
+test('voices: a recording\'s clone (someone\'s voice on an account that speaks for many) is never listed', async () => {
+  const clone = { voice_id: 'k1', name: 'openfilm-25664c6b6f51b45ed33bc3118297e821', description: 'OpenFilm voice sample, made 2026-12-01T00:00:00.000Z', category: 'cloned' };
+  const ada = { voice_id: 'a', name: 'Ada', labels: { gender: 'female' } };
+  reply = (call) => [200, { voices: call.url.searchParams.get('search') === 'sample' ? [clone] : [clone, ada] }];
+  const all = await elevenlabs.run('voice', {}, ctx());
+  assert.deepEqual(all.receipt.voices.map((v) => v.voiceId), ['a']);
+  /* a prompt that finds only clones has found nothing: the others are shown, as for any prompt that finds none */
+  const sample = await elevenlabs.run('voice', { prompt: 'sample' }, ctx());
+  assert.deepEqual(sample.receipt.voices.map((v) => v.voiceId), ['a']);
+  assert.match(sample.receipt.notes[0], /no voice matched "sample"/);
+});
+
 test('sound effects and music: the length asked, within what the service takes', async () => {
   reply = () => [200, Buffer.alloc(32000)];
   const sfx = await elevenlabs.run('sfx', { out: 'ding', prompt: 'a glass chime', sec: 40 }, ctx());
@@ -132,6 +144,30 @@ test('a refused key says so without the service\'s words; an echoed key is blank
   await assert.rejects(elevenlabs.run('sfx', { out: 'x', prompt: 'y' }, ctx()), (e) => /did not accept your key/.test(e.message) && !e.message.includes(KEY));
   reply = () => [422, { detail: { message: `bad request for ${KEY}` } }];
   await assert.rejects(elevenlabs.run('sfx', { out: 'x', prompt: 'y' }, ctx()), (e) => e.message === 'ElevenLabs answered 422: bad request for •••');
+});
+
+test('voice lookup counts terms as ElevenLabs does, and searched by fewer when it says there are too many', async () => {
+  reply = () => [200, { voices: [{ voice_id: 'abc', name: 'Voice' }] }];
+  await elevenlabs.run('voice', { prompt: 'warm, deep-voiced narrator (calm)' }, ctx());
+  assert.equal(seen.at(-1).url.searchParams.get('search'), 'warm deep voiced narrator calm', 'punctuation parts terms');
+  /* 2026-12-11: thirty words it counted as 45 */
+  const prompt = Array.from({ length: 30 }, (_, i) => 'term' + i).join(' ');
+  reply = (call) => call.url.searchParams.get('search').split(' ').length > 20
+    ? [400, { detail: { message: 'Too many search terms (45). Maximum allowed is 30.' } }] : [200, { voices: [{ voice_id: 'abc', name: 'Voice' }] }];
+  const count = seen.length;
+  const fewer = await elevenlabs.run('voice', { prompt }, ctx());
+  assert.equal(seen.length, count + 2);
+  assert.equal(seen.at(-1).url.searchParams.get('search'), Array.from({ length: 20 }, (_, i) => 'term' + i).join(' '));
+  assert.deepEqual(fewer.receipt.voices.map((v) => v.voiceId), ['abc']);
+  assert.match(JSON.stringify(fewer.receipt), /searched by its first 20 words: ElevenLabs takes 30 search terms at most/);
+  /* too many however few: the voices without a search */
+  reply = (call) => call.url.searchParams.has('search') ? [400, { detail: { message: 'Too many search terms (31). Maximum allowed is 30.' } }] : [200, { voices: [{ voice_id: 'all', name: 'Any' }] }];
+  const none = await elevenlabs.run('voice', { prompt: 'a b c' }, ctx());
+  assert.equal(seen.at(-1).url.searchParams.has('search'), false);
+  assert.deepEqual(none.receipt.voices.map((v) => v.voiceId), ['all']);
+  /* any other refusal is told as it was */
+  reply = () => [400, { detail: { message: 'Bad search.' } }];
+  await assert.rejects(elevenlabs.run('voice', { prompt: 'x' }, ctx()), /ElevenLabs answered 400: Bad search\./);
 });
 
 test('voice lookup stays within the supplier term limit and invalid selection has a correction', async () => {
@@ -188,7 +224,7 @@ test('a voice changed: the part sent as 16 kHz PCM, the voice that comes back as
   assert.equal(call.url.searchParams.get('output_format'), 'pcm_24000');
   assert.equal(call.headers['xi-api-key'], KEY);
   const sent = await form(call);
-  assert.equal(sent.get('model_id'), 'eleven_multilingual_sts_v2');
+  assert.equal(sent.get('model_id'), 'eleven_voice_changer_v2');
   assert.equal(sent.get('file_format'), 'pcm_s16le_16');
   assert.equal((await sent.get('audio').arrayBuffer()).byteLength, 2 * 16000 * 2, 'the samples alone, no header');
   const [file] = result.files;
@@ -199,8 +235,19 @@ test('a voice changed: the part sent as 16 kHz PCM, the voice that comes back as
   /* two seconds at 24 kHz, and 20 ms of silence after: its clip never asks past its end */
   assert.equal(bytes.readUInt32LE(40), (2 * 24000 + 480) * 2);
   assert.equal(result.index[0].dur, 2.02);
-  assert.deepEqual(result.index[0].from, { mode: 'sts', src: 'assets/talk.mp4', from: 12, to: 14, voice: 'voice 1', provider: 'elevenlabs', model: 'eleven_multilingual_sts_v2' });
-  assert.deepEqual(result.receipt, { provider: 'elevenlabs', model: 'eleven_multilingual_sts_v2', src: 'assets/audio/vo/talk-river.wav', dur: 2.02, voice: 'voice 1', of: 'assets/talk.mp4' });
+  assert.deepEqual(result.index[0].from, { mode: 'sts', src: 'assets/talk.mp4', from: 12, to: 14, voice: 'voice 1', provider: 'elevenlabs', model: 'eleven_voice_changer_v2' });
+  assert.deepEqual(result.receipt, { provider: 'elevenlabs', model: 'eleven_voice_changer_v2', src: 'assets/audio/vo/talk-river.wav', dur: 2.02, voice: 'voice 1', of: 'assets/talk.mp4' });
+});
+
+test('a voice changer refusal says why: copyrighted music in its own words, a wrong voice as before', async () => {
+  const files = { 'assets/talk.mp4': speech(2) };
+  reply = () => [400, { detail: { status: 'copyrighted_material_detected', message: 'Copyrighted material detected.' } }];
+  await assert.rejects(elevenlabs.run('sts', { out: 'x', src: 'assets/talk.mp4', voice: 'voice 1' }, ctx(files)),
+    (e) => /^ElevenLabs found copyrighted music in assets\/talk\.mp4 and did not change the voice\./.test(e.message) && e.status === 400);
+  reply = () => [400, { detail: { status: 'invalid_uid', message: 'Invalid voice id.' } }];
+  await assert.rejects(elevenlabs.run('sts', { out: 'x', src: 'assets/talk.mp4', voice: 'voice 1' }, ctx(files)), /ElevenLabs answered 400: Invalid voice id\. Choose an ElevenLabs voice/);
+  reply = () => [404, { detail: { status: 'voice_not_found', message: "A voice with voice_id 'voice 1' was not found." } }];
+  await assert.rejects(elevenlabs.run('sts', { out: 'x', src: 'assets/talk.mp4', voice: 'voice 1' }, ctx(files)), /Choose an ElevenLabs voice/);
 });
 
 test('a recording longer than five minutes goes in pieces cut where it is quiet, each fitted, together as long as it', async () => {

@@ -1,19 +1,19 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { rmSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import {
-  CaptionError, SUBTITLE_STYLE_FILE, captionRoutes, captionText, filmCaptions, readSubtitleStyle, spokenLines,
+  CaptionError, SUBTITLE_STYLE_FILE, captionRoutes, captionText, clipCues, filmCaptions, readSubtitleStyle, spokenLines,
   subtitlesForExport, transcriptOutlasts, translateFilmSubtitles, writeSubtitleStyle,
 } from './captions.mjs';
-import { FILM_SUBTITLE_DEFAULT, filmSubtitleShown, filmSubtitleSrt, filmSubtitleVtt } from './film-subtitle.mjs';
+import { FILM_SUBTITLE_DEFAULT, filmSubtitleFrameHtml, filmSubtitleShown, filmSubtitleSrt, filmSubtitleVtt } from './film-subtitle.mjs';
 import { HttpError, json } from 'openfilm/kernel/server/http';
 import { readTranscript, vttOf } from 'openfilm/kernel/server/transcripts';
 import { subtitlesVtt } from './caption-tracks.mjs';
 import { cuePlain, readVtt } from '../lib/captions.mjs';
-import { filmHtml } from '../lib/film-doc.mjs';
+import { clipSpan, filmHtml, filmSecondOf } from '../lib/film-doc.mjs';
 
 /* "One two three. Four five six.", said in 2.5 s of a 3 s file */
 const TEXT = 'One two three. Four five six.';
@@ -22,7 +22,7 @@ const WORDS = [
   { token: 'Four', startSec: 1.5, endSec: 1.8 }, { token: 'five', startSec: 1.8, endSec: 2.1 }, { token: 'six.', startSec: 2.1, endSec: 2.5 },
 ];
 const noProbe = { duration: async () => undefined };
-/** The transcript `openfilm get tts` writes for TEXT: its lines, timed word by word. */
+/** The transcript `openfilm media get tts` writes for TEXT: its lines, timed word by word. */
 const VTT = vttOf(spokenLines(TEXT, WORDS, 3000));
 
 /** A project folder: film.html from `tracks`, and `files` (path → text). */
@@ -46,6 +46,20 @@ test('editing project subtitles come from all visible timeline tracks', async ()
   assert.deepEqual((await subtitlesForExport(root, { timelineOnly: true })).cues.map((c) => c.text), ['Second track', 'First track']);
   const audio = project([{ clips: [{ src: 'speech.wav', time: [0, 3] }] }], { 'speech.wav': '', 'speech.vtt': VTT });
   assert.deepEqual((await subtitlesForExport(audio, { timelineOnly: true })).cues, []);
+});
+
+test('a declared visible subtitle source must be readable for NLE, while hidden and empty tracks remain valid', async () => {
+  const caption = (src, hidden = false) => ({ clips: [], captions: { src }, hidden });
+  const root = project([caption('empty.vtt'), caption('gone.vtt'), caption('hidden.vtt', true)], {
+    'empty.vtt': 'WEBVTT\n\n', 'gone.vtt': VTT,
+  });
+  const initial = await subtitlesForExport(root, { timelineOnly: true });
+  assert.ok(initial.cues.length);
+  rmSync(join(root, 'gone.vtt'));
+  await assert.rejects(subtitlesForExport(root, { timelineOnly: true }), { detail: { source: 'gone.vtt', track: 2, reason: 'missing' } });
+  assert.deepEqual((await subtitlesForExport(root)).cues, []);
+  writeFileSync(join(root, 'gone.vtt'), 'WEBVTT\n\n');
+  assert.deepEqual((await subtitlesForExport(root, { timelineOnly: true })).cues, []);
 });
 
 test('editing project subtitles accept escaped cue IDs and ignore malformed selectors', async () => {
@@ -145,6 +159,19 @@ test('"um" is printed where it is a word: in Portuguese and German, not in Engli
   assert.equal(captionText('Um ano depois.'), 'ano depois.');
 });
 
+test('"um" is printed in a short Portuguese line as well, not only in a long transcript', async () => {
+  for (const line of ['Tenho um cachorro e um gato.', 'Comprei um presente para minha mãe.', 'Foi um dia incrível.', 'Vou fazer um bolo hoje.', 'Quero um café, por favor.', 'Obrigado por um ano incrível.', 'Vocês querem um café?']) {
+    assert.equal(captionText(line), line);
+  }
+  /* a voice-over of one short line: its transcript is that line */
+  const vtt = 'WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nTenho um cachorro e um gato.\n';
+  const root = project([{ clips: [{ id: 'vo', src: 'assets/vo.mp3' }] }], { 'assets/vo.vtt': vtt });
+  assert.deepEqual((await filmCaptions(root, noProbe)).cues.map((c) => c.text), ['Tenho um cachorro e um gato.']);
+  /* English "um" is still a hesitation */
+  assert.equal(captionText('Um, I went pro.'), 'I went pro.');
+  assert.equal(captionText('Um, so we start at eight.'), 'so we start at eight.');
+});
+
 test('a voice clip says its transcript\'s lines where it sits on the film, each word timed, each line traced to its source', async () => {
   const root = project([{ clips: [{ id: 'vo', src: 'assets/vo.mp3', at: 10 }] }], { 'assets/vo.vtt': VTT });
   const { cues, untranscribed } = await filmCaptions(root, noProbe);
@@ -155,6 +182,40 @@ test('a voice clip says its transcript\'s lines where it sits on the film, each 
   assert.deepEqual(cues[1].words, [{ text: 'Four', startMs: 11500, durMs: 300 }, { text: 'five', startMs: 11800, durMs: 300 }, { text: 'six.', startMs: 12100, durMs: 900 }], 'the last word lasts until its line ends');
   assert.deepEqual([cues[1].src, cues[1].line], ['assets/vo.mp3', 1500]);
   assert.deepEqual(untranscribed, []);
+});
+
+test('a subtitle\'s timed words are the ones it prints: a filler or a false start is neither drawn nor lit', async () => {
+  /* each word said 400 ms after the one before; its words as [film ms, text] */
+  const cuesOf = async (/** @type {string[]} */ said, /** @type {[number, number] | undefined} */ time) => {
+    const stamp = (/** @type {number} */ i) => `00:00:0${Math.floor(i * 0.4)}.${(i * 4) % 10}00`;
+    const line = said.map((w, i) => (i ? `<${stamp(i)}>` : '') + w).join('');
+    const vtt = `WEBVTT\n\n00:00:00.000 --> ${stamp(said.length)}\n${line}\n`;
+    return (await filmCaptions(project([{ clips: [{ id: 'vo', src: 'assets/vo.mp3', ...(time ? { time } : {}) }] }], { 'assets/vo.vtt': vtt }), noProbe)).cues;
+  };
+  const words = async (/** @type {string[]} */ said, /** @type {[number, number] | undefined} */ time) => {
+    const cues = await cuesOf(said, time);
+    return [cues.map((c) => c.text).join(' / '), cues.flatMap((c) => c.words ?? []).map((w) => `${w.startMs} ${w.text}`).join(' | ')];
+  };
+  assert.deepEqual(await words(['So, ', 'uh, ', 'we ', 'start ', 'at ', 'eight.']), ['So, we start at eight.', '0 So, | 800 we | 1200 start | 1600 at | 2000 eight.']);
+  assert.deepEqual(await words(['uh, ', 'yes.']), ['yes.', '400 yes.']);
+  assert.deepEqual(await words(['Play ', 'um ', 'the ', 'album ', 'now.']), ['Play the album now.', '0 Play | 800 the | 1200 album | 1600 now.'], 'not the "um" in album');
+  assert.deepEqual(await words(['I ', 'I- ', 'I\'m ', 'here.']), ['I I\'m here.', '0 I | 800 I\'m | 1200 here.'], 'a false start of the word before it');
+  assert.deepEqual(await words(['a- ', 'a ', 'cat ', 'and ', 'a ', 'dog.']), ['a cat and a dog.', '400 a | 800 cat | 1200 and | 1600 a | 2000 dog.']);
+  assert.deepEqual(await words(['嗯，', '你好,', '世界', '，对', '吧。']), ['你好，世界，对吧', '400 你好， | 800 世界 | 1200 ，对 | 1600 吧'], 'as the subtitle sets its marks');
+  assert.deepEqual(await words(['Two ', '+ ', 'um ', 'two.']), ['Two + / two.', '0 Two | 400 + | 1200 two.'], 'a sign is a word too');
+  assert.deepEqual(await words(['So ', 'we ', 'go, ', 'uh.']), ['So we go, .', '0 So | 400 we | 800 go,'], 'nor is a mark a filler leaves behind lit');
+  /* a trim that begins inside the line: the words are found where they are in the line, not in the part left of it */
+  assert.deepEqual(await words(['So, ', 'uh, ', 'we ', 'start ', 'now.'], [0.8, 2]), ['we start now.', '0 we | 400 start | 800 now.']);
+  assert.deepEqual(await words(['go ', 'now ', 'go ', 'now'], [0.8, 1.6]), ['go now', '0 go | 400 now'], 'what it says twice');
+  /* a burned-in frame with word highlight reads as the plain subtitle does */
+  const cues = await cuesOf(['So, ', 'uh, ', 'we ', 'start ', 'at ', 'eight.']);
+  const frame = (/** @type {number} */ ms, /** @type {import('./film-subtitle.mjs').FilmSubtitleKaraoke | null} */ karaoke) => filmSubtitleFrameHtml(cues, { ...FILM_SUBTITLE_DEFAULT, on: true, karaoke }, { w: 1920, h: 1080 }, ms);
+  const plain = (/** @type {string} */ html) => html.replace(/<[^>]+>/g, '');
+  const lit = (/** @type {string} */ html) => /<span style="color:#ff0000">([^<]*)<\/span>/.exec(html)?.[1];
+  for (const [ms, word] of /** @type {const} */ ([[0, 'So,'], [450, undefined], [850, 'we'], [2100, 'eight.']])) {
+    assert.equal(plain(frame(ms, { mode: 'color', color: '#ff0000' })), plain(frame(ms, null)));
+    assert.equal(lit(frame(ms, { mode: 'color', color: '#ff0000' })), word);
+  }
 });
 
 test('a trim keeps only the words inside it, and speed scales the times', async () => {
@@ -483,4 +544,20 @@ test('a transcript that runs past the end of its file is listed to be made again
   const shorter = await filmCaptions(root, { duration: async () => 1.2 });
   assert.deepEqual(shorter.untranscribed, ['assets/vo.mp3']);
   assert.ok(shorter.cues.length > 0, 'still shown until it is made again');
+});
+
+test('the subtitles of a clip whose speed changes are where its words are heard', () => {
+  const clip = { src: 'a.mp4', at: 4, time: [0, 3], speed: 1.5, speedCurve: [[0, 1], [1.2, 1], [1.8, 4], [3, 4]] };
+  const span = clipSpan(clip, 3);
+  const cues = clipCues(spokenLines(TEXT, WORDS, 3000), { fromMs: 0, startMs: 4000, durMs: span.length * 1000, speed: span.speed, clock: span.clock });
+  assert.ok(cues.length >= 1);
+  const heard = cues.flatMap((c) => c.words ?? []);
+  for (const w of heard) {
+    const said = WORDS.find((x) => x.token.replace(/\W/g, '') === w.text.replace(/\W/g, ''));
+    assert.ok(said, w.text);
+    assert.ok(Math.abs(w.startMs - (4000 + filmSecondOf(span, said.startSec) * 1000)) <= 2, `${w.text}: ${w.startMs}`);
+  }
+  assert.ok(heard.length >= 5);
+  const last = cues.at(-1);
+  assert.ok(last.startMs + last.durMs <= 4000 + span.length * 1000 + 2);
 });

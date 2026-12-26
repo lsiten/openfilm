@@ -23,9 +23,13 @@ const START_WAIT_MS = 30_000;
 const EXPORT_RETRY_MS = 5_000;
 
 /** Credentials cross only the private utility-process channel, never Studio's HTTP API or renderer IPC. */
-function readAccount(child, { fresh = false } = {}) {
+function readAccount(child, { fresh = false, overview = false } = {}) {
   return new Promise((resolve, reject) => {
-    const id = randomUUID();
+    let id;
+    const ask = () => {
+      id = randomUUID();
+      child.postMessage({ type: 'account:read', id, fresh, overview });
+    };
     const finish = (error, account) => {
       clearTimeout(timer);
       child.removeListener('message', receive);
@@ -33,13 +37,15 @@ function readAccount(child, { fresh = false } = {}) {
       if (error) reject(error); else resolve(account);
     };
     const receive = (message) => {
+      // A credential check started before the switch may still be waiting on the network.
+      if (message?.type === 'account:changed') return ask();
       if (message?.type === 'account' && message.id === id) finish(message.error ? new Error(message.error) : null, message.account);
     };
     const exited = () => finish(new Error('Studio stopped while reading the OpenFilm account.'));
     const timer = setTimeout(() => finish(new Error('Studio did not answer about the OpenFilm account.')), 8000);
     child.on('message', receive);
     child.once('exit', exited);
-    child.postMessage({ type: 'account:read', id, fresh });
+    ask();
   });
 }
 
@@ -84,12 +90,12 @@ async function takeOver(home, log) {
 /**
  * `secrets`: Studio's own key and its service keys' vault (studio-secrets.mjs), told to it when it asks, over this
  * private channel only; none: it keeps keys plain, as `npx openfilm` does.
- * @param {{ home: string, port: number, env: Record<string, string>, secrets?: { key: string, vault: string } | null, onOpen: (url: string) => void,
- *           onBrowser: (state: { state: string, message?: string }) => void, onAsk?: AskHandler,
+ * @param {{ home: string, port: number, env: Record<string, string>, secrets?: { key: string, vault: string } | null, repositoryProxy?: { mode: string, url?: string }, ffmpegSetup?: Promise<string | null>, onOpen: (url: string) => void,
+ *           onBrowser: (state: { state: string, message?: string }) => void, onAsk?: AskHandler, onAccountChanged?: () => void, onAccountRemoved?: (id: string | null) => void,
  *           onRelease?: (folder: string) => Promise<void> | void, log: (line: string) => void }} options
- * @returns {Promise<{ origin: string, pagesOrigin: string, key: string, child: Electron.UtilityProcess, readAccount: (options?: { fresh?: boolean }) => Promise<any> }>}
+ * @returns {Promise<{ origin: string, pagesOrigin: string, key: string, child: Electron.UtilityProcess, readAccount: (options?: { fresh?: boolean, overview?: boolean }) => Promise<any> }>}
  */
-function fork({ port, env, secrets = null, onOpen, onBrowser, onAsk, onRelease, log }) {
+function fork({ port, env, secrets = null, repositoryProxy, ffmpegSetup, onOpen, onBrowser, onAccountChanged, onAccountRemoved, onExportActivity, onExportCompleted, onAsk, onRelease, log }) {
   return new Promise((resolve, reject) => {
     const child = utilityProcess.fork(ENTRY, [], {
       serviceName: 'OpenFilm Studio',
@@ -115,9 +121,17 @@ function fork({ port, env, secrets = null, onOpen, onBrowser, onAsk, onRelease, 
         settled = true;
         clearTimeout(timer);
         reject(Object.assign(new Error(message.message), { code: message.code }));
-      } else if (message?.type === 'secrets:read') child.postMessage({ type: 'secrets', ...(secrets ?? {}) });
-      else if (message?.type === 'open') onOpen(message.url);
+      } else if (message?.type === 'secrets:read') {
+        child.postMessage({ type: 'secrets', ...(secrets ?? {}), repositoryProxy, preparingFfmpeg: Boolean(ffmpegSetup) });
+        if (ffmpegSetup) void ffmpegSetup.then((error) => {
+          if (child.pid !== undefined) child.postMessage({ type: 'ffmpeg:setup', error });
+        });
+      } else if (message?.type === 'open') onOpen(message.url);
+      else if (message?.type === 'account:changed') onAccountChanged?.();
+      else if (message?.type === 'account:removed' && /^[a-f0-9]{16}$/.test(message.id)) onAccountRemoved?.(message.id);
       else if (message?.type === 'browser' || message?.type === 'ffmpeg') onBrowser(message);
+      else if (message?.type === 'exports-active') onExportActivity?.(message.active === true);
+      else if (message?.type === 'export-completed' && typeof message.project === 'string') onExportCompleted?.(message.project);
       else if (message?.type === 'ask' || message?.type === 'ask-cancel') onAsk?.(message, (answer) => child.postMessage(answer));
       /* a folder about to be renamed: what the app runs in it stops first (studio-process.mjs release) */
       else if (message?.type === 'release') {
@@ -139,16 +153,16 @@ function fork({ port, env, secrets = null, onOpen, onBrowser, onAsk, onRelease, 
  * with `stream`, each piece first as it comes, `{ type: 'answer-part', id, delta }`.
  * @typedef {{ agent: string, options: Record<string, string | number | boolean> }} WritingModel
  * @typedef {{ mimeType: string, data: string }} WritingImage
- * @typedef {(message: { type: 'ask' | 'ask-cancel', id: string, text?: string, model?: WritingModel, images?: WritingImage[], stream?: boolean }, reply: (answer: Record<string, unknown>) => void) => void} AskHandler
+ * @typedef {(message: { type: 'ask' | 'ask-cancel', id: string, text?: string, model?: WritingModel, images?: WritingImage[], stream?: boolean, light?: boolean }, reply: (answer: Record<string, unknown>) => void) => void} AskHandler
  */
 
 /**
  * Start the window's Studio. `onExit` hears when it stops after it had started (a crash): `restart()` starts it again.
  * `onAsk` answers Studio's questions for the person's agent (studio-process.mjs askAgent). `onRelease` stops what the
  * app runs in a project folder about to be renamed (studio-process.mjs release).
- * @param {{ home: string, port: number, env: Record<string, string>, secrets?: { key: string, vault: string } | null, onOpen: (url: string) => void,
- *           onBrowser: (state: { state: string, message?: string }) => void, onExit: (code: number) => void,
- *           onAsk?: AskHandler, onRelease?: (folder: string) => Promise<void> | void, log: (line: string) => void }} options
+ * @param {{ home: string, port: number, env: Record<string, string>, secrets?: { key: string, vault: string } | null, repositoryProxy?: { mode: string, url?: string }, ffmpegSetup?: Promise<string | null>, onOpen: (url: string) => void,
+ *           onBrowser: (state: { state: string, message?: string }) => void, onExit: (code: number) => void, onAccountChanged?: () => void, onAccountRemoved?: (id: string | null) => void,
+ *           onAsk?: AskHandler, onExportActivity?: (active: boolean) => void, onExportCompleted?: (project: string) => void, onRelease?: (folder: string) => Promise<void> | void, log: (line: string) => void }} options
  */
 export async function startWindowStudio(options) {
   await takeOver(options.home, options.log);
@@ -161,7 +175,12 @@ export async function startWindowStudio(options) {
     studio = await fork({ ...options, port: 0 });
   }
   let quitting = false;
-  studio.child.once('exit', (code) => { if (!quitting) options.onExit(code); });
+  studio.child.once('exit', (code) => {
+    // A crash can interrupt the notification after the account file was replaced.
+    options.onAccountRemoved?.(null);
+    options.onAccountChanged?.();
+    if (!quitting) options.onExit(code);
+  });
   return {
     ...studio,
     /** Stop Studio: it writes its history first. */

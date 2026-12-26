@@ -37,7 +37,7 @@ const ctx = (files = {}, model) => ({
 test('signed video URLs pass through without copying; renewal polls the existing job and never sends the key to storage', async () => {
   seen.length = 0;
   reply = clip(1,{status:'completed',urls:['https://storage.vendor.example/signed.mp4'],unsigned_urls:['https://untrusted.example/protected'],duration:5});
-  const context = {...ctx({},'bytedance/seedance-2.5'),handOff:true};
+  const context = {...ctx({},'bytedance/seedance-2.6'),handOff:true};
   const made = await openrouter.run('video',{prompt:'a drifting cloud',out:'cloud',duration:5},context);
   assert.equal(made.files[0].url,'https://storage.vendor.example/signed.mp4');
   assert.equal(made.files[0].bytes,undefined);
@@ -52,7 +52,7 @@ test('signed video URLs pass through without copying; renewal polls the existing
 test('protected video content stays server-side and streams to the relay when no public signed URL exists', async () => {
   seen.length=0;reply=clip(1);
   let staged=0;
-  const result=await openrouter.run('video',{prompt:'a cloud',out:'cloud',duration:5},{...ctx({},'bytedance/seedance-2.5'),handOff:true,
+  const result=await openrouter.run('video',{prompt:'a cloud',out:'cloud',duration:5},{...ctx({},'bytedance/seedance-2.6'),handOff:true,
     keep:async(path,response)=>{let size=0;for await(const chunk of response.body)size+=chunk.length;staged++;return {path,url:'https://relay.example/cloud.mp4',bytes:size,type:'video/mp4'};}});
   assert.equal(staged,1);assert.equal(result.files[0].url,'https://relay.example/cloud.mp4');
   const protectedGet=seen.find(call=>call.url.pathname.endsWith('/content'));
@@ -82,6 +82,28 @@ function clip(ready = 2, end = { status: 'completed', unsigned_urls: () => [`${b
     return [404, {}];
   };
 }
+
+test('OpenRouter requests carry app attribution alongside the key', async () => {
+  seen.length = 0;
+  reply = () => [200, { data: [{ b64_json: png(1024, 1024).toString('base64') }] }];
+  await openrouter.run('image', { prompt: 'a lighthouse', out: 'lighthouse' }, ctx());
+
+  reply = clip(2, { status: 'completed', urls: ['https://storage.vendor.example/signed.mp4'], unsigned_urls: () => [`${base}/api/v1/videos/v1/content?index=0`] });
+  const context = ctx({}, 'bytedance/seedance-2.6');
+  const made = await openrouter.run('video', { prompt: 'a lighthouse', out: 'lighthouse', duration: 5 }, context);
+  await renewResult(made.receipt, context);
+
+  assert.deepEqual(seen.map((c) => [c.method, c.url.pathname]), [
+    ['POST', '/api/v1/images'], ['POST', '/api/v1/videos'],
+    ['GET', '/api/v1/videos/v1'], ['GET', '/api/v1/videos/v1'],
+    ['GET', '/api/v1/videos/v1/content'], ['GET', '/api/v1/videos/v1'],
+  ]);
+  for (const c of seen) {
+    assert.equal(c.headers.authorization, `Bearer ${KEY}`);
+    assert.equal(c.headers['http-referer'], 'https://openfilm.dev');
+    assert.equal(c.headers['x-title'], 'OpenFilm');
+  }
+});
 
 test('a picture: the model, the prompt and the shape, with the key; landed as it came, with what it cost', async () => {
   seen.length = 0;
@@ -159,9 +181,9 @@ test('each model\'s lengths and shapes: Gemini Omni makes 3 to 15 s, 10 between 
   assert.match(refs.receipt.notes.join(' '), /takes 6 reference pictures/);
   await assert.rejects(openrouter.run('video', { prompt: 'rain', voice: 'assets/audio/v.wav', out: 'rain' }, ctx({}, 'google/gemini-omni-1.2-flash')), /Gemini Omni here takes no voice/);
   seen.length = 0;
-  const kling = await openrouter.run('video', { prompt: 'rain', 'input-reference': ['assets/image/a.png'], out: 'rain' }, ctx({ 'assets/image/a.png': new Uint8Array([1]) }, 'kwaivgi/kling-v3.0-pro'));
+  const hailuo = await openrouter.run('video', { prompt: 'rain', 'input-reference': ['assets/image/a.png'], out: 'rain' }, ctx({ 'assets/image/a.png': new Uint8Array([1]) }, 'minimax/hailuo-3-max'));
   assert.equal(JSON.parse(seen[0].body).input_references, undefined);
-  assert.match(kling.receipt.notes.join(' '), /no reference pictures/);
+  assert.match(hailuo.receipt.notes.join(' '), /no reference pictures/);
   seen.length = 0;
   await openrouter.run('video', { prompt: 'rain', 'input-reference': ['assets/image/a.png'], out: 'rain' }, ctx({ 'assets/image/a.png': new Uint8Array([1]) }, 'bytedance/seedance-2.0'));
   assert.equal(JSON.parse(seen[0].body).input_references.length, 1);
@@ -174,6 +196,11 @@ test('each model\'s lengths and shapes: Gemini Omni makes 3 to 15 s, 10 between 
   const max = await openrouter.run('video', { prompt: 'rain', resolution: '720p', out: 'rain' }, ctx({}, 'minimax/hailuo-3-max'));
   assert.equal(JSON.parse(seen[0].body).resolution, '768p');
   assert.match(max.receipt.notes.join(' '), /makes 480p, 768p: 768p/);
+  /* Seedance 2.6 makes no 480p */
+  seen.length = 0;
+  const seedance = await openrouter.run('video', { prompt: 'rain', resolution: '480p', out: 'rain' }, ctx({}, 'bytedance/seedance-2.6'));
+  assert.deepEqual([JSON.parse(seen[0].body).model, JSON.parse(seen[0].body).resolution], ['bytedance/seedance-2.6', '720p']);
+  assert.match(seedance.receipt.notes.join(' '), /makes 720p, 1080p: 720p/);
   /* Hailuo 3 Max makes its sound unasked, at 768p: none is asked for */
   seen.length = 0;
   await openrouter.run('video', { prompt: 'rain', out: 'rain' }, ctx({}, 'minimax/hailuo-3-max'));
@@ -254,14 +281,14 @@ test('HeyGen sends video, picture and audio references together and keeps the te
   assert.equal(seen.length, 0);
 });
 
-test('Wan 3.0, Wan 3.0 Prime and H3 submit each connected video, image and audio reference', async () => {
+test('Wan 3.0, HappyWan and H3 submit each connected video, image and audio reference', async () => {
   const videos = ['assets/a.mp4', 'assets/b.mp4'];
   const picture = 'assets/character.jpg';
   const audio = 'assets/voice.wav';
   const files = Object.fromEntries([...videos, picture, audio].map((path) => [path, Uint8Array.of(1, 2, 3)]));
   const args = { out: 'scene', prompt: 'Use the character and match the two clips', video: videos, 'input-reference': [picture], voice: audio };
   reply = clip(1);
-  for (const model of ['alibaba/wan-3.0', 'alibaba/wan-3.0-prime', 'minimax/hailuo-3']) {
+  for (const model of ['alibaba/wan-3.0', 'alibaba/happywan', 'minimax/hailuo-3']) {
     seen.length = 0;
     const runCtx = { ...ctx(files, model), root: '', link: async (path) => `https://relay.example/${path}` };
     assert.ok(videoModelSpec(model, true).clip >= videos.length);
@@ -275,6 +302,85 @@ test('Wan 3.0, Wan 3.0 Prime and H3 submit each connected video, image and audio
       { type: 'audio_url', audio_url: { url: `https://relay.example/${audio}` } },
     ]);
   }
+});
+
+test('HappyWan makes 2 to 45 s, 21:9 too, between a first and a last frame, from up to 50 pictures, 10 clips and 10 recordings', async () => {
+  const model = 'alibaba/happywan';
+  assert.deepEqual(videoModelSpec(model, true), {
+    ratios: ['21:9', '16:9', '4:3', '1:1', '3:4', '9:16'], seconds: [2, 45], refs: 50, frames: true, voice: 10, clip: 10,
+    sizes: ['480p', '720p', '1080p'], defaultResolution: '720p',
+  });
+  const frame = new Uint8Array([1, 2, 3]);
+  reply = clip(1);
+  seen.length = 0;
+  await openrouter.run('video', { prompt: 'a long walk', 'first-frame': 'assets/a.png', 'last-frame': 'assets/b.png', duration: 60, 'aspect-ratio': '21:9', out: 'walk' },
+    ctx({ 'assets/a.png': frame, 'assets/b.png': frame }, model));
+  const body = JSON.parse(seen[0].body);
+  assert.deepEqual([body.model, body.duration, body.aspect_ratio, body.resolution], [model, 45, '21:9', '720p']);
+  assert.deepEqual(body.frame_images.map((f) => f.frame_type), ['first_frame', 'last_frame']);
+  assert.equal(openrouter.models.video.some((m) => m.id === 'alibaba/wan-3.0-prime'), false);
+  /* reference clips: 45 s of them in all */
+  const movie = (/** @type {number} */ seconds) => {
+    const bytes = Buffer.alloc(36);
+    bytes.writeUInt32BE(36, 0);
+    bytes.write('moov', 4);
+    bytes.writeUInt32BE(28, 8);
+    bytes.write('mvhd', 12);
+    bytes.writeUInt32BE(1000, 28);
+    bytes.writeUInt32BE(seconds * 1000, 32);
+    return bytes;
+  };
+  const clips = { 'assets/a.mp4': movie(30), 'assets/b.mp4': movie(15), 'assets/c.mp4': movie(16) };
+  const runCtx = { ...ctx(clips, model), root: '', link: async (/** @type {string} */ path) => `https://relay.example/${path}` };
+  seen.length = 0;
+  await openrouter.run('video', { prompt: 'follow them', video: ['assets/a.mp4', 'assets/b.mp4'], out: 'walk' }, runCtx);
+  assert.equal(JSON.parse(seen[0].body).input_references.length, 2);
+  seen.length = 0;
+  await assert.rejects(openrouter.run('video', { prompt: 'follow them', video: ['assets/a.mp4', 'assets/c.mp4'], out: 'walk' }, runCtx), /up to 45 s of reference video in total/);
+  assert.equal(seen.length, 0);
+});
+
+test('Muse Video 2 makes 4 to 30 s at 720p with its own sound, from up to 20 pictures, 5 clips and 5 recordings; a first frame is one of its pictures', async () => {
+  const model = 'meta/muse-video-2';
+  assert.deepEqual(videoModelSpec(model, true), {
+    ratios: ['16:9', '9:16', '4:3', '3:4', '1:1', '21:9'], seconds: [4, 30], refs: 20, frames: false, voice: 5, clip: 5,
+    sizes: ['720p'], defaultResolution: '720p',
+  });
+  /* with your own key, no clip or recording: OpenRouter takes them from a web address only */
+  assert.deepEqual([videoModelSpec(model).clip, videoModelSpec(model).voice], [undefined, undefined]);
+  const picture = new Uint8Array([1, 2, 3]);
+  reply = clip(1);
+  seen.length = 0;
+  const made = await openrouter.run('video', { prompt: 'a lighthouse at dusk', 'first-frame': 'assets/a.png', 'last-frame': 'assets/b.png', 'input-reference': ['assets/c.png'],
+    duration: 60, 'aspect-ratio': '21:9', resolution: '1080p', out: 'dusk' }, ctx({ 'assets/a.png': picture, 'assets/b.png': picture, 'assets/c.png': picture }, model));
+  const body = JSON.parse(seen[0].body);
+  assert.deepEqual([body.model, body.duration, body.aspect_ratio, body.resolution], [model, 30, '21:9', '720p']);
+  assert.equal(body.frame_images, undefined, 'it takes no frames');
+  assert.equal(body.generate_audio, undefined, 'it always makes sound, and takes no switch for it');
+  assert.equal(body.input_references.length, 2, 'the first frame, then the reference picture');
+  assert.match(made.receipt.notes.join(' '), /--first-frame: Muse Video 2 takes no frames: it was given as a reference picture/);
+  assert.match(made.receipt.notes.join(' '), /--last-frame: Muse Video 2 takes no frames: it was left out/);
+  assert.equal(made.index[0].hasAudio, true);
+  /* reference clips: each 4 s at least, 30 s in all, sent with its pictures and recordings */
+  const movie = (/** @type {number} */ seconds) => {
+    const bytes = Buffer.alloc(36);
+    bytes.writeUInt32BE(36, 0);
+    bytes.write('moov', 4);
+    bytes.writeUInt32BE(28, 8);
+    bytes.write('mvhd', 12);
+    bytes.writeUInt32BE(1000, 28);
+    bytes.writeUInt32BE(seconds * 1000, 32);
+    return bytes;
+  };
+  const files = { 'assets/a.mp4': movie(20), 'assets/b.mp4': movie(10), 'assets/c.mp4': movie(3), 'assets/d.mp4': movie(11), 'assets/c.png': picture, 'assets/voice.wav': picture };
+  const runCtx = { ...ctx(files, model), root: '', link: async (/** @type {string} */ path) => `https://relay.example/${path}` };
+  seen.length = 0;
+  await openrouter.run('video', { prompt: 'restyle @Video1 as @Image1, in the voice of @Audio1', video: ['assets/a.mp4', 'assets/b.mp4'], 'input-reference': ['assets/c.png'], voice: 'assets/voice.wav', out: 'restyled' }, runCtx);
+  assert.deepEqual(JSON.parse(seen[0].body).input_references.map((/** @type {any} */ r) => r.type), ['video_url', 'video_url', 'image_url', 'audio_url']);
+  seen.length = 0;
+  await assert.rejects(openrouter.run('video', { prompt: 'p', video: ['assets/c.mp4'], out: 'x' }, runCtx), /reference clips of 4 to 30 s, and assets\/c\.mp4 is 3 s/);
+  await assert.rejects(openrouter.run('video', { prompt: 'p', video: ['assets/a.mp4', 'assets/d.mp4'], out: 'x' }, runCtx), /up to 30 s of reference video in total/);
+  assert.equal(seen.length, 0);
 });
 
 test('HeyGen relays oversized JPEGs in mixed references and in the first-frame mode', async () => {
@@ -324,8 +430,8 @@ test('a person speaks the words of the prompt with the clip\'s own sound: --voic
   await assert.rejects(openrouter.run('video', { prompt: 'p', voice: 'assets/audio/vo/voice.wav', out: 'x' }, withLink), /needs a reference image or video/);
   await assert.rejects(openrouter.run('video', { prompt: 'p', 'first-frame': 'assets/image/host.png', voice: 'assets/audio/vo/voice.wav', out: 'x' }, ctx(files)), /--voice: Seedance at OpenRouter takes a recording only from a web address.*can't be done here.*pull request/);
   assert.equal(seen.length, 0);
-  await assert.rejects(openrouter.run('video', { prompt: 'p', voice: 'assets/audio/vo/voice.wav', out: 'x' }, ctx(files, 'kwaivgi/kling-v3.0-pro')), /Seedance takes one/);
-  await assert.rejects(openrouter.run('video', { prompt: 'p', audio: 'assets/audio/vo/voice.wav', out: 'x' }, ctx(files)), /fal's \(OmniHuman, Kling Avatar\)/);
+  await assert.rejects(openrouter.run('video', { prompt: 'p', voice: 'assets/audio/vo/voice.wav', out: 'x' }, ctx(files, 'minimax/hailuo-3-max')), /Seedance takes one/);
+  await assert.rejects(openrouter.run('video', { prompt: 'p', audio: 'assets/audio/vo/voice.wav', out: 'x' }, ctx(files)), /fal's \(OmniHuman, Kling Avatar\), with your own fal key/);
 });
 
 test('a clip edited or continued (Gemini Omni): sent as a video reference with its own length, unless one is asked; the made length as the file says', async () => {
@@ -352,7 +458,7 @@ test('a clip edited or continued (Gemini Omni): sent as a video reference with i
   seen.length = 0;
   await openrouter.run('video', { prompt: 'continue the scene', video: 'assets/video/take.mp4', duration: 6, out: 'more' }, { ...ctx(files, 'google/gemini-omni-1.2-flash'), root });
   assert.equal(JSON.parse(seen[0].body).duration, 6);
-  await assert.rejects(openrouter.run('video', { prompt: 'p', video: 'assets/video/take.mp4', out: 'x' }, { ...ctx(files, 'kwaivgi/kling-v3.0-pro'), root }), /--video: Kling here makes clips from a prompt and pictures\. Gemini Omni edits or continues a clip.*Seedance takes one as a reference/);
+  await assert.rejects(openrouter.run('video', { prompt: 'p', video: 'assets/video/take.mp4', out: 'x' }, { ...ctx(files, 'minimax/hailuo-3-max'), root }), /--video: Hailuo here makes clips from a prompt and pictures\. Gemini Omni edits or continues a clip.*Seedance takes one as a reference/);
   /* Seedance takes a reference clip from a web address only: the run's own temporary one, or none with your own key */
   await assert.rejects(openrouter.run('video', { prompt: 'p', video: 'assets/video/take.mp4', out: 'x' }, { ...ctx(files, 'bytedance/seedance-2.0'), root }), /--video: Seedance at OpenRouter takes a clip only from a web address/);
   seen.length = 0;
@@ -382,7 +488,7 @@ test('an accepted supplier job survives a restart and is recovered using GET req
   reply=clip(1,{status:'completed',urls:['https://storage.vendor.example/original.mp4'],duration:5});
   const checkpoint={id:'v1',status:'queued',polling_url:`${base}/api/v1/videos/v1`};
   let saved;
-  const result=await openrouter.run('video',{prompt:'a cloud',out:'original',duration:5},{...ctx({},'bytedance/seedance-2.5'),handOff:true,resume:checkpoint,checkpoint:async job=>{saved=job;}});
+  const result=await openrouter.run('video',{prompt:'a cloud',out:'original',duration:5},{...ctx({},'bytedance/seedance-2.6'),handOff:true,resume:checkpoint,checkpoint:async job=>{saved=job;}});
   assert.equal(saved.id,'v1');assert.equal(result.receipt.taskId,'v1');
   assert.ok(seen.length>0);assert.ok(seen.every(call=>call.method==='GET'));
 });

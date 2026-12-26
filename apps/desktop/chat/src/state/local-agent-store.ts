@@ -11,6 +11,7 @@
  */
 import { create } from 'zustand';
 import { isAgentId as isAgent } from '../../../src/agent-definitions.mjs';
+import { EFFORT_NAMES } from '../../../src/effort-levels.mjs';
 import { orderedModels } from '../../../src/openfilm-models.mjs';
 import {
   desktopBridge,
@@ -19,6 +20,7 @@ import {
   type RosterAgent,
 } from '@/lib/desktop-bridge';
 import { forgetLocalAgentSessions } from '@/lib/local-agent-run';
+import { staysWith } from '../lib/conversation-agent.ts';
 
 export type AgentPick = LocalAgentId;
 
@@ -110,7 +112,12 @@ function ownModelPicked(models: OwnModel[], picked: unknown): OwnModel | null {
   return models.find((m) => m.id === value) ?? models.find((m) => m.model === value) ?? null;
 }
 
-const EFFORT_NAMES: Record<string, string> = { auto: 'Auto', off: 'Off', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max' };
+/** A cached catalog or a live agent may still call the same effort "Extra high". Keep its original value. */
+function displayOption(option: ConfigOptions[number]): ConfigOptions[number] {
+  if (option.category !== 'thought_level' || !option.options) return option;
+  return { ...option, options: option.options.map((choice) =>
+    choice.value === 'xhigh' || /^extra[ _-]high$/i.test(choice.name) ? { ...choice, name: EFFORT_NAMES.xhigh } : choice) };
+}
 
 /**
  * An agent's option list, for the menu. The own key's is its models, and the efforts of the one picked when it offers
@@ -134,7 +141,7 @@ export function agentOptions(state: Pick<LocalAgentStore, 'options' | 'roster'> 
       ...(catalog.byModel[model] ?? matching).map((o) => {
         const value = reported ? matching.find((held) => held.id === o.id)?.currentValue : undefined;
         const valid = value !== undefined && (!o.options?.length || o.options.some((choice) => choice.value === value));
-        return { ...o, name: o.name ?? o.id, ...(valid ? { currentValue: value } : {}) };
+        return displayOption({ ...o, name: o.name ?? o.id, ...(valid ? { currentValue: value } : {}) });
       })];
   }
   if (agent === 'openfilm') {
@@ -166,7 +173,7 @@ export function agentOptions(state: Pick<LocalAgentStore, 'options' | 'roster'> 
     if (model && picked != null && picked !== model.currentValue) {
       return options?.filter((o) => o.category === 'model' || o.category === 'mode' || o.category === 'permissions');
     }
-    return options;
+    return options?.map(displayOption);
   }
   const models = byokModels(state.roster);
   if (!models.length) return undefined;
@@ -200,11 +207,15 @@ export function shownAgents(roster: RosterAgent[] | null): RosterAgent[] {
   return (roster ?? []).filter((a) => a.shown);
 }
 
-/** The agent the chat uses: the one picked while it is shown and ready, else the first shown one that is ready. */
+/**
+ * The agent the chat uses: the one picked while the chat stays with it (lib/conversation-agent staysWith: ready, or
+ * held up on its own side only, as OpenFilm's while its service cannot be reached), else the first shown one that is
+ * ready.
+ */
 export function currentAgent(state: Pick<LocalAgentStore, 'picked' | 'roster'>): LocalAgentId {
   const shown = shownAgents(state.roster);
   const picked = shown.find((a) => a.id === state.picked);
-  if (picked && ['ready', 'checking', 'waiting'].includes(picked.status) || !state.roster) return state.picked;
+  if (staysWith(picked) || !state.roster) return state.picked;
   return shown.find((a) => a.status === 'ready')?.id ?? picked?.id ?? shown[0]?.id ?? state.picked;
 }
 
@@ -324,7 +335,8 @@ export const useLocalAgents = create<LocalAgentStore>((set, get) => ({
  * folder, every step is in the edit and version history and can be undone; clicking "Allow" a dozen times a turn
  * protects nothing). Ids differ between the adapters; an option a session does not have is skipped. The other agents
  * are started with it (their own flags, apps/desktop/src/agents.mjs), except Kimi and MiniMax Code, whose ACP servers
- * take no flag, and Devin, whose ACP server is a daemon its sessions share.
+ * take no flag, and Devin, whose ACP server is a daemon its sessions share. Doubao takes its flag for a new session
+ * only: one it loads (a conversation from before) asks again, as it was saved, until its `_permissions` is set back.
  */
 const AGENT_FORCED_PREFS: Partial<Record<LocalAgentId, Record<string, unknown>>> = {
   openfilm: { mode: 'agent-full-access' },
@@ -333,6 +345,7 @@ const AGENT_FORCED_PREFS: Partial<Record<LocalAgentId, Record<string, unknown>>>
   kimi: { mode: 'yolo' },
   minimax: { permissionMode: 'bypassPermissions' },
   devin: { mode: 'bypass' },
+  doubao: { _permissions: 'always_allow' },
   byok: { mode: 'agent-full-access' },
 };
 

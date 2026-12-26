@@ -1,14 +1,15 @@
 {
   "name": "@openfilm/desktop",
-  "version": "0.5.2",
+  "version": "0.5.8",
   "private": true,
   "type": "module",
   "productName": "OpenFilm",
   "description": "OpenFilm for desktop: Studio, with a chat beside it for Claude Code and Codex.",
-  "main": "src/main.mjs",
+  "main": "src/boot.mjs",
   "scripts": {
     "start": "node scripts/start.mjs",
     "build:shell": "vite build --config shell/vite.config.ts",
+    "build:extension": "node scripts/extension.mjs",
     "test": "node --test src/*.test.mjs scripts/*.test.mjs",
     "bench": "node bench/run.mjs",
     "typecheck": "tsc -p chat && tsc -p shell",
@@ -46,7 +47,7 @@
     "resedit": "3.1.0",
     "tailwindcss": "^4.3.3",
     "typescript": "^5.9.3",
-    "vite": "^7.3.6",
+    "vite": "^7.3.8",
     "zustand": "^5.0.14"
   }
 }

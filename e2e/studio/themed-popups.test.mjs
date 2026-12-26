@@ -35,6 +35,16 @@ async function menuAppearance(page, theme) {
   return view;
 }
 
+/* The system's own lists and pickers (a <select>'s list, <input type="color">, a <datalist>) are drawn by Windows as
+   it likes: light in a dark Studio, in the field's light words, unreadable (River, 2026-12-09, the new tab's startup
+   editor). Every one is Studio's own (MenuSelect, ColorSwatch, a menu), so none is left in what ships. */
+test('no popup in what ships is drawn by the system', () => {
+  const where = ['packages/openfilm/studio/ui/src', 'apps/desktop/chat/src', 'apps/desktop/shell', 'plugins'];
+  const found = spawnSync('git', ['grep', '-nE', String.raw`<(select|datalist)([[:space:]>/]|$)|type=["']color["']|createElement\(["'](select|datalist)["']\)`, '--', ...where,
+    ':!*.test.*', ':!**/test/**', ':!**/vendor/**', ':!**/dist/**', ':!*.md'], { cwd: new URL('../..', import.meta.url), encoding: 'utf8' });
+  assert.equal(found.stdout.trim(), '', 'use MenuSelect, ColorSwatch or a menu of .of-menu lines instead');
+});
+
 test('Studio popups use the same themed controls on Windows and Mac browser profiles', { timeout: 120_000 }, async t => {
   const scratch = await mkdtemp(join(tmpdir(), 'of-themed-popups-'));
   const names = ['HOME', 'SHARED_HOME', 'LIBRARY', 'SAVED', 'EXPORTS'];
@@ -61,7 +71,8 @@ test('Studio popups use the same themed controls on Windows and Mac browser prof
         Object.defineProperty(navigator, 'platform', { get: () => platform });
         localStorage.setItem('openfilm.language', 'en');
         localStorage.setItem('openfilm.theme', theme);
-        window.openfilmHost = { version: 1, refer: () => {}, panel: { label: 'Chat', open: true, width: 480, assets: { open: true, bottom: 0 }, setOpen: () => {}, setAssetsOpen: () => {}, onChange: () => {} } };
+        /* the drawer beside the work, as a browser has it (in the app's chat column it is the Library itself: film-library.test.mjs) */
+        localStorage.setItem('openfilm.workspace.page.v1', JSON.stringify({ assets: true, chat: true, libraryDock: 'chat', chatSide: 'left', assetsWidth: 320, libraryHeight: 280, chatWidth: 420 }));
       }, { platform, theme });
       await page.route('**/api/library', route => route.fulfill({ json: { version: 1, groups: {}, items: [] } }));
       await page.route('**/api/library/voices', route => route.fulfill({ json: { version: 1, providers: [{ id: 'elevenlabs', name: 'ElevenLabs', models: [] }], voices: languages.map(language => ({ provider: 'elevenlabs', id: language, name: `Voice ${language}`, gender: 'f', language, tags: [], sample: null })) } }));
@@ -149,16 +160,17 @@ test('Studio popups use the same themed controls on Windows and Mac browser prof
       const page = await newPage('Win32', 'dark', videoProject.id);
       try {
         await page.locator('[data-block-kind="video"]').first().click({ position: { x: 20, y: 10 } });
-        await page.getByRole('tab', { name: 'Effects', exact: true }).click();
-        const swatch = page.getByRole('button', { name: 'Background color', exact: true });
+        await page.getByRole('tab', { name: 'Picture', exact: true }).click();
+        await page.getByRole('tab', { name: 'Cutout', exact: true }).click();
+        const swatch = page.getByRole('button', { name: 'Key color', exact: true });
         await swatch.click();
         const picker = page.locator('[data-color-picker]');
         await picker.waitFor();
         const bounds = await picker.boundingBox();
         assert.ok(bounds.x >= 12 && bounds.x + bounds.width <= 1488 && bounds.y >= 12 && bounds.y + bounds.height <= 938);
         assert.equal(await page.locator('input[type="color"]').count(), 0);
-        assert.equal(await picker.getByRole('textbox', { name: 'Background color opacity', exact: true }).count(), 0);
-        await picker.getByRole('textbox', { name: 'Background color hex', exact: true }).fill('00AAFF');
+        assert.equal(await picker.getByRole('textbox', { name: 'Key color opacity', exact: true }).count(), 0);
+        await picker.getByRole('textbox', { name: 'Key color hex', exact: true }).fill('00AAFF');
         await page.keyboard.press('Enter');
         await page.waitForFunction(async id => /00aaff/i.test(await (await fetch(`/api/projects/${id}`)).text()), videoProject.id);
         if (process.env.OPENFILM_TEST_ARTIFACTS) await page.screenshot({ path: join(process.env.OPENFILM_TEST_ARTIFACTS, 'color-picker-windows.png') });

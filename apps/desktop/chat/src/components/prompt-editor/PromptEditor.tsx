@@ -34,6 +34,7 @@ import {
   PromptReferenceNode,
 } from './PromptReferenceNode';
 import { MentionMenuPlugin, type MentionMenuConfig } from './MentionMenuPlugin';
+import { matchMentionTrigger } from './mention-menu';
 import { $edgeCharacter, MovePillsPlugin, placeAtPoint } from './MovePillsPlugin';
 import { spacesAroundPill } from './pill-spacing';
 import type { PromptPillCard } from './PromptPill';
@@ -106,6 +107,8 @@ export interface PromptEditorProps {
   showsDropCaret?: (data: DataTransfer) => boolean;
   removeLabel: string;
   placeholder: string;
+  /** The home composer reserves room for two lines even with an empty draft. */
+  multilinePlaceholder?: boolean;
   ariaLabel?: string;
   minHeight: number;
   maxHeight: number;
@@ -143,6 +146,7 @@ export const PromptEditor = React.forwardRef<PromptEditorHandle, PromptEditorPro
       showsDropCaret,
       removeLabel,
       placeholder,
+      multilinePlaceholder,
       ariaLabel,
       minHeight,
       maxHeight,
@@ -203,10 +207,8 @@ export const PromptEditor = React.forwardRef<PromptEditorHandle, PromptEditorPro
                   className={`w-full whitespace-pre-wrap break-words outline-none ${contentClassName}`}
                   style={{ minHeight }}
                   placeholder={
-                    /* One line, truncated. The placeholder is absolutely positioned and cannot
-                       grow the box, so a wrapped second line would be clipped and add a scrollbar. */
                     <div
-                      className={`pointer-events-none absolute left-0 top-0 w-full select-none truncate text-[var(--text-faint)] ${contentClassName}`}
+                      className={`pointer-events-none absolute left-0 top-0 w-full select-none ${multilinePlaceholder ? 'line-clamp-2 whitespace-normal' : 'truncate'} text-[var(--text-faint)] ${contentClassName}`}
                     >
                       {placeholder}
                     </div>
@@ -483,8 +485,12 @@ const HandlePlugin = React.forwardRef<
       insertText: (text) => {
         editor.update(() => {
           const selection = $getSelection();
-          if (!$isRangeSelection(selection)) $getRoot().selectEnd();
-          $insertNodes([$createTextNode(text)]);
+          const range = $isRangeSelection(selection) ? selection : $getRoot().selectEnd();
+          // A deliberate menu pick after a word must not be read as an email address or path.
+          const start = range.isBackward() ? range.focus : range.anchor;
+          const left = start.type === 'text' && start.offset ? start.getNode().getTextContent()[start.offset - 1] : '';
+          const separate = (text === '@' || text === '/') && left && !matchMentionTrigger(left + text, [text]);
+          $insertNodes([$createTextNode(separate ? ` ${text}` : text)]);
         });
         editor.focus();
       },

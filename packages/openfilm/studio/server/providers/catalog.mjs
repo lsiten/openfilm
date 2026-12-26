@@ -1,7 +1,7 @@
 // @ts-check
 /**
  * The models a person picks from: one entry per model, whoever runs it, with the ways it can be run (Settings → Services,
- * the model tag on every place that makes media, and `openfilm get` alike).
+ * the model tag on every place that makes media, and `openfilm media get` alike).
  *
  * A model is named by its key, `<maker>/<its id at the maker>`: `elevenlabs/eleven_v4`, `fal/fal-ai/flux-2-pro`,
  * `local/whisper-small`. OpenFilm's service names the models it runs the same way (`openrouter/bytedance/seedance-2.0`),
@@ -15,7 +15,7 @@
  * What each kind of media is made with (`defaultOf`): the model the person chose (Settings, or "Set as default"), run
  * the first ready way unless they chose the way too (`pin`); else OpenFilm's recommended model for it (the first its
  * service lists), else the first model that can run. A chosen model that cannot run now stays chosen: it is shown as
- * such, never swapped for another model.
+ * such, never swapped for another model. So is a service that no longer makes the kind.
  *
  *   catalogOf(providers, settings, 'video')   → [{ key, name, maker, ways: [{ via, model, pays, ready }], recommended? }]
  *   defaultOf(providers, settings, 'video')   → { key, via, model, chosen } | { off: true } | null (via null: it cannot run now)
@@ -49,6 +49,9 @@ function plainName(/** @type {string} */ name, /** @type {Provider | undefined} 
   const lead = maker ? `${maker.name} ` : '';
   return lead && name.toLowerCase().startsWith(lead.toLowerCase()) && name.length > lead.length ? name.slice(lead.length) : name;
 }
+
+/** Whether a service takes no key at all: it runs on this computer, or is open to everyone (its key would go to no host). */
+export const takesNoKey = (/** @type {Provider} */ provider) => Boolean(provider.ready || (provider.keyless && !provider.key?.hosts.length));
 
 /** How `provider` is paid now: the person's credits, nobody (this computer, or no key needed), or their own key. */
 function paysOf(/** @type {Provider} */ provider, /** @type {ProviderSettings} */ settings) {
@@ -111,8 +114,7 @@ export function wayOf(entry, via = null) {
 }
 
 /**
- * What a kind of media is made with now (see the top). `{ off: true }`: the person turned generating it off (music and
- * sound effects). null: nothing can make it.
+ * What a kind of media is made with now (see the top). `{ off: true }`: the person turned it off (None, any kind). null: nothing can make it.
  * @param {readonly Provider[]} providers @param {ProviderSettings} settings @param {string} verb
  * @param {CatalogModel[]} [catalog] the kind's catalog, when the caller has it
  * @returns {Choice | { off: true } | null}
@@ -130,6 +132,8 @@ export function defaultOf(providers, settings, verb, catalog = catalogOf(provide
       const way = wayOf(entry, pinned ? provider.id : null);
       return { key, via: way?.via ?? null, model: way?.model ?? (pinned ? entry.ways.find((w) => w.via === provider.id)?.model : entry.ways[0]?.model) ?? '', chosen: true };
     }
+    /* the service makes this kind no more, or has nothing on for it now: still the person's choice, not another's credits */
+    return { key, via: null, model: '', chosen: true };
   }
   const pick = catalog.find((e) => e.recommended && wayOf(e)) ?? catalog.find((e) => wayOf(e));
   const way = pick && wayOf(pick);

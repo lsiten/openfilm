@@ -11,7 +11,8 @@
  *             (README.zh-CN.md): comments and text are in English.
  *             A line is prose when its CJK characters outweigh its Latin words (one character for four letters), so
  *             an English comment that quotes 永 or 2026年10月7日 passes. In tests and fixtures, string literals are
- *             test data and are left out. The dictionaries are counted, not reported.
+ *             test data and are left out, as in the benches (bench/), which send an agent a person's words in the
+ *             person's language. The dictionaries are counted, not reported.
  *   private   a path into someone's home folder (/Users/<name>/, /home/<name>/, C:\Users\<name>\), and the terms of
  *             `--terms <file>` (one regular expression per line, as /source/flags or plain source; # comments):
  *             maintainers keep their own list of names that must not appear, outside the repository.
@@ -42,10 +43,11 @@ const ROOT = resolve(opts.dir ?? join(import.meta.dirname, '..'));
 
 const SKIP_DIR = /(^|\/)(node_modules|dist|\.dev|\.release|\.git)\//;
 const LOCALE = /(^|\/)(i18n|locales)\/|\/whats-new\.ts$|\.(zh-CN|zh-TW|ja|ko|es)\.md$|(^|\/)(skills|manual|plugins)\/[^/]+\/openfilm\.json$|(^|\/)plugins\/[^/]+\/plugin\.json$|(^|\/)library\/(index|voices|tags|covers\/covers)\.json$|(^|\/)scripts\/library-voice-lines\.json$|\/src\/zh-script\.json$/;
-const TESTISH = /(\.test\.[cm]?[jt]sx?$|(^|\/)(test|tests|fixtures?|__fixtures__)\/)/;
+const TESTISH = /(\.test\.[cm]?[jt]sx?$|(^|\/)(test|tests|bench|fixtures?|__fixtures__)\/)/;
 
-/** A home folder with a real name in it; the placeholders docs and tests use are fine. */
-const HOME = /(?:\/Users\/|\/home\/|[A-Za-z]:\\{1,2}Users\\{1,2})(?!(?:me|you|someone|name|user|username|runner|example|…|\.\.\.)(?:[\\/]|$))[A-Za-z][\w.-]*/;
+/** A home folder with a real name in it; the placeholders docs and tests use are fine, and USER, which macOS writes in
+    its own reports in place of the person's name. */
+const HOME = /(?:\/Users\/|\/home\/|[A-Za-z]:\\{1,2}Users\\{1,2})(?!(?:me|you|someone|name|user|USER|username|runner|example|…|\.\.\.)(?:[\\/]|$))[A-Za-z][\w.-]*/;
 
 /**
  * Known false positives: the file (a path, or a pattern of paths), the check, what the finding's line contains or
@@ -60,6 +62,24 @@ const ALLOWED = [
   { file: 'packages/openfilm/studio/ui/src/components/library/CloneVoiceDialog.tsx', check: 'cjk', match: /^\s*(zh|ja|ko): '/, why: 'the sentence a person reads aloud to clone their voice, in their language' },
   { file: 'packages/openfilm/studio/ui/src/components/library/DocSections.tsx', check: 'cjk', match: /^const (HOW|OFF|COST) = \/\^\(/, why: "a guide's section headings as they are written in each language" },
   { file: 'plugins/doubao/scripts/doubao-voices.test.mjs', check: 'cjk', match: /./, why: "the voice list's page as the service writes it, which the script reads" },
+  { file: 'plugins/doubao/scripts/doubao-voices.mjs', check: 'cjk', match: /^\s*\[\/\^/, why: "the languages TTS 3.0's voice list names in Chinese, as the service writes them, which the script reads" },
+  { file: 'packages/openfilm/studio/ui/src/lib/scene-cards.ts', check: 'cjk', match: /^\s*(?:words: \{ )?(?:'zh-CN'|ja|ko): \[/, why: "the cards of Chat's home: an entry is one card, its words in each language with it" },
+  { file: 'packages/openfilm/studio/ui/src/lib/home-tries.ts', check: 'cjk', match: /^\s*(?:'zh-CN'|ja|ko): \['/, why: "what one could say to a skill on Chat's home: an entry is one skill, what is suggested in each language with it" },
+  { file: 'packages/openfilm/studio/ui/src/lib/translate-to.ts', check: 'cjk', match: /^\s*\{ code: '[\w-]+', native: '/, why: 'each language a translation can go into, named in that language' },
+  { file: 'packages/openfilm/studio/ui/src/lib/translate-text.ts', check: 'cjk', match: /^const (SIMPLIFIED|TRADITIONAL) = \/\[/, why: 'characters only one way of writing Chinese uses, which tell the two apart' },
+  { file: 'packages/openfilm/studio/ui/src/lib/stock-words.ts', check: 'cjk', match: /^(?:const ROWS = `)?[a-z][\w '-]*\|/, why: 'what people look for in free footage, a row for each thing: its word in English, which the free collections are searched in, and in each language' },
+  { file: 'packages/openfilm/studio/ui/src/lib/library-search.ts', check: 'cjk', match: /^\s*(?:\w+: \[\['|(?:red|green|purple|black): \['\w+', ')/, why: "the Library's conditions as people type them, a row for each, and what colors are called: its words in each language" },
+  { file: 'packages/openfilm/studio/ui/src/lib/library-folders.ts', check: 'cjk', match: /^const (DIGITS|TEN|COUNTED) = /, why: 'the characters days, months and seasons are counted in, and what they are of: folders so named stand in that order' },
+  { file: 'packages/openfilm/studio/ui/src/lib/library-parts.ts', check: 'cjk', match: /^\s*part\('/, why: "the parts the Library's pages are read in, a row for each: its name in each language, and the words of a thing that say it belongs there" },
+  { file: 'packages/openfilm/library/seen-words.json', check: 'cjk', match: /^"\w+":"/, why: "what each thing a picture can show is called, a language after another: what one's own pictures are looked for by" },
+  { file: 'packages/openfilm/studio/server/library-seen.mjs', check: 'cjk', match: /^const (?:(?:BETWEEN|PLACE) = new Set\('|(?:OF_FILES|JOINTS) = \/)/, why: 'the little words between the names of things, in what is written without spaces, and those of a folder that name no thing: files, a room' },
+  { file: 'packages/openfilm/studio/ui/src/lib/title-words.json', check: 'cjk', match: /^\s*"[\w-]+": \{"/, why: "what the Library's titles say in each language, a row for each title" },
+  { file: 'packages/openfilm/studio/ui/src/lib/library-names.ts', check: 'cjk', match: /^\s*'text\/[\w-]+': named\('/, why: 'what a few looks for words are called, a row for each: its name in each language' },
+  { file: 'packages/openfilm/studio/ui/src/lib/library-fit.ts', check: 'cjk', match: /^\s*(?:\{ words: \/|(?:same|quiet|fast|slow): \[')/, why: 'what a film is about, by the words in its name in any language, and what is said of a song that suits it, in each' },
+  { file: 'packages/openfilm/studio/ui/src/lib/voice-words.ts', check: 'cjk', match: /^\s*(?:\['[^']+', \['|\{ id: '\w+', words: \[')/, why: "what a voice is like, a row for each: the services' own words for it, and its name in each language" },
+  { file: 'packages/openfilm/studio/server/brand-site.mjs', check: 'cjk', match: '官方网站|官方商城', why: "what a Chinese site's title adds to its name (official site, home page), taken off it" },
+  { file: 'packages/openfilm/src/page-finds.mjs', check: 'cjk', match: /^\s*\[\/(?:\(\?:\^\|\\\.\)|\^v\\\.)[^/]+\$\/, \//, why: "the names Chinese sites put behind the title of each of their pages, taken off it" },
+  { file: 'apps/desktop/src/agent-context.mjs', check: 'cjk', match: /^\s*(zh|ja|ko): '/, why: "the note that asks an agent to reply in the person's language, written in it: in English it did not work (measured)" },
 ];
 
 const matches = (pattern, value) => (pattern instanceof RegExp ? pattern.test(value) : pattern === value);

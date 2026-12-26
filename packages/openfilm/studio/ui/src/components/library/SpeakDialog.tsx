@@ -1,9 +1,10 @@
 /**
  * Words spoken in a voice of the library (VoicesPane's "Generate"): typed here, made by the voice's service and put on
- * the film at the playhead (ProjectView, as `openfilm get tts` makes an agent's: its words timed beside it, so its
+ * the film at the playhead (ProjectView, as `openfilm media get tts` makes an agent's: its words timed beside it, so its
  * captions come by themselves). The "?" shows how that service reads marks in the words (a pause, a tone, a laugh), as
  * its own documentation says; a mark clicked goes in where the cursor is. A pair of voices (`voice.pair`) speaks a
  * dialogue: written a turn a line, each with whose it is (a click on the name changes it, Enter starts the other's).
+ * Words of the film to be read aloud (lib/speak-words) are written in it already, and go where they are on the film.
  */
 import React from 'react';
 import { createPortal } from 'react-dom';
@@ -76,17 +77,24 @@ function DialogueEditor({ names, turns, disabled, onChange, onSubmit }: {
   );
 }
 
-export function SpeakDialog({ voice, service, onSpeak, onClose }: {
+export function SpeakDialog({ voice, service, words, onSpeak, onAdded, onClose }: {
   voice: LibraryVoice;
   service: string;
+  /** Words of the film it opens with. */
+  words?: string;
   /** The words made into sound and put at the playhead: null, or why not. */
   onSpeak: (text: string) => Promise<VoiceSpeech | string | null>;
+  /** The sound is on the film. */
+  onAdded?: () => void;
   onClose: () => void;
 }) {
   const t = useT();
-  const [text, setText] = React.useState('');
+  const [text, setText] = React.useState(words ?? '');
   const pair = voice.pair && voice.members?.length === 2 ? [voice.members[0]!.name, voice.members[1]!.name] as [string, string] : null;
-  const [turns, setTurns] = React.useState<Turn[]>([{ who: 0, text: '' }]);
+  const [turns, setTurns] = React.useState<Turn[]>(() => {
+    const said = pair && words ? pastedTurns(words, pair, 0) : [];
+    return said.length ? said : [{ who: 0, text: '' }];
+  });
   const said = pair ? dialogueText(turns) : text.trim();
   const count = pair ? turns.reduce((n, turn) => n + turn.text.trim().length, 0) : text.length;
   const [help, setHelp] = React.useState(false);
@@ -95,11 +103,20 @@ export function SpeakDialog({ voice, service, onSpeak, onClose }: {
   const [result, setResult] = React.useState<VoiceSpeech | null>(null);
   const field = React.useRef<HTMLTextAreaElement>(null);
   React.useEffect(() => { if (!pair) field.current?.focus(); }, [pair]);
+  /* It closes by its × and Cancel only, never by a click beside it: a click there, or a selection dragged out of it,
+     lost what was written (people, 2026-12-01: a stray click beside it, or a selection dragged past its edge, closed
+     it; River: close by × only). Esc closes it while nothing is written, never while an input method is composing (its
+     own Esc puts away the candidates). */
+  const written = count > 0 || result !== null;
   React.useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape' && !making) { e.stopPropagation(); onClose(); } };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.isComposing || e.keyCode === 229) return;
+      e.stopPropagation();
+      if (!making && !written) onClose();
+    };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [making, onClose]);
+  }, [making, written, onClose]);
   const marks = MARKS[voice.provider] ?? [];
   /* a mark in where the cursor is (or over what is selected) */
   const put = (mark: string) => {
@@ -127,13 +144,13 @@ export function SpeakDialog({ voice, service, onSpeak, onClose }: {
   const add = async () => {
     if (!result || making) return;
     setMaking(true); setProblem(null);
-    try { const why = await result.add(); if (why) setProblem(why); else onClose(); }
+    try { const why = await result.add(); if (why) setProblem(why); else { onAdded?.(); onClose(); } }
     catch (error) { setProblem(error instanceof Error ? error.message : String(error)); }
     finally { setMaking(false); }
   };
   return createPortal(
-    <div className="fixed inset-0 z-[10100] flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px]" onClick={() => { if (!making) onClose(); }}>
-      <div role="dialog" aria-modal="true" aria-label={t('voiceSpeak.title').replace('{voice}', voice.name)} data-speak-dialog="" className="w-full max-w-[460px]" onClick={(e) => e.stopPropagation()}>
+    <div className="fixed inset-0 z-[10100] flex items-center justify-center bg-[var(--dialog-shade)] p-4" data-speak-backdrop="">
+      <div role="dialog" aria-modal="true" aria-label={t('voiceSpeak.title').replace('{voice}', voice.name)} data-speak-dialog="" className="w-full max-w-[460px] rounded-[12px] shadow-[var(--dialog-shadow)]">
         <Card title={t('voiceSpeak.title').replace('{voice}', voice.name)} body={`${service}${voice.language ? ` · ${voice.language}` : ''}`} onClose={making ? undefined : onClose}>
           {pair ? <DialogueEditor names={pair} turns={turns} disabled={making} onChange={(next) => { setTurns(next); setResult(null); }} onSubmit={() => void (result ? add() : go())} /> : <div className="relative mt-3">
             <textarea ref={field} value={text} disabled={making} onChange={(e) => { setText(e.target.value); setResult(null); }} rows={6} maxLength={5000}
@@ -166,7 +183,7 @@ export function SpeakDialog({ voice, service, onSpeak, onClose }: {
               {marks.length ? <p className="text-[10.5px] leading-relaxed text-[var(--text-faint)]">{t('voiceSpeak.helpNote')}</p> : null}
             </div>
           ) : null}
-          <p className="mt-2 text-[11px] leading-relaxed text-[var(--text-faint)]">{t(pair ? 'voiceSpeak.dialogueNote' : 'voiceSpeak.note')}</p>
+          <p className="mt-2 text-[11px] leading-relaxed text-[var(--text-faint)]">{t(pair ? 'voiceSpeak.dialogueNote' : words ? 'voiceSpeak.wordsNote' : 'voiceSpeak.note')}</p>
           {result ? <audio controls src={result.url} aria-label={t('voiceSpeak.preview')} className="mt-3 h-10 w-full" /> : null}
           {problem ? <p role="alert" className="mt-1.5 break-words text-[11.5px] text-[var(--err)]">{problem}</p> : null}
           <CardActions>

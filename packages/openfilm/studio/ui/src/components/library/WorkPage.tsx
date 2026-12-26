@@ -1,5 +1,5 @@
 /**
- * A work's page in the Community, one layout for every kind, as Figma's resource pages are: what it is at the left
+ * A work's page in the Community, one layout for every kind: what it is at the left
  * (its mark, its name, how many like and use it, whose it is, what to do with it) and it shown large at the right (a
  * film, its pictures, its things, its instructions); its tabs across under them; what the tab says beside its details
  * (whose, what it may do on this computer, its version, licence, how to share it, reporting it). Once its head is
@@ -125,7 +125,7 @@ export function WorkMore({ items, label }: { items: readonly ContextMenuEntry[];
 }
 
 /**
- * Liking and saving it, as Figma's page has them beside its main button: the heart with how many like it, the
+ * Liking and saving it, beside its main button: the heart with how many like it, the
  * bookmark. Nothing for a service with no Community.
  */
 export function WorkSocial({ entry, compact = false }: { entry: string; /** the bar's: the heart alone */ compact?: boolean }) {
@@ -190,6 +190,12 @@ export function MakerPicture({ name, size = 24, avatar, fallback }: { name: stri
   return <img src={src} alt="" referrerPolicy="no-referrer" onError={() => setFailed(src)} className="shrink-0 rounded-full bg-[var(--bg-field)] object-cover" style={{ width: size, height: size }} />;
 }
 
+/** Someone's name as their Community page says it (`shown`, else their account's, until it is read). */
+export function MakerName({ name, shown }: { name: string; shown?: string | undefined }) {
+  const profile = usePublicMaker(name);
+  return <>{profile?.displayName || shown || makerName(name)}</>;
+}
+
 /** The author and a link to their profile. */
 export function WorkMaker({ name, shown, mark, onOpen, after }: {
   name: string; /** their name as it is said (a GitHub owner's own capitals) */ shown?: string | undefined;
@@ -224,7 +230,7 @@ export function SideBlock({ title, children, data }: { title?: string; children:
 /** A details row: an icon (or a picture), its words, a quieter line under them; `more`, a list folded under it. */
 export interface SideRow { key: string; icon: LucideIcon | React.ReactNode; text: React.ReactNode; note?: React.ReactNode; more?: React.ReactNode; /** its mark green (nothing to worry about) or amber (something to know first) */ tone?: 'ok' | 'warn' | undefined }
 
-/** Rows of what it is, each an icon and its words, as Figma's details list "For Figma", "Restricted network access". */
+/** Rows of what it is, each an icon and its words. */
 export function SideRows({ rows }: { rows: ReadonlyArray<SideRow | null | false> }) {
   const shown = rows.filter((r): r is SideRow => Boolean(r));
   if (!shown.length) return null;
@@ -268,13 +274,14 @@ export function QuietLink({ children, ...props }: React.ButtonHTMLAttributes<HTM
   return <button type="button" {...props} className={styles.quiet}>{children}</button>;
 }
 
-/** What a gallery shows: a picture, or a film that plays by itself, quiet and over again. */
+/** What a gallery shows: a picture, or a film that plays by itself, quiet (over again when it is all there is). */
 export interface MediaItem { key: string; kind: 'image' | 'video'; src: string; poster?: string | undefined; fit?: 'cover' | 'contain' }
 
 /**
  * It shown large, as a store's page shows its pictures: one at a time on a stage, the way to the one before and after
- * at its sides while pointed at (and the arrow keys), the others under it as small pictures to pick. With none,
- * `fallback` stands on the stage.
+ * at its sides while pointed at (and the arrow keys), the others under it as small pictures to pick. Its recordings
+ * come first (River, 2026-12-07: a plugin's page can show pictures and videos, the videos first): one plays at once, quiet, with its
+ * controls, and when it ends the next is shown. With none, `fallback` stands on the stage.
  */
 export function MediaGallery({ items, fallback, ratio = '16 / 10' }: { items: readonly MediaItem[]; fallback?: React.ReactNode; ratio?: string }) {
   const t = useT();
@@ -287,7 +294,8 @@ export function MediaGallery({ items, fallback, ratio = '16 / 10' }: { items: re
       <div className={styles.stage} tabIndex={items.length > 1 ? 0 : -1}
         onKeyDown={(e) => { if (items.length < 2) return; if (e.key === 'ArrowLeft') { e.preventDefault(); step(-1); } if (e.key === 'ArrowRight') { e.preventDefault(); step(1); } }}>
         {shown ? (shown.kind === 'video'
-          ? <video key={shown.key} src={shown.src} poster={shown.poster} autoPlay muted loop playsInline data-fit={shown.fit} />
+          ? <video key={shown.key} src={shown.src} poster={shown.poster} autoPlay muted playsInline controls controlsList="nodownload noremoteplayback" disablePictureInPicture
+            loop={items.length < 2} onEnded={items.length > 1 ? () => step(1) : undefined} data-fit={shown.fit} />
           : <img key={shown.key} src={shown.src} alt="" draggable={false} data-fit={shown.fit} />) : fallback}
         {items.length > 1 ? (
           <>
@@ -302,7 +310,7 @@ export function MediaGallery({ items, fallback, ratio = '16 / 10' }: { items: re
           {items.map((item, i) => (
             <button key={item.key} type="button" role="tab" className={styles.thumb} aria-current={i === at} aria-selected={i === at} onClick={() => setAt(i)}>
               {item.kind === 'video' ? (item.poster ? <img src={item.poster} alt="" /> : <video src={item.src} muted preload="metadata" />) : <img src={item.src} alt="" loading="lazy" />}
-              {item.kind === 'video' ? <Play size={12} fill="currentColor" aria-hidden /> : null}
+              {item.kind === 'video' ? <span className={styles.thumbPlay} aria-hidden><Play size={13} fill="currentColor" /></span> : null}
             </button>
           ))}
         </div>
@@ -314,16 +322,6 @@ export function MediaGallery({ items, fallback, ratio = '16 / 10' }: { items: re
 /** A stage of its own size for what is not a gallery (a film's player, a pack's things): its frame alone. */
 export function MediaStage({ children, ratio = '16 / 10' }: { children: React.ReactNode; ratio?: string }) {
   return <div className={styles.stage} style={{ '--ratio': ratio } as React.CSSProperties}>{children}</div>;
-}
-
-/** Every skill's mark, one for all (Figma's skills share one): a rounded tile with a scroll of instructions in it. */
-export function SkillTile({ size = 48 }: { size?: number }) {
-  return (
-    <span aria-hidden data-skill-tile="" className="relative inline-grid shrink-0 place-items-center text-[var(--text)]"
-      style={{ width: size, height: size, borderRadius: Math.round(size * 0.27), border: `${size >= 64 ? 1.5 : 1}px solid color-mix(in srgb, var(--text) 20%, transparent)`, background: 'color-mix(in srgb, var(--text) 3%, var(--bg-panel, var(--bg-raised)))' }}>
-      <ScrollText size={Math.round(size * 0.42)} strokeWidth={size >= 64 ? 1.6 : 1.8} />
-    </span>
-  );
 }
 
 /** A skill's instructions as its picture, when it has none: a page of them under its name, fading at the foot. */

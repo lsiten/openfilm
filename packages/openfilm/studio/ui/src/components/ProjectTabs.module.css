@@ -34,12 +34,15 @@
 .header[data-chat-right] .chatHeader { order: 1; padding-inline-end: var(--titlebar-right-x); }
 .header[data-chat-right] .chatHeader[data-edge]::after { left: var(--edge-offset, 0px); right: auto; }
 .editorHeader { flex: 1; gap: 4px; padding-inline-end: 6px; }
-/* With the chat and sidebar closed, separate the first workbench tab from the navigation controls. */
-.header:not([data-sidebar-docked], :has(> .chatHeader)) .editorHeader > [data-workbench-tabs] {
+/* With the sidebar put away and no chat on the left (closed, or on the right), the first workbench tab is the bar's
+   first: a line separates it from the navigation controls, as the one after it does from the next tab */
+.header:not([data-sidebar-docked]):is(:not(:has(> .chatHeader)), [data-chat-right]) .editorHeader > [data-workbench-tabs] {
   border-inline-start: 1px solid var(--frame-line);
 }
 .header[data-editor-hidden] .chatHeader { flex: 1; max-width: none; }
-.header[data-editor-hidden] .editorHeader { display: none; }
+.header[data-editor-hidden] .editorHeader, .header[data-chat-start] .editorHeader { display: none; }
+/* The empty composer runs under this drag region, as it does on Chat's home. */
+.header[data-chat-start] { background: transparent; border-bottom-color: transparent; }
 /* docked, the steps are at the sidebar's top right: the corner is the window's controls and the sidebar's button */
 .header[data-sidebar-docked] { --corner-width: calc(var(--corner-inset) + 26px); }
 /* full screen (no window controls at the left; Windows too): the docked sidebar's button 13 px from its left */
@@ -106,11 +109,14 @@
 .chatTitle > * { min-width: 0; max-width: 100%; pointer-events: auto; }
 /* where the chat puts its title and its menu (lib/host conversations.setTitleSlot) */
 .titleSlot { display: flex; flex: 1; align-items: center; }
+.titleSlot[hidden] { display: none; }
 /* a sidebar page (the projects, the Community) in place of the chat and the editor: the bar keeps only its corner */
 .header[data-side-page] :is(.chatHeader, .editorHeader) { display: none; }
 /* and no bar of its own: the page runs to the window's top and drags the window itself (components/SidePage), so the
    header keeps to its corner (the docked sidebar's width, set where it is drawn) and is not over the page's own bar */
-.header[data-side-page] { right: auto; width: var(--corner-width); background: transparent; border-bottom-color: transparent; }
+/* nor its room for the window's buttons at the right (Windows: 138 px), which made it that much wider than its corner,
+   its drag over the page's own bar: the way's first words (社区, 帖子) took no click there (people, 2026-12-02) */
+.header[data-side-page] { right: auto; width: var(--corner-width); padding-inline-end: 0; background: transparent; border-bottom-color: transparent; }
 .sidebar {
   position: fixed;
   inset: 0 auto 0 0;
@@ -125,6 +131,12 @@
   app-region: no-drag;
 }
 .sidebar[data-docked] { box-shadow: none; }
+/* Chat's home goes on behind it (components/chat-home, how it looks): it is glass over that */
+:global(:root[data-home-under]) .sidebar[data-docked] { background: none; border-right-color: color-mix(in srgb, var(--text) 7%, transparent); }
+:global(:root[data-home-under]) .sidebar[data-docked]::before { content: ''; position: absolute; z-index: -1; inset: 0; background: color-mix(in srgb, var(--bg-titlebar) 54%, transparent); backdrop-filter: blur(46px) saturate(1.8); }
+/* the season's sky is on the page alone: here it is the same colours, as far down as there */
+:global(:root[data-home-under='season']) .sidebar[data-docked]::before { background: linear-gradient(#badbf6, #dcf0fb 52%, transparent 100%) 0 0 / 100% var(--home-sky, 380px) no-repeat, var(--bg-panel); opacity: .86; backdrop-filter: none; }
+:global(:root[data-home-under='season'][data-theme='dark']) .sidebar[data-docked]::before { background: linear-gradient(#102138, #192f43 46%, transparent 100%) 0 0 / 100% var(--home-sky, 380px) no-repeat, var(--bg-panel); }
 /* the docked sidebar's edge (components/SidebarEdge): 7 px to catch; as the workspace's other seams, nothing lights up
    when it is pointed at or dragged, only a line in the accent while the keyboard is on it */
 .sidebarEdge { position: absolute; right: -4px; bottom: 0; z-index: 3; width: 7px; cursor: col-resize; outline: none; touch-action: none; }

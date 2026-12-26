@@ -4,7 +4,27 @@
  * has been put on screen: a frame all but transparent until then is blank for a moment as it comes up. Pure, so the
  * order of things is tested apart from React.
  */
+import type { ClipSpan } from '../lib/film-shape.ts';
+
 export type Frame = { key: number; ready: boolean; error?: string; leaving?: true };
+
+/** A page opened on demand, or a batch after playback. Copy the editor's snapshot at most once,
+    sharing unchanged clips and ignoring pages removed, replaced or moved during an edit. */
+export function learnedSpans(spans: ClipSpan[], changes?: ClipSpan | ClipSpan[]): ClipSpan[] {
+  if (!changes) return spans;
+  const updates = Array.isArray(changes) ? changes : [changes];
+  const byId = new Map(updates.map((span) => [span.id, span]));
+  let next = spans;
+  for (let i = 0; i < spans.length; i++) {
+    const current = spans[i];
+    const span = byId.get(current.id);
+    if (!span || span.src !== current.src || span.at !== current.at || span.end !== current.end) continue;
+    if (next === spans) next = spans.slice();
+    next[i] = span;
+    if (byId.size === 1) break;
+  }
+  return next;
+}
 
 /** The frame shown: drawn, and not one going. */
 export const shownOf = (list: readonly Frame[]): Frame | null => list.find((f) => f.ready && !f.leaving) ?? null;
@@ -28,6 +48,19 @@ export function shownAfter(list: readonly Frame[], key: number): Frame[] {
   if (i < 0 || list[i].ready) return list as Frame[];
   const was = shownOf(list);
   return list.flatMap((f): Frame[] => (f === list[i] ? [{ ...f, ready: true }] : f === was ? [{ ...f, leaving: true }] : []));
+}
+
+/**
+ * Whether frame `key`, a load behind the picture that failed, goes without a word: it was of the version shown (`rev`,
+ * the film loaded again for a larger viewer, or read again with nothing changed), so nothing is lost, the picture shown
+ * being that very version. Said, the preview told of a change that could not be drawn where there was none (River,
+ * 2026-12-06: it said so though nothing was done). A load of another version that fails is said: that change is not
+ * in the picture.
+ */
+export function failsQuietly(list: readonly (Frame & { rev?: string })[], key: number): boolean {
+  const frame = list.find((f) => f.key === key);
+  const shown = shownOf(list) as (Frame & { rev?: string }) | null;
+  return Boolean(frame && shown && frame !== shown && !frame.ready && frame.rev != null && frame.rev === shown.rev);
 }
 
 /** The frame shown is on screen: the one it replaced goes. */
@@ -96,4 +129,21 @@ export function zoomedPageScale(k: number, zoom: number, drawn: number, dpr: num
   if (drawn <= 1) return pageScaleFor(shown, dpr);
   const fits = Math.min(ZOOMED_SIDE_MAX / Math.max(stage.w, stage.h), Math.sqrt(ZOOMED_AREA_MAX / (stage.w * stage.h)));
   return pageScaleFor(shown, dpr, Math.max(dpr, Math.floor(fits * 4) / 4));
+}
+
+/** How far the film's frame reaches past the picture's box on each side, at least, in px (see the `stage-frames` clip). */
+export const BLEED = 1;
+
+/**
+ * The film's frame over a picture's box `fit` (whole px): one scale for both sides, as small as reaches BLEED px past
+ * every edge, its middle on the box's. Not a scale a side: a frame of another site is drawn by its own process at one
+ * scale (Chromium gives it the larger), and the other side was squeezed into place after, a second resampling that
+ * left a picture drawn pixel for pixel soft (Cut's cover, a moment taken from the screen: River, 2026-12-11, "it feels blurrier").
+ */
+export function frameTransform(fit: { w: number; h: number }, stage: { w: number; h: number }, snapDpr?: number): string {
+  const k = Math.max((fit.w + 2 * BLEED) / stage.w, (fit.h + 2 * BLEED) / stage.h);
+  /* The cover draws a screenshot pixel for pixel. Align the frame inside its clip to a device pixel.
+     Moving the clip with it would change the rows or columns captured from the player. */
+  const offset = (n: number) => snapDpr ? Math.round(n * snapDpr) / snapDpr : n;
+  return `translate(${offset((fit.w - stage.w * k) / 2)}px, ${offset((fit.h - stage.h * k) / 2)}px) scale(${k})`;
 }

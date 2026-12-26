@@ -19,7 +19,7 @@ export interface MakeOptions {
   /** a picture made as a GIF (its frames and each one's length) or an SVG; one redrawn from the first picture wired in,
       where a mask (a PNG, clear where it is redrawn) or a markup (changes drawn on a clear PNG) says */
   format?: 'gif' | 'svg'; gifFrames?: number; frameMs?: number; mask?: string; markup?: string;
-  /** a voice-over's voice, its id at its service (`openfilm get tts --voice`) */
+  /** a voice-over's voice, its id at its service (`openfilm media get tts --voice`) */
   voice?: string;
   /** a style and a camera move from the canvas's libraries (canvas-library), and a camera (canvas-camera
       `body|lens|focal|aperture`): their words are said after the preset's */
@@ -28,7 +28,7 @@ export interface MakeOptions {
 
 /** how many a node makes at once */
 export const MAKE_COUNTS = [1, 2, 4] as const;
-/** a GIF's frames and each frame's length, unless asked otherwise (`openfilm get image --format gif`) */
+/** a GIF's frames and each frame's length, unless asked otherwise (`openfilm media get image --format gif`) */
 export const GIF_FRAMES = 9;
 export const GIF_FRAME_MS = 200;
 
@@ -46,6 +46,8 @@ export type VideoMode = typeof VIDEO_MODES[number];
  * picture's qualities (the finest last), and a clip made only from a clip or a recording. Nothing said: the usual.
  */
 export interface ModelSpec {
+  /** Audio with its voice and length already specified by the workflow. */
+  workflowAudio?: boolean;
   ratios?: string[]; seconds?: [number, number]; only?: number[]; refs?: number; frames?: boolean | 'first' | 'first-required'; qualities?: string[]; needs?: 'clip' | 'audio';
   /** a clip that takes a recording of whose voice speaks in it, a clip of its own to continue or change */
   voice?: boolean | number; voiceNeedsVisual?: boolean; clip?: boolean | number;
@@ -69,7 +71,7 @@ export const MAKE_SECONDS: Partial<Record<MakeKind, { min: number; max: number; 
 /** The lengths a model makes, in seconds, as a range: its own, else the kind's. */
 export function lengthRange(kind: MakeKind, spec?: ModelSpec, mode?: VideoMode): [number, number] | null {
   const usual = MAKE_SECONDS[kind];
-  if (!usual) return null;
+  if (!usual || spec?.workflowAudio) return null;
   if (spec?.only?.length) return [Math.min(...spec.only), Math.max(...spec.only)];
   const range = spec?.seconds ?? [usual.min, usual.max];
   const max = mode === 'firstLast' ? spec?.framedMaxSeconds
@@ -133,7 +135,7 @@ export function modeOf(opts: MakeOptions | undefined, spec: ModelSpec | undefine
 }
 
 /**
- * What `openfilm get` answered (studio/server/get.mjs runGet): the lines a service says while it works ("Taking the
+ * What `openfilm media get` answered (studio/server/get.mjs runGet): the lines a service says while it works ("Taking the
  * background out…"), then the receipt as JSON. The receipt, read past those lines.
  */
 export function receiptOf<T>(text: string): T {

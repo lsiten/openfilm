@@ -10,7 +10,57 @@ export type FeaturedItem = { kind: 'skill' | 'example' | 'pack' | 'asset'; id: s
 export type FeaturedShelf = { id: string; title: Record<string, string>; text: Record<string, string>; items: FeaturedItem[] };
 /** The shelves, in the order a maintainer put them, and the makers put forward (their names in the Community). */
 /** `pins`: the posts pinned over the others, by their owner and name (`<owner>/<name>`); an older Studio says none. */
-export type Featured = { shelves: FeaturedShelf[]; makers: string[]; pins?: string[] };
+export type HomeItems = Partial<Record<'hero' | 'posts' | 'films' | 'plugins' | 'skills' | 'assets' | 'creators', string[]>>;
+export type Featured = { shelves: FeaturedShelf[]; makers: string[]; pins?: string[]; homeOrder?: string[]; homeItems?: HomeItems };
+
+/** Place the available homepage selections first, then fill from the existing order. */
+export function homeFirst<T>(fallback: readonly T[], key: (item: T) => string, ids?: readonly string[], extra: readonly T[] = []): T[] {
+  if (!ids?.length) return [...fallback];
+  const available = new Map<string, T>();
+  for (const item of [...fallback, ...extra]) {
+    const id = key(item);
+    if (!available.has(id)) available.set(id, item);
+  }
+  const out: T[] = [];
+  for (const id of ids) {
+    if (!available.has(id)) continue;
+    out.push(available.get(id)!);
+    available.delete(id);
+  }
+  for (const item of fallback) {
+    const id = key(item);
+    if (available.delete(id)) out.push(item);
+  }
+  return out;
+}
+
+/**
+ * The Community is where people show what they made and meet one another (River, 2026-12-24: a social place, with what is
+ * social in it and nothing else): its first page has a shelf of films, of posts and of the people who make them, and only
+ * names the model leaderboard, at its foot. The places over the shelves, Publish and what a search finds follow the same
+ * order. What one works with is not here: its stores belong to the Library (lib/plugins-window isStore).
+ */
+export const HOME_MAIN = ['films', 'posts', 'creators'] as const;
+export const HOME_MORE = ['benchmark'] as const;
+export type HomeMain = typeof HOME_MAIN[number];
+export type HomeMore = typeof HOME_MORE[number];
+
+/** The first page's kinds as published in Admin, those with a shelf always before those only named; what is not of this page counts for nothing. */
+export function homeKinds(order: readonly string[] = []): { main: HomeMain[]; more: HomeMore[] } {
+  return { main: inOrder(HOME_MAIN, order), more: inOrder(HOME_MORE, order) };
+}
+
+/** Those of `kinds` an order names, as it has them, then the rest as they are. */
+function inOrder<K extends string>(kinds: readonly K[], order: readonly string[]): K[] {
+  return [...new Set([...order.flatMap((id) => kinds.find((kind) => kind === id) ?? []), ...kinds])];
+}
+
+export type HeroSlide<T> = { lead: T; preview: T[] };
+
+/** The banner's turns: each of the films put forward has one, with those that come after it beside it. */
+export function homeHero<T>(films: readonly T[]): HeroSlide<T>[] {
+  return films.map((lead, at) => ({ lead, preview: [...films.slice(at + 1), ...films.slice(0, at)].slice(0, 4) }));
+}
 
 /** What OpenFilm has read of each kind: the catalog's plugins and skills, the examples, the library's packs and things. */
 export type FeaturedHere<S, E, P, A> = { skills: readonly S[]; examples: readonly E[]; packs: readonly P[]; assets: readonly A[] };
@@ -56,6 +106,17 @@ export function shelvesShown<S extends { uid: string }, E extends { id: string }
   featured: Featured | null, here: FeaturedHere<S, E, P, A>,
 ): Array<{ shelf: FeaturedShelf; things: ShelfThing<S, E, P, A>[] }> {
   return (featured?.shelves ?? []).map((shelf) => ({ shelf, things: shelfThings(shelf, here) })).filter((x) => x.things.length);
+}
+
+/**
+ * The things in the shelves' order first (the first shelf's, as a maintainer put them; a thing on two shelves where it
+ * first is), then the rest in their own order: so the Community's first page lists its films, its packs and its skills.
+ */
+export function featuredFirst<T>(items: readonly T[], key: (item: T) => string, shown: ReadonlyArray<{ things: ReadonlyArray<{ key: string }> }>): T[] {
+  const rank = new Map<string, number>();
+  for (const { things } of shown) for (const thing of things) if (!rank.has(thing.key)) rank.set(thing.key, rank.size);
+  const at = (item: T) => rank.get(key(item)) ?? rank.size;
+  return [...items].sort((a, b) => at(a) - at(b));
 }
 
 /**

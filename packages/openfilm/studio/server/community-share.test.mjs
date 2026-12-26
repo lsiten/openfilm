@@ -2,10 +2,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { createServer } from 'node:http';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, copyFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { addComment, reportEntry, communityProfile, communityService, entryComments, follow, mySubmissions, notifications, readNotifications, unreadNotifications, people, publicProfile, readPublicProfile, removeComment, saveCommunityProfile, setLike, setSave, shareJob, shareable, slugOf, socialCounts, socialMine, startShare, shareables, keepTutorialPicture, keepTutorialMedia, startTutorialShare, tutorialMediaFile, tutorialPictureFile, myWorks, setAvatar, removeAvatar } from './community-share.mjs';
+import { addComment, countedBody, put, reportEntry, communityProfile, communityService, entryComments, follow, mySubmissions, notifications, readNotifications, unreadNotifications, people, publicProfile, readPublicProfile, readPublicProfiles, removeComment, saveCommunityProfile, sendViews, setLike, setSave, shareJob, shareable, slugOf, socialChanged, socialCounts, socialMine, startShare, shareables, keepTutorialPicture, keepTutorialMedia, startTutorialShare, tutorialMediaFile, tutorialPictureFile, myWorks, setAvatar, removeAvatar } from './community-share.mjs';
 import { personsSay } from './server.mjs';
 
 const sha = (bytes) => createHash('sha256').update(bytes).digest('hex');
@@ -206,6 +207,24 @@ test('likes, saves and comments: counts for anyone, the rest with the person\'s 
   assert.deepEqual(await socialMine({ fetch: cloud.get }), { signedIn: true, liked: [id], saved: [id] });
   assert.deepEqual(await setLike(id, true, { fetch: cloud.get }), { liked: true, likes: 3 });
   assert.deepEqual((await socialCounts({ fetch: cloud.get, now: 1e12 + 1000 }))[id], { likes: 3, comments: 1 }, 'the kept count says what was just said');
+  /* the Community told the counts now: put in what is kept, nothing asked; one nought, gone as the service lists them */
+  const asked = cloud.calls.length;
+  socialChanged({ [id]: { likes: 4, comments: 2 }, 'example:openfilm/other': { likes: 0, comments: 0 } });
+  assert.deepEqual(await socialCounts({ fetch: cloud.get, now: 1e12 + 2000 }), { [id]: { likes: 4, comments: 2 } });
+  assert.equal(cloud.calls.length, asked);
+  /* any entry's may have changed: read again */
+  socialChanged(null);
+  assert.deepEqual(await socialCounts({ fetch: cloud.get, now: 1e12 + 3000 }), { [id]: { likes: 2, comments: 1 } });
+  assert.equal(cloud.calls.length, asked + 1);
+  /* how many times it was played or seen, told with them, kept with them */
+  socialChanged({ [id]: { likes: 2, comments: 1, views: 9 } });
+  assert.deepEqual((await socialCounts({ fetch: cloud.get, now: 1e12 + 3500 }))[id], { likes: 2, comments: 1, views: 9 });
+  /* kept past half a minute: answered at once with what was kept, read again behind */
+  const before = cloud.calls.length;
+  assert.deepEqual((await socialCounts({ fetch: cloud.get, now: 1e12 + 3000 + 31_000 }))[id], { likes: 2, comments: 1, views: 9 });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(cloud.calls.length, before + 1);
+  assert.deepEqual((await socialCounts({ fetch: cloud.get, now: 1e12 + 3000 + 32_000 }))[id], { likes: 2, comments: 1 }, 'what was read behind, the next time');
   assert.deepEqual(await setSave(id, true, { fetch: cloud.get }), { saved: true });
   assert.deepEqual(await entryComments(id, { fetch: cloud.get }), { comments: [comment], count: 1 });
   assert.deepEqual(await addComment({ id, body: 'Lovely.', extra: 1 }, { fetch: cloud.get }), { comment });
@@ -341,15 +360,17 @@ test('what the person shared is read with their key; signed out, there is none',
   assert.deepEqual(await mySubmissions({ fetch: async () => { throw new Error('not asked'); } }), { signedIn: false, submissions: [] });
 });
 
-test('publishing under the person\'s name is the person\'s to say: an agent reads, and neither takes a name nor shares', () => {
-  assert.equal(personsSay(['community', 'profile'], 'PUT'), true);
-  assert.equal(personsSay(['community', 'share'], 'POST'), true);
-  assert.equal(personsSay(['community', 'tutorials'], 'POST'), true);
-  assert.equal(personsSay(['community', 'tutorial-pictures'], 'PUT'), false);
-  assert.equal(personsSay(['community', 'share', 'check'], 'POST'), true);
-  assert.equal(personsSay(['community', 'profile'], 'GET'), false);
-  assert.equal(personsSay(['community', 'submissions'], 'GET'), false);
-  assert.equal(personsSay(['community', 'stats'], 'GET'), false);
+test('the Community is open to agents beside the person: an agent shares, posts, comments, likes, follows and names the account', () => {
+  const comment = '0c6e3b1e-4d5a-4f6b-9a1c-2d3e4f5a6b7c';
+  for (const [parts, method] of /** @type {[string[], string][]} */ ([
+    [['community', 'profile'], 'PUT'], [['community', 'profile', 'avatar'], 'PUT'], [['community', 'share'], 'POST'],
+    [['community', 'share', 'check'], 'POST'], [['community', 'code'], 'POST'], [['community', 'tutorials'], 'POST'],
+    [['community', 'submissions', 'sub-1', 'withdraw'], 'POST'], [['community', 'submissions', 'sub-1'], 'DELETE'],
+    [['community', 'works', 'words'], 'PUT'], [['community', 'comments'], 'POST'], [['community', 'comments', comment], 'DELETE'],
+    [['community', 'comment-pictures'], 'PUT'], [['community', 'comment-likes'], 'PUT'], [['community', 'likes'], 'PUT'],
+    [['community', 'saves'], 'DELETE'], [['community', 'follows', 'someone'], 'PUT'], [['community', 'reports'], 'POST'],
+    [['community', 'sources'], 'PUT'], [['community', 'notifications', 'read'], 'POST'], [['projects', 'p1', 'community', 'share'], 'POST'],
+  ])) assert.equal(personsSay(parts, method), false, `${method} ${parts.join('/')}`);
 });
 
 test('a skill shared from its folder: every file but dotfiles listed, those the service lacks uploaded, then in review; from GitHub, named', async (t) => {
@@ -573,4 +594,83 @@ test('a picture for the account: made square and small, uploaded when the Commun
   assert.deepEqual([sent[0], sent[1], sha(sent), sent.length, profile.avatar.endsWith(asked.sha256)], [0xff, 0xd8, asked.sha256, asked.bytes, true]);
   assert.equal((await removeAvatar({ fetch: cloud.get })).avatar, null);
   await assert.rejects(setAvatar(new Uint8Array([1, 2, 3]), { fetch: cloud.get }), (e) => e.status === 422);
+});
+
+test('views of films and posts are sent on with the entries alone, no key; anything else is not; OPENFILM_NO_STATS sends none', async (t) => {
+  const before = process.env.OPENFILM_API_URL;
+  t.after(() => { if (before === undefined) delete process.env.OPENFILM_API_URL; else process.env.OPENFILM_API_URL = before; });
+  process.env.OPENFILM_API_URL = 'https://service.test';
+  const cloud = service({ 'POST /v1/community/views': new Response(null, { status: 204 }) });
+  await sendViews({ ids: ['example:openfilm/one-prompt', 'tutorial:mika/hello', 'skill:openfilm/replicate', 'not an entry', 7] }, { fetch: cloud.get });
+  assert.deepEqual(cloud.calls.map((c) => [c.what, c.authorization, c.body]), [['POST /v1/community/views', null, { ids: ['example:openfilm/one-prompt', 'tutorial:mika/hello'] }]]);
+  await sendViews({ ids: ['skill:openfilm/replicate'] }, { fetch: cloud.get });
+  await sendViews(null, { fetch: cloud.get });
+  assert.equal(cloud.calls.length, 1, 'nothing to count: nothing sent');
+  /* a service from before views: let go, nothing thrown */
+  await sendViews({ ids: ['tutorial:mika/hello'] }, { fetch: service({}).get });
+  process.env.OPENFILM_NO_STATS = '1';
+  try { await sendViews({ ids: ['tutorial:mika/hello'] }, { fetch: cloud.get }); } finally { delete process.env.OPENFILM_NO_STATS; }
+  assert.equal(cloud.calls.length, 1);
+});
+
+test('several people\'s pages are read in one ask from the page, each once however often it is asked for meanwhile', async (t) => {
+  fixture(t);
+  const lin = { name: 'lin', displayName: 'Lin', bio: '', avatar: null, since: '2026-11-01T00:00:00.000Z' };
+  const wen = { name: 'wen', displayName: 'Wen', bio: '', avatar: null, since: '2026-11-02T00:00:00.000Z' };
+  const cloud = service({ 'GET /v1/community/profiles/lin': { profile: lin }, 'GET /v1/community/profiles/wen': { profile: wen } });
+  const [both, again] = await Promise.all([
+    readPublicProfiles(['lin', '@Wen', 'nobody-here', 'Not A Name', 'lin'], { fetch: cloud.get, now: Date.now() + 1_800_000 }),
+    readPublicProfile('wen', { fetch: cloud.get, now: Date.now() + 1_800_000 }),
+  ]);
+  assert.deepEqual(both, { profiles: { lin, wen, 'nobody-here': null }, unreached: [] });
+  assert.deepEqual(again, { profile: wen, reached: true });
+  assert.deepEqual(cloud.calls.map((c) => c.what).sort(), ['GET /v1/community/profiles/lin', 'GET /v1/community/profiles/nobody-here', 'GET /v1/community/profiles/wen']);
+  /* one the service does not answer now: said so, with what was read before */
+  const off = await readPublicProfiles(['lin', 'tao'], { fetch: /** @type {any} */ (() => Promise.reject(new Error('offline'))), now: Date.now() + 3_600_000 });
+  assert.deepEqual(off, { profiles: { lin, tao: null }, unreached: ['lin', 'tao'] });
+});
+
+test('what a try of an upload counted is taken back once it fails, and nothing read of it later is counted', async () => {
+  let sent = 0;
+  const chunks = [new Uint8Array(4), new Uint8Array(6), new Uint8Array(10)];
+  const counted = countedBody(new ReadableStream({ pull(c) { const next = chunks.shift(); if (next) c.enqueue(next); else c.close(); } }), (n) => { sent += n; });
+  const reader = counted.body.getReader();
+  await reader.read();
+  assert.equal(sent, 4);
+  counted.drop();
+  assert.equal(sent, 0);
+  /* what fetch reads of a body it gave up on: not counted, and the file read no further */
+  await assert.rejects(reader.read());
+  assert.equal(sent, 0);
+  counted.drop();
+  assert.equal(sent, 0);
+});
+
+test('a file whose upload is cut off half way, then answered at once with an error, is counted as sent once (335 MB / 190 MB)', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'of-put-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const size = 4 * 1024 * 1024;
+  const file = join(dir, 'film.mp4');
+  writeFileSync(file, Buffer.alloc(size, 7));
+  let tries = 0;
+  let whole = 0;
+  const server = createServer((req, res) => {
+    const at = tries++;
+    /* the second try answered before its body is read, as a storage that refuses it does, the body still going */
+    if (at === 1) { res.statusCode = 500; res.end(); req.resume(); return; }
+    let got = 0;
+    req.on('data', (chunk) => { got += chunk.length; if (at === 0 && got > size / 2) req.socket.destroy(); });
+    req.on('end', () => { whole = got; res.end(); });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', () => r(undefined)));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const address = /** @type {import('node:net').AddressInfo} */ (server.address());
+  let sent = 0;
+  await put({ url: `http://127.0.0.1:${address.port}/x`, headers: { 'content-length': String(size) } }, { abs: file }, fetch, (n) => { sent += n; });
+  assert.equal(tries, 3);
+  assert.equal(whole, size);
+  assert.equal(sent, size);
+  /* what fetch still read of the tries it gave up on, after: not counted either */
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(sent, size);
 });

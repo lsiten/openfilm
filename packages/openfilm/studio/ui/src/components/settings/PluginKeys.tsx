@@ -20,7 +20,7 @@ import {
 } from '@/lib/keymap';
 import { MAC, saveKeyPrefs, useActionName, useKeyPrefs, useKeyTable } from '@/lib/keymap-store';
 import { usePlugins } from '@/lib/plugins';
-import { inLanguage } from '../SkillPage';
+import { inLanguage } from '../PluginWords';
 import { SettingsSelect } from './SettingsSelect';
 import { SettingsButton, SettingsGroup, SettingsSegmented, settingsError } from './ui';
 
@@ -32,11 +32,12 @@ type Row = { id: string; label: string; keys: readonly string[]; action?: Action
 
 /** A combination as key caps: its modifiers, then its key. */
 function Caps({ combo }: { combo: string }) {
+  const t = useT();
   return (
     <span className="inline-flex items-center gap-1">
       {comboCaps(combo, MAC).map((cap, i) => (
         <kbd key={i} className="inline-flex h-6 min-w-6 items-center justify-center rounded-[5px] border border-[var(--border)] bg-[var(--bg-panel)] px-1.5 font-sans text-[12.5px] leading-none text-[var(--text-muted)]">
-          {cap}
+          {cap === 'Wheel' ? t('settings.shortcuts.mouseWheel') : cap}
         </kbd>
       ))}
     </span>

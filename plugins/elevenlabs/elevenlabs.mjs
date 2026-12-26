@@ -5,7 +5,7 @@
  * (https://elevenlabs.io/docs/api-reference), key in `xi-api-key`. Audio comes as constant 128 kbps MP3, so its length
  * is known from its size; a changed voice as PCM, so it is as long as what it was made from, to the sample.
  */
-import { billedBy, call, clamp, fitPcm, landing, modelOf, mp3Seconds, needed, notes, number, pcmBytes, round, sampleVoice, service, serviceUrl, speechPieces, speechUpload, STS_SPEECH_RATE, text, wav, wavPcm, wordsFromCharacters } from 'openfilm/service';
+import { billedBy, call, clamp, failure, fitPcm, isSampleVoice, landing, modelOf, mp3Seconds, needed, notes, number, pcmBytes, round, sampleVoice, service, serviceUrl, speechPieces, speechUpload, STS_SPEECH_RATE, text, wav, wavPcm, wordsFromCharacters } from 'openfilm/service';
 
 /** @typedef {import('openfilm/service').Provider} Provider @typedef {import('openfilm/service').RunContext} RunContext */
 
@@ -19,10 +19,12 @@ const MODELS = {
   sfx: [{ id: 'eleven_text_to_sound_v3', name: 'Sound Effects v3' }],
   music: [{ id: 'music_v2_5', name: 'Music v2.5' }, { id: 'music_v2', name: 'Music v2' }],
   asr: [{ id: 'scribe_v3', name: 'Scribe v3' }, { id: 'scribe_v2', name: 'Scribe v2' }],
-  /* its voice changer: the multilingual model does better than the English one even in English, its docs say */
-  sts: [{ id: 'eleven_multilingual_sts_v2', name: 'Multilingual STS v2' }, { id: 'eleven_english_sts_v2', name: 'English STS v2' }],
+  /* its voice changer: v2, which took the place of the two STS v2 models (deprecated in December 2026) */
+  sts: [{ id: 'eleven_voice_changer_v2', name: 'Voice Changer v2' }],
 };
 const FORMAT = 'mp3_44100_128';
+/** The most terms its voice search takes (`GET /v2/voices?search`): past them it refuses the search (400). */
+const SEARCH_TERMS = 30;
 /** The longest piece of a recording its voice changer takes at once: five minutes (a longer one goes in pieces). */
 const STS_MOST_S = 290;
 /**
@@ -88,8 +90,8 @@ const definition = {
   clones: ownClones,
   async run(verb, args, ctx) {
     const base = serviceUrl('ELEVENLABS', 'https://api.elevenlabs.io');
-    const send = (/** @type {string} */ path, /** @type {RequestInit} */ init = {}, retryThrottle = false) =>
-      call(NAME, `${base}${path}`, { ...init, headers: { 'xi-api-key': '{key}', ...init.headers } }, ctx, { retryThrottle });
+    const send = (/** @type {string} */ path, /** @type {RequestInit} */ init = {}, retryThrottle = false, /** @type {number[]} */ keep = []) =>
+      call(NAME, `${base}${path}`, { ...init, headers: { 'xi-api-key': '{key}', ...init.headers } }, ctx, { retryThrottle, keep });
     const post = (/** @type {string} */ path, /** @type {unknown} */ body) =>
       send(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
 
@@ -140,7 +142,15 @@ const definition = {
         /* raw 16-bit mono PCM at 16 kHz, as its docs name it */
         form.set('file_format', 'pcm_s16le_16');
         form.set('audio', new Blob([/** @type {Uint8Array<ArrayBuffer>} */ (pcmBytes(speech.samples.subarray(from, to)))], { type: 'application/octet-stream' }), 'speech.pcm');
-        const res = await send(`/v1/voice-changer/${encodeURIComponent(voice)}?output_format=pcm_${STS_OUT_RATE}`, { method: 'POST', body: form }, true).catch((error) => {
+        const res = await send(`/v1/voice-changer/${encodeURIComponent(voice)}?output_format=pcm_${STS_OUT_RATE}`, { method: 'POST', body: form }, true, [400]).then(async (answer) => {
+          if (answer.ok) return answer;
+          /* its check for copyrighted music, which a song behind the speech can fail too: a 400 of its own */
+          if (/copyrighted_material_detected/.test(await answer.clone().text())) {
+            await answer.body?.cancel();
+            throw Object.assign(new Error(`${NAME} found copyrighted music in ${src} and did not change the voice. Choose a part with no song behind the speech.`), { status: 400, answered: true });
+          }
+          throw Object.assign(await failure(NAME, answer, ctx), { status: answer.status, answered: /json/i.test(answer.headers.get('content-type') ?? '') });
+        }).catch((error) => {
           if (error instanceof Error && /invalid (?:voice )?id|voice with voice_id .*not found|voice_not_found/i.test(error.message)) {
             error.message += ' Choose an ElevenLabs voice and use its voice ID.';
           }
@@ -226,21 +236,39 @@ export function withSilence(mp3) {
 
 /**
  * The account's voices (its own and the premade ones), searched by the prompt, then by language and gender. Each as
- * `openfilm get voice` gives it: { voiceId, name, language, gender, description }.
+ * `openfilm media get voice` gives it: { voiceId, name, language, gender, description }. The recordings' clones
+ * (`isSampleVoice`) are left out: they are spoken by sending the recording again, and on an account that speaks for
+ * many people they are other people's voices.
  * @param {Record<string, unknown>} args @param {(path: string) => Promise<Response>} send
  */
 async function voices(args, send) {
   const limit = clamp(Math.round(number(args.limit) ?? 5), 1, 100);
   const language = text(args.language).toLowerCase();
   const gender = text(args.gender).toLowerCase().slice(0, 1);
-  const prompt = text(args.prompt).split(/\s+/).slice(0, 30).join(' ');
+  /* its search takes 30 terms at most, and punctuation parts them as spaces do ("warm, deep-voiced" is three) */
+  let terms = text(args.prompt).split(/[\s\p{P}\p{S}]+/u).filter(Boolean).slice(0, SEARCH_TERMS);
   const page = async (/** @type {string} */ search) => {
     const query = new URLSearchParams({ page_size: '100', ...(search ? { search } : {}) });
     const body = await (await send(`/v2/voices?${query}`)).json();
-    return /** @type {any[]} */ (Array.isArray(body?.voices) ? body.voices : []);
+    return /** @type {any[]} */ (Array.isArray(body?.voices) ? body.voices : []).filter((v) => !isSampleVoice(text(v?.name)));
   };
   const said = [];
-  let found = await page(prompt);
+  /** @type {any[]} */
+  let found;
+  for (;;) {
+    try {
+      found = await page(terms.join(' '));
+      break;
+    } catch (error) {
+      /* counted more terms than these, its own way: as many fewer as it says, or no search at all */
+      const many = error instanceof Error && /too many search terms \((\d+)\)\. maximum allowed is (\d+)/i.exec(error.message);
+      if (!many || !terms.length) throw error;
+      const keep = Math.floor(terms.length * Number(many[2]) / Number(many[1]));
+      terms = keep < terms.length ? terms.slice(0, keep) : [];
+      said.push(terms.length ? `searched by its first ${terms.length} words: ${NAME} takes ${many[2]} search terms at most` : `searched by no words: ${NAME} counted too many in it`);
+    }
+  }
+  const prompt = terms.join(' ');
   if (prompt && !found.length) {
     found = await page('');
     said.push(`no voice matched "${prompt}"; these are others`);

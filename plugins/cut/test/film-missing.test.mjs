@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rename, rm, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, unlink, writeFile } from 'node:fs/promises';
+import { renameWithRetry } from 'openfilm/kernel/media-tools';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium } from 'playwright-core';
@@ -168,11 +169,70 @@ test('an outside write refreshes the open timeline and preview even when its fir
   await writeFile(join(root, 'card2.html'), card('After'));
   const replacement = join(root, 'film.html.0123456789ab.tmp');
   await writeFile(replacement, film('card2.html'));
-  await rename(replacement, join(root, 'film.html'));
+  await renameWithRetry(replacement, join(root, 'film.html'));
   await page.locator('[data-block-title="card2"]').waitFor({ timeout: 6000 });
   await shown(page, 'card2.html').getByRole('heading', { name: 'After' }).waitFor({ timeout: 6000 });
   assert.ok(reads >= 2, 'a failed read is retried without another change or reopening');
   assert.equal(page.url(), original);
+});
+
+test('unreadable media and a bad trim leave the other tracks visible and recover after repair', { timeout: 40_000 }, async (t) => {
+  const edit = (time) => filmHtml({ stage: { w: 1920, h: 1080 }, tracks: [
+    { clips: [{ id: 'voice', src: 'voice.wav', time }] },
+    { clips: [{ id: 'card', src: 'card.html', time: [0, 4] }] },
+  ] });
+  const { root, page } = await open(t, 'Repair media', async ({ root }) => {
+    await writeFile(join(root, 'voice.wav'), 'incomplete');
+    await writeFile(join(root, 'film.html'), edit([0]));
+  });
+  const picture = shown(page).getByRole('heading', { name: 'Before' });
+  const unknown = page.locator('[data-preview-duration]');
+  const warning = page.locator('[data-preview-trim]');
+  await unknown.waitFor({ timeout: 10_000 });
+  assert.match(await unknown.innerText(), /voice\.wav/);
+  await picture.waitFor({ timeout: 3000 });
+  // One second of 8 kHz mono PCM, with a requested out point 200 ms beyond it.
+  const wav = Buffer.alloc(16044);
+  wav.write('RIFF', 0); wav.writeUInt32LE(16036, 4); wav.write('WAVEfmt ', 8);
+  wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22); wav.writeUInt32LE(8000, 24);
+  wav.writeUInt32LE(16000, 28); wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34);
+  wav.write('data', 36); wav.writeUInt32LE(16000, 40);
+  await writeFile(join(root, 'voice.wav'), wav);
+  await writeFile(join(root, 'film.html'), edit([0, 1.2]));
+  await warning.waitFor({ timeout: 10_000 });
+  assert.match(await warning.innerText(), /voice\.wav/);
+  await picture.waitFor({ timeout: 3000 });
+  await writeFile(join(root, 'film.html'), edit([0, 1.012]));
+  await warning.waitFor({ state: 'detached', timeout: 6000 });
+  await picture.waitFor({ timeout: 3000 });
+  assert.equal(await page.locator('[data-viewer-pane] [role="alert"], [data-preview-duration]').count(), 0);
+});
+
+test('a missing page script leaves the other track visible and recovers when the script returns', { timeout: 30_000 }, async (t) => {
+  const title = 'pages/intro/title.html';
+  const { root, page } = await open(t, 'Missing page script', async ({ root }) => {
+    await mkdir(join(root, 'pages/intro'), { recursive: true });
+    await mkdir(join(root, 'lib'));
+    await writeFile(join(root, title), `<!doctype html><body><h1></h1>
+      <script src="../../lib/motion-kit.js"></script>
+      <script>window.film = motionKit()</script></body>`);
+    await writeFile(join(root, 'film.html'), filmHtml({ stage: { w: 1920, h: 1080 }, tracks: [
+      { clips: [{ id: 'title', src: title, time: [0, 4] }] },
+      { clips: [{ id: 'card', src: 'card.html', time: [0, 4] }] },
+    ] }));
+  });
+  const warning = page.locator('[data-preview-missing-script]');
+  await warning.waitFor({ timeout: 15_000 });
+  assert.match(await warning.innerText(), /motion-kit\.js/);
+  await shown(page).getByRole('heading', { name: 'Before' }).waitFor({ timeout: 3000 });
+  assert.equal(await page.locator('[data-viewer-pane] [role="alert"]').count(), 0);
+
+  await writeFile(join(root, 'lib/motion-kit.js'), `function motionKit() {
+    return { duration: 4, frame() { document.querySelector('h1').textContent = 'Recovered title'; } };
+  }`);
+  await shown(page, title).getByRole('heading', { name: 'Recovered title' }).waitFor({ timeout: 6000 });
+  await warning.waitFor({ state: 'detached', timeout: 3000 });
+  assert.equal(await page.locator('[data-viewer-pane] [role="alert"]').count(), 0);
 });
 
 test('the viewer shows the transport and film duration while its first frame loads', { timeout: 30_000 }, async (t) => {
@@ -199,11 +259,10 @@ test('the viewer shows the transport and film duration while its first frame loa
   } finally { release.resolve(); }
 });
 
-test('the timeline keeps its displayed revision until the new preview draws', { timeout: 30_000 }, async (t) => {
+test('a film written on disk is on the timeline within a second, its picture following once drawn', { timeout: 30_000 }, async (t) => {
   const { root, page, api } = await open(t, 'Match the timeline and picture');
   const before = shown(page).getByRole('heading', { name: 'Before' });
   await before.waitFor();
-  const { rev } = await (await api('')).json();
   const arrived = Promise.withResolvers();
   const release = Promise.withResolvers();
   const releaseSettings = Promise.withResolvers();
@@ -222,11 +281,13 @@ test('the timeline keeps its displayed revision until the new preview draws', { 
     await writeFile(join(root, 'card2.html'), card('Ready together'));
     const waiting = page.waitForRequest((req) => req.resourceType() === 'document' && new URL(req.url()).pathname.endsWith('/card2.html'), { timeout: 6000 });
     await writeFile(join(root, 'film.html'), film('card2.html'));
+    const { rev } = await (await api('')).json();
     await waiting;
     await arrived.promise;
+    /* the picture still drawing (its page held back): the timeline shows the film as it is, the picture the one before */
+    await page.locator('[data-block-title="card2"]').waitFor({ timeout: 4000 });
+    assert.equal(await page.locator('[data-block-title="card"]').count(), 0);
     assert.ok(await before.isVisible());
-    assert.ok(await page.locator('[data-block-title="card"]').isVisible());
-    assert.equal(await page.locator('[data-block-title="card2"]').count(), 0);
     const settings = page.waitForRequest((req) => isExportApi(new URL(req.url())) && new URL(req.url()).searchParams.get('view') === 'settings');
     await page.getByRole('button', { name: 'Export', exact: true }).click();
     await settings;
@@ -234,18 +295,124 @@ test('the timeline keeps its displayed revision until the new preview draws', { 
     await page.getByRole('dialog', { name: 'Export' }).getByRole('button', { name: 'Export', exact: true }).click({ timeout: 6000 });
     const exportResponse = await queued;
     assert.equal(exportResponse.status(), 200, 'the displayed timeline can queue without waiting for settings or the next preview');
-    assert.equal(exportResponse.request().postDataJSON().filmRev, rev);
+    assert.equal(exportResponse.request().postDataJSON().filmRev, rev, 'the film on the timeline is the one exported');
   } finally { release.resolve(); releaseSettings.resolve(); }
   await shown(page, 'card2.html').getByRole('heading', { name: 'Ready together' }).waitFor({ timeout: 6000 });
   assert.ok(await page.locator('[data-block-title="card2"]').isVisible());
   assert.equal(await page.locator('[data-block-title="card"]').count(), 0);
 });
 
-test('the export tray shows the whole export on one bar while muxing, the step on hover and the time so far, and says it is still working when the bar stands still', { timeout: 30_000 }, async (t) => {
+test('an edit made on the timeline while the picture of a film written on disk is still drawing is in the picture that follows', { timeout: 30_000 }, async (t) => {
+  const { root, page } = await open(t, 'Edit while the picture draws');
+  await shown(page).getByRole('heading', { name: 'Before' }).waitFor();
+  const release = Promise.withResolvers();
+  await page.route((url) => url.pathname.endsWith('/card2.html'), async (route) => {
+    if (route.request().resourceType() !== 'document') return route.continue();
+    await release.promise;
+    await route.continue().catch(() => {});
+  });
+  const filmFrame = page.frameLocator('[data-viewer-picture] iframe[title="film"]:not([data-loading]):not([data-leaving])');
+  try {
+    await writeFile(join(root, 'card2.html'), card('Ready together'));
+    await writeFile(join(root, 'card3.html'), card('Over it').replace('top:200px', 'top:600px'));
+    /* card3 over card2 (the main track is the last: a clip deleted there takes what rides on it with it) */
+    await writeFile(join(root, 'film.html'), filmHtml({ stage: { w: 1920, h: 1080 }, tracks: [
+      { clips: [{ id: 'card3', src: 'card3.html', time: [0, 4] }] },
+      { clips: [{ id: 'card2', src: 'card2.html', time: [0, 4] }] },
+    ] }));
+    /* on the timeline within a second, its picture held back: the person removes the clip over the other one */
+    const over = page.locator('[data-block-title="card3"]');
+    await over.waitFor({ timeout: 4000 });
+    await over.click();
+    const written = page.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname.endsWith('/edit'), { timeout: 6000 });
+    await page.keyboard.press('Backspace');
+    assert.equal((await written).status(), 200);
+    await page.locator('[data-block-title="card3"]').waitFor({ state: 'detached', timeout: 4000 });
+    const left = readFilmFile(await readFile(join(root, 'film.html'), 'utf8')).value.tracks.flatMap((track) => track.clips.map((c) => c.id));
+    assert.deepEqual(left, ['card2'], 'the clip over the other one removed, and only it');
+  } finally { release.resolve(); }
+  /* the picture that takes the place of the one before is the film as edited, not the one drawn before the edit */
+  await shown(page, 'card2.html').getByRole('heading', { name: 'Ready together' }).waitFor({ timeout: 8000 });
+  assert.equal(await filmFrame.locator('iframe[src*="/card3.html"]').count(), 0, 'the removed clip is not in the picture');
+  await new Promise((r) => setTimeout(r, 1500));
+  assert.equal(await filmFrame.locator('iframe[src*="/card3.html"]').count(), 0, 'nor comes back into it');
+  await shown(page, 'card2.html').getByRole('heading', { name: 'Ready together' }).waitFor({ timeout: 2000 });
+});
+
+test('the export tray separates preparation milestones from overall progress and waits for the first measurement', { timeout: 30_000 }, async (t) => {
+  let phaseProgress = null;
+  const { page } = await open(t, 'Export preparation', async ({ page, address }) => {
+    await page.route((url) => url.pathname === `/api/plugins/film${address}/exports` && url.searchParams.get('view') === 'history', (route) => {
+      const now = Date.now();
+      return route.fulfill({ json: { exports: [{ id: 'movie', project: address.split('/').at(-1), kind: 'video', label: 'H.264',
+        status: 'running', phase: 'preparing', phaseAt: now, phaseProgress, progress: (phaseProgress ?? 0) * 0.03, at: now }] } });
+    });
+  });
+  const trigger = page.locator('[data-export-queue-trigger]');
+  const tray = page.locator('[data-export-queue]');
+  await trigger.getByText('Preparing export', { exact: true }).waitFor();
+  await trigger.click();
+  assert.equal(await tray.getByRole('progressbar').getAttribute('aria-valuenow'), null);
+  assert.doesNotMatch(await tray.innerText(), /0%/);
+
+  phaseProgress = 0.2;
+  await page.reload();
+  await trigger.getByText('0.6%', { exact: true }).waitFor();
+  await trigger.click();
+  await tray.getByText('Preparation 20%', { exact: true }).waitFor();
+  assert.equal(await tray.getByRole('progressbar', { name: 'Planning the render' }).getAttribute('aria-valuenow'), '0.6');
+});
+
+test('the export tray explains captured timelines once and only while safe to keep editing (#826)', { timeout: 30_000 }, async (t) => {
+  const video = { kind: 'video', status: 'running', phase: 'rendering', timelineCaptured: true };
+  const audio = { kind: 'audio', status: 'waiting', timelineCaptured: true };
+  let jobs = [video, audio];
+  const { page } = await open(t, 'Export while editing', async ({ page, address }) => {
+    await page.route((url) => url.pathname === `/api/plugins/film${address}/exports` && url.searchParams.get('view') === 'history', (route) =>
+      route.fulfill({ json: { exports: jobs.map((job, i) => ({ id: String(i), at: Date.now(), progress: 0, outputs: [], ...job })) } }));
+  });
+  const tray = page.locator('[data-export-queue]');
+  const check = async (expected, next) => {
+    if (next) { jobs = next; await page.reload(); }
+    await page.locator('[data-export-queue-trigger]').click();
+    await tray.waitFor();
+    assert.equal(await tray.getByText(/You can keep editing.*timeline.*source files/i).count(), expected);
+  };
+  await check(1);
+  await check(1, [audio]);
+  await check(0, [video, { kind: 'project', status: 'waiting' }]);
+  await check(0, [{ ...video, cancelling: true }]);
+  await check(0, [{ ...video, status: 'done' }]);
+});
+
+test('the export tray identifies draft layer processing after frames finish and before media preparation', { timeout: 30_000 }, async (t) => {
+  let progress = 0.845;
+  const { page } = await open(t, 'Draft export', async ({ page, address }) => {
+    await page.route((url) => url.pathname === `/api/plugins/film${address}/exports` && url.searchParams.get('view') === 'history', (route) => {
+      const now = Date.now();
+      return route.fulfill({ json: { exports: [{ id: 'draft', project: address.split('/').at(-1), kind: 'nle', label: 'CapCut',
+        status: 'running', phase: 'encoding', phaseAt: now, framesDone: 100, framesTotal: 100, progress,
+        phaseProgress: progress < 0.9 ? 0.65 : null, at: now }] } });
+    });
+  });
+  const trigger = page.locator('[data-export-queue-trigger]');
+  const tray = page.locator('[data-export-queue]');
+  await trigger.getByText('84.5%', { exact: true }).waitFor();
+  await trigger.click();
+  assert.equal(await tray.getByRole('progressbar', { name: 'Processing draft layers' }).getAttribute('aria-valuenow'), '84.5');
+  assert.doesNotMatch(await tray.innerText(), /Almost done|frames left/);
+  progress = 0.9;
+  await page.reload();
+  await trigger.getByText('90%', { exact: true }).waitFor();
+  await trigger.click();
+  await tray.getByRole('progressbar', { name: 'Processing media' }).waitFor();
+});
+
+test('the export tray shows the whole export on one bar while muxing, the step on hover and the time so far, and names the step when progress stops', { timeout: 30_000 }, async (t) => {
   const { page } = await open(t, 'Export muxing status', async ({ page, address }) => {
     /* the page's clock, moved on past the 30 s a bar may stand still */
     await page.clock.install();
-    await page.route((url) => url.pathname === `/api/plugins/film${address}/exports` && url.searchParams.get('view') === 'queue', (route) => {
+    await page.route((url) => url.pathname === `/api/plugins/film${address}/exports` && url.searchParams.get('view') === 'history', (route) => {
       const now = Date.now();
       return route.fulfill({ json: { exports: [{ id: 'movie', project: address.split('/').at(-1), kind: 'video', label: 'H.264',
         status: 'running', phase: 'muxing', phaseAt: now - 7000, phaseProgress: null, progress: 0.99, at: now - 8000, encoder: 'h264_videotoolbox' }] } });
@@ -265,10 +432,33 @@ test('the export tray shows the whole export on one bar while muxing, the step o
   const before = await elapsed.textContent();
   await page.waitForFunction((before) => [...document.querySelectorAll('[data-export-queue] span')]
     .some((node) => /\d+:\d\d so far/.test(node.textContent) && node.textContent !== before), before);
-  /* the bar still for 30 s: not a stalled percentage alone, the tray says the export is still working */
+  /* A stalled bar: name the step and how long progress has been quiet, without claiming it is still working. */
   await page.clock.fastForward(31_000);
-  await tray.getByRole('progressbar', { name: 'Still working: this step is taking longer than usual' }).waitFor();
+  const stalled = 'Muxing media · no progress update for over 30 seconds';
+  await tray.getByRole('progressbar', { name: stalled, exact: true }).waitFor();
+  assert.equal(await tray.locator('[data-export-phase="muxing"]').innerText(), stalled);
   assert.equal(await tray.getByRole('progressbar').getAttribute('aria-valuenow'), '99');
+});
+
+test('the export tray says when an export waits for memory, and what is kept of one that failed', { timeout: 30_000 }, async (t) => {
+  let job = { status: 'running', phase: 'memory', phaseProgress: null, framesDone: 900, framesTotal: 3000, rate: 0, etaMs: null, progress: 0.31 };
+  const { page } = await open(t, 'Export memory', async ({ page, address }) => {
+    await page.route((url) => url.pathname === `/api/plugins/film${address}/exports` && url.searchParams.get('view') === 'history', (route) => route.fulfill({
+      json: { exports: [{ id: 'movie', project: address.split('/').at(-1), kind: 'video', label: 'H.264', phaseAt: Date.now(), at: Date.now(), ...job }] } }));
+  });
+  const trigger = page.locator('[data-export-queue-trigger]');
+  const tray = page.locator('[data-export-queue]');
+  await trigger.getByText('31%', { exact: true }).waitFor();
+  await trigger.click();
+  await tray.getByRole('progressbar', { name: 'Low on memory, waiting for some to free up', exact: true }).waitFor();
+  assert.doesNotMatch(await tray.innerText(), /Working out the time left/);
+
+  job = { ...job, status: 'failed', error: 'this computer is out of memory', lowMemory: true, resumable: true, finishedAt: Date.now() };
+  await page.reload();
+  await trigger.click();
+  await tray.getByText('This computer ran out of memory. Close some apps or lower the export resolution, then export again.', { exact: true }).waitFor();
+  await tray.getByText('The finished part is kept: Continue export picks up where it stopped.', { exact: true }).waitFor();
+  await tray.getByRole('button', { name: 'Continue export', exact: true }).waitFor();
 });
 
 test('a failed edit and a failed recovery read cannot stall later disk changes or edits', { timeout: 30_000 }, async (t) => {
@@ -411,4 +601,28 @@ test('opening a project with no film yet shows a blank viewer and leaves film.ht
   assert.equal(await picture.getByRole('button').count(), 0, 'the viewer has no empty-state action');
   assert.equal(await notice(page).count(), 0, 'not said to be missing: it never was there');
   assert.equal(existsSync(join(root, 'film.html')), false, 'nothing written by opening it');
+});
+
+test('timeline tabs stay available when switching without a main film', { timeout: 60_000 }, async (t) => {
+  const { root, page, address } = await open(t, 'Timelines without a main film', async ({ root }) => {
+    await unlink(join(root, 'film.html'));
+    const folder = join(root, 'timelines', 'Alternate');
+    await mkdir(folder, { recursive: true });
+    const blank = filmHtml({ stage: { w: 1920, h: 1080 }, tracks: [] });
+    await writeFile(join(folder, 'film.html'), blank);
+  });
+  const tabs = page.locator('[data-page-front] [data-timeline-tabs]');
+  const alternate = tabs.getByRole('tab', { name: 'Alternate', exact: true });
+  await alternate.waitFor({ timeout: 8000 });
+  const id = (await readFile(join(root, 'timelines', 'Alternate', '.openfilm', 'id'), 'utf8')).trim();
+  const [read] = await Promise.all([
+    page.waitForResponse((res) => new URL(res.url()).pathname === `/api/plugins/film/projects/${id}/timelines` && res.ok(),
+      { timeout: 8000 }),
+    alternate.click(),
+  ]);
+  assert.equal((await read.json()).timelines.length, 2);
+  await tabs.getByRole('tab', { name: 'Alternate', selected: true }).waitFor({ timeout: 8000 });
+  await tabs.getByRole('tab', { name: 'Timeline 01', exact: true }).click();
+  await page.waitForURL((url) => url.pathname === address, { timeout: 8000 });
+  await tabs.getByRole('tab', { name: 'Timeline 01', selected: true }).waitFor({ timeout: 8000 });
 });

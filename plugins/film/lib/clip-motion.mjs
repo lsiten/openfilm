@@ -11,41 +11,52 @@
  * Animations of other names (a preset's, an agent's own) are the clip's too, kept as they are. Pure: no DOM, so the
  * server's edits and the editor read and write keyframes alike.
  */
-import { EFFECTS, declarations } from './film-doc.mjs';
+import { COLOR_NUMBERS, EASES, EFFECTS, FINISH, declarations, eased } from './film-doc.mjs';
 import { braceBlocks } from './text-scan.mjs';
 
-export { EFFECTS };
+/* the easings a keyframe offers, and how far one has gone: film-doc's, which a volume point's curve shares */
+export { EASES, EFFECTS, eased };
 
 /** What Studio keys of a clip's Transform, and how a value of each is written. */
 export const MOTION_PROPS = /** @type {const} */ (['translate', 'scale', 'rotate', 'opacity']);
 /** @typedef {typeof MOTION_PROPS[number]} MotionProp */
 export const EFFECT_PROPS = /** @type {(keyof typeof EFFECTS)[]} */ (Object.keys(EFFECTS));
 /** @typedef {keyof typeof EFFECTS} EffectProp */
+/** The numbers of a clip's mask, each by its own keyframes (film-doc's MASK_NUMBERS: `--mask-x`, …). */
+export const MASK_PROPS = /** @type {const} */ (['mask-x', 'mask-y', 'mask-w', 'mask-h', 'mask-rotate', 'mask-feather', 'mask-radius']);
+/** @typedef {typeof MASK_PROPS[number]} MaskProp */
+/** @typedef {`color-${keyof typeof COLOR_NUMBERS}`} ColorProp */
+/** The parts of a clip's color, each by its own keyframes (film-doc's COLOR_NUMBERS: `--color-exposure`, …). */
+export const COLOR_PROPS = /** @type {ColorProp[]} */ (Object.keys(COLOR_NUMBERS).map((name) => `color-${name}`));
+/** @typedef {`of-${keyof typeof FINISH}`} FinishProp */
+/** A picture's finish, each number by its own keyframes (film-doc's FINISH: `--of-grain`, …). */
+export const FINISH_PROPS = /** @type {FinishProp[]} */ (Object.keys(FINISH).map((name) => `of-${name}`));
 /** Everything a clip's keyframes move. */
-export const KEYED_PROPS = /** @type {readonly (MotionProp | EffectProp)[]} */ ([...MOTION_PROPS, ...EFFECT_PROPS]);
-/** @typedef {MotionProp | EffectProp} KeyedProp */
+export const KEYED_PROPS = /** @type {readonly (MotionProp | EffectProp | MaskProp | ColorProp | FinishProp)[]} */ ([...MOTION_PROPS, ...EFFECT_PROPS, ...MASK_PROPS, ...COLOR_PROPS, ...FINISH_PROPS]);
+/** @typedef {MotionProp | EffectProp | MaskProp | ColorProp | FinishProp} KeyedProp */
+const KEYED = new Set(/** @type {readonly string[]} */ (KEYED_PROPS));
 const isEffect = (/** @type {string} */ prop) => prop in EFFECTS;
+/* those whose custom property is their name */
+const isNumber = (/** @type {string} */ prop) => /^(?:mask|color|of)-/.test(prop);
+/** How many numbers a part of a color is (0: a curve's); any other property: 1. */
+const colorCount = (/** @type {string} */ prop) => (prop.startsWith('color-') ? COLOR_NUMBERS[/** @type {keyof typeof COLOR_NUMBERS} */ (prop.slice(6))] : 1);
 /** The CSS property a keyframe of `prop` sets. */
-export const cssProp = (/** @type {KeyedProp} */ prop) => (isEffect(prop) ? `--fx-${prop}` : prop);
-/** A value: translate is [x, y] in stage px, scale a factor, rotate degrees, opacity 0–1. */
-/** @typedef {number | [number, number]} MotionValue */
+export const cssProp = (/** @type {KeyedProp} */ prop) => (isEffect(prop) ? `--fx-${prop}` : isNumber(prop) ? `--${prop}` : prop);
+/** A value: translate is [x, y] in stage px, scale a factor, rotate degrees, opacity 0–1; a color's wheel its numbers, a
+    curve its points' x and y in turn. */
+/** @typedef {number | number[]} MotionValue */
 /** @typedef {{ t: number, v: MotionValue, ease?: string }} Key */
 /** @typedef {Partial<Record<KeyedProp, Key[]>>} Motion */
 
-/** The easings a keyframe offers, by name, as CSS. */
-export const EASES = {
-  linear: 'linear',
-  'ease-in': 'cubic-bezier(0.42, 0, 1, 1)',
-  'ease-out': 'cubic-bezier(0, 0, 0.58, 1)',
-  'ease-in-out': 'cubic-bezier(0.42, 0, 0.58, 1)',
-  hold: 'steps(1, end)',
-};
-
 /** What each property is when it has no keyframes. */
-export const MOTION_REST = /** @type {Record<KeyedProp, MotionValue>} */ ({
+export const MOTION_REST = /** @type {Record<KeyedProp, MotionValue>} */ (/** @type {unknown} */ ({
   translate: /** @type {[number, number]} */ ([0, 0]), scale: 1, rotate: 0, opacity: 1,
   ...Object.fromEntries(EFFECT_PROPS.map((p) => [p, EFFECTS[p].rest])),
-});
+  /* what a mask or a color has where nothing moves it is its own: its keyframes' first value is said by who sets it */
+  ...Object.fromEntries(MASK_PROPS.map((p) => [p, 0])),
+  ...Object.fromEntries(COLOR_PROPS.map((p) => [p, colorCount(p) === 1 ? (p === 'color-filter' || p === 'color-lut' ? 100 : 0) : colorCount(p) ? Array(colorCount(p)).fill(1) : [0, 0, 1, 1]])),
+  ...Object.fromEntries(FINISH_PROPS.map((p) => [p, 0])),
+}));
 
 export const motionName = (/** @type {string} */ clip, /** @type {KeyedProp} */ prop) => `${clip}--${prop}`;
 const round = (/** @type {number} */ n, d = 4) => Math.round(n * 10 ** d) / 10 ** d;
@@ -55,7 +66,9 @@ function css(/** @type {KeyedProp} */ prop, /** @type {MotionValue} */ v) {
   if (isEffect(prop)) return `${round(/** @type {number} */ (v), 3)}${EFFECTS[/** @type {EffectProp} */ (prop)].unit}`;
   if (prop === 'translate') { const [x, y] = /** @type {[number, number]} */ (v); return `${round(x, 2)}px ${round(y, 2)}px`; }
   if (prop === 'rotate') return `${round(/** @type {number} */ (v), 3)}deg`;
-  return String(round(/** @type {number} */ (v), 4));
+  if (Array.isArray(v)) return v.map((n) => round(n)).join(' ');
+  if (prop.startsWith('mask-')) return String(round(v, 3));
+  return String(round(v, 4));
 }
 /** A value read from CSS (null: not one Studio writes). */
 function valueOf(/** @type {KeyedProp} */ prop, /** @type {string} */ text) {
@@ -63,6 +76,11 @@ function valueOf(/** @type {KeyedProp} */ prop, /** @type {string} */ text) {
   if (prop === 'translate') {
     const m = /^(-?[\d.]+)px(?:\s+(-?[\d.]+)px)?$/.exec(s) ?? (s === '0' || s === 'none' ? ['', '0', '0'] : null);
     return m ? /** @type {[number, number]} */ ([Number(m[1]), Number(m[2] ?? 0)]) : null;
+  }
+  const count = colorCount(prop);
+  if (count !== 1) {
+    const list = s.split(/\s+/).map(Number);
+    return list.every(Number.isFinite) && (count ? list.length === count : list.length >= 4 && list.length % 2 === 0) ? list : null;
   }
   const n = Number.parseFloat(s);
   return Number.isFinite(n) ? n : null;
@@ -95,8 +113,28 @@ export function withAnimations(/** @type {string | undefined} */ style, /** @typ
   return parts.join('; ');
 }
 
+/** A time in CSS (`.5s`, `250ms`), with what stands before it: not a part of a name (`fade2s`) or of a bracket's word. */
+const CSS_TIME = /(^|[\s,(])(-?(?:\d+\.?\d*|\.\d+))(ms|s)(?=$|[\s,)])/g;
+
+/**
+ * A clip's style with every duration and delay of its `animation` divided by `factor` (its keyframes, at percentages
+ * of a duration, follow; a delay from its end, `calc(var(--clip-length) - .6s)`, keeps to its end, the length being the
+ * clip's own): the clip's own motion `factor` times as fast, as the whole film retimed (Cut's clip-retime) or a compound
+ * clip at a speed taken apart (server/compound.mjs) has it. Null when it has no animation, or nothing in it is timed.
+ * @param {string} style @param {number} factor @returns {string | null}
+ */
+export function retimedStyle(style, factor) {
+  const entries = animationsOf(style);
+  if (!entries.length) return null;
+  const next = entries.map((e) => e.replace(CSS_TIME, (/** @type {string} */ _all, /** @type {string} */ before, /** @type {string} */ n, /** @type {string} */ unit) => {
+    const v = Number(n) / factor;
+    return `${before}${unit === 'ms' ? Math.round(v * 10) / 10 : Math.round(v * 1e4) / 1e4}${unit}`;
+  }));
+  return next.some((e, i) => e !== entries[i]) ? withAnimations(style, next) : null;
+}
+
 /** A keyframes body's stops: each percentage (`from` 0, `to` 100) with its declarations. */
-function stops(/** @type {string} */ body) {
+export function stopsOf(/** @type {string} */ body) {
   const out = [];
   for (const [sel, block] of braceBlocks(body)) {
     const at = sel.split(',').map((s) => s.trim()).map((s) => (s === 'from' ? 0 : s === 'to' ? 100 : Number.parseFloat(s)));
@@ -116,21 +154,22 @@ const easeName = (/** @type {string | undefined} */ text) => {
 
 /**
  * A clip's keyframes, read from its style's animations and the film's `@keyframes` (name → body): every property of
- * MOTION_PROPS it has an animation of, by its own name.
+ * KEYED_PROPS it has an animation of, by its own name.
  * @param {{ id: string, style?: string }} clip @param {Record<string, string> | undefined} keyframes @returns {Motion}
  */
 export function readMotion(clip, keyframes) {
   /** @type {Motion} */
   const motion = {};
+  const own = motionName(clip.id, /** @type {KeyedProp} */ (''));
   for (const entry of animationsOf(clip.style)) {
     const [name, dur] = entry.split(/\s+/);
-    const prop = KEYED_PROPS.find((p) => name === motionName(clip.id, p));
+    const prop = name.startsWith(own) && KEYED.has(name.slice(own.length)) ? /** @type {KeyedProp} */ (name.slice(own.length)) : undefined;
     const body = prop && keyframes?.[name];
     const d = Number.parseFloat(dur ?? '');
     if (!prop || body == null || !(d > 0)) continue;
     /** @type {Key[]} */
     const keys = [];
-    for (const { pct, d: ds } of stops(body)) {
+    for (const { pct, d: ds } of stopsOf(body)) {
       if (ds[cssProp(prop)] == null) continue;
       const v = valueOf(prop, ds[cssProp(prop)]);
       if (v == null) continue;
@@ -152,15 +191,17 @@ function pct0Only(/** @type {Key[]} */ keys, /** @type {string} */ body) {
 
 /**
  * The clip's keyframes written: its style (its own animations replaced, others kept, in their order) and the film's
- * `@keyframes` to set (null: to take away) by name.
+ * `@keyframes` to set (null: to take away) by name: of its color and its finish, only those it moved by before.
  * @param {{ id: string, style?: string }} clip @param {Motion} motion
  * @returns {{ style: string, keyframes: Record<string, string | null> }}
  */
 export function writeMotion(clip, motion) {
   const own = new Set(KEYED_PROPS.map((p) => motionName(clip.id, p)));
+  const before = animationsOf(clip.style).map((e) => e.split(/\s+/)[0]);
   const others = animationsOf(clip.style).filter((e) => !own.has(e.split(/\s+/)[0]));
+  const always = new Set([...MOTION_PROPS, ...EFFECT_PROPS, ...MASK_PROPS].map((p) => motionName(clip.id, p)));
   /** @type {Record<string, string | null>} */
-  const keyframes = Object.fromEntries([...own].map((n) => [n, null]));
+  const keyframes = Object.fromEntries([...own].filter((n) => always.has(n) || before.includes(n)).map((n) => [n, null]));
   const entries = [];
   for (const prop of KEYED_PROPS) {
     const keys = [...(motion[prop] ?? [])].sort((a, b) => a.t - b.t);
@@ -179,34 +220,6 @@ export function writeMotion(clip, motion) {
   return { style: withAnimations(clip.style, [...others, ...entries]), keyframes };
 }
 
-/** A cubic bezier easing at x (0–1). */
-function bezier(/** @type {number[]} */ [x1, y1, x2, y2], /** @type {number} */ x) {
-  const at = (/** @type {number} */ a, /** @type {number} */ b, /** @type {number} */ s) => 3 * a * s * (1 - s) ** 2 + 3 * b * s * s * (1 - s) + s ** 3;
-  let lo = 0, hi = 1;
-  for (let i = 0; i < 30; i++) { const mid = (lo + hi) / 2; if (at(x1, x2, mid) < x) lo = mid; else hi = mid; }
-  return at(y1, y2, (lo + hi) / 2);
-}
-/** How far an easing has gone at x. */
-export function eased(/** @type {string | undefined} */ ease, /** @type {number} */ x) {
-  const name = ease && ease in EASES ? EASES[/** @type {keyof EASES} */ (ease)] : ease ?? 'linear';
-  if (name === 'linear') return x;
-  if (name.startsWith('steps')) return x < 1 ? 0 : 1;
-  const args = bezierArgs(name);
-  return args ? bezier(args.split(',').map(Number), x) : x;
-}
-/**
- * What the first `cubic-bezier(…)` with something in it says, as `/cubic-bezier\(([^)]+)\)/` finds it, in one pass
- * (null: none, or none closed).
- */
-function bezierArgs(/** @type {string} */ name) {
-  for (let at = name.indexOf('cubic-bezier('); at >= 0; at = name.indexOf('cubic-bezier(', at + 1)) {
-    const from = at + 'cubic-bezier('.length, close = name.indexOf(')', from);
-    if (close < 0) return null;
-    if (close > from) return name.slice(from, close);
-  }
-  return null;
-}
-
 /** A property's value at a clip's second `t`, as its keyframes have it (none: its rest). */
 export function valueAt(/** @type {KeyedProp} */ prop, /** @type {Key[] | undefined} */ keys, /** @type {number} */ t) {
   if (!keys?.length) return MOTION_REST[prop];
@@ -216,8 +229,10 @@ export function valueAt(/** @type {KeyedProp} */ prop, /** @type {Key[] | undefi
     if (t > b.t) continue;
     const k = eased(a.ease, (t - a.t) / (b.t - a.t || 1));
     if (Array.isArray(a.v)) {
-      const bv = /** @type {[number, number]} */ (b.v);
-      return /** @type {[number, number]} */ ([a.v[0] + (bv[0] - a.v[0]) * k, a.v[1] + (bv[1] - a.v[1]) * k]);
+      const bv = /** @type {number[]} */ (b.v);
+      /* lists that do not match go over from one to the other half way, as CSS has it */
+      if (bv.length !== a.v.length) return k < 0.5 ? a.v : bv;
+      return a.v.map((n, at) => n + (bv[at] - n) * k);
     }
     return /** @type {number} */ (a.v) + (/** @type {number} */ (b.v) - /** @type {number} */ (a.v)) * k;
   }
@@ -257,7 +272,7 @@ export function withPreset(style, slot, preset) {
     : slot === 'out' ? `${preset.name} ${s} ${preset.ease} calc(var(--clip-length) - ${s}) forwards`
       : `${preset.name} ${s} ${preset.ease} infinite`;
   /* before the clip's own keyframes, so a property it keys itself is the one that shows */
-  const own = kept.findIndex((e) => /--(translate|scale|rotate|opacity)$/.test(e.split(/\s+/)[0]));
+  const own = kept.findIndex((e) => /--(translate|scale|rotate|opacity|mask-[a-z]+|color-[a-z-]+|of-[a-z]+)$/.test(e.split(/\s+/)[0]));
   kept.splice(own < 0 ? kept.length : own, 0, entry);
   return withAnimations(style, kept);
 }

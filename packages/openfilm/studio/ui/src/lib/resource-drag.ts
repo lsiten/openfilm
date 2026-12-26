@@ -11,7 +11,53 @@
  * Media pane: on `dragstart` call `setResourceDragData(e.dataTransfer, file)` (and `dragPicture(e)`), on `dragend`
  * `clearResourceDrag()`.
  */
+import type { Reference } from './references';
+
 export const RESOURCE_DRAG_TYPE = 'application/x-openfilm-resource';
+export const RESOURCE_DRAG_ITEMS_TYPE = 'application/x-openfilm-resource-items';
+
+// A folder in the shared library or another project has no path in this project.
+// Resolve it only for a drop into this window's chat. Never put native paths in
+// the transferable payload or accept paths supplied by an external drag.
+export const LOCAL_MEDIA_DRAG = 'application/x-openfilm-local-media';
+let localMedia: { token: string; paths: () => Promise<string[]> } | null = null;
+
+export function dragLocalMedia(data: Pick<DataTransfer, 'setData'>, paths: () => Promise<string[]>) {
+  const token = crypto.randomUUID();
+  localMedia = { token, paths };
+  data.setData(LOCAL_MEDIA_DRAG, token);
+}
+
+export function localMediaOf(data: Pick<DataTransfer, 'getData'>) {
+  return localMedia && data.getData(LOCAL_MEDIA_DRAG) === localMedia.token ? localMedia.paths : null;
+}
+
+// Something of the Library beside a film, let go of on what one writes to the AI: what it is said by there is asked for
+// only then (a file is brought into the project first), of the window the drag began in.
+export const SAID_DRAG = 'application/x-openfilm-said';
+let said: { token: string; references: () => Promise<Reference[] | null> } | null = null;
+
+/** `references`: null when what it is let go of for has begun already (a skill's own window). */
+export function dragSaid(data: Pick<DataTransfer, 'setData'>, references: () => Promise<Reference[] | null>) {
+  const token = crypto.randomUUID();
+  said = { token, references };
+  data.setData(SAID_DRAG, token);
+}
+
+export function saidOf(data: Pick<DataTransfer, 'getData'>) {
+  return said && data.getData(SAID_DRAG) === said.token ? said.references : null;
+}
+
+export function localMediaPaths(root: string, keys: readonly string[], saved: boolean): string[] {
+  if (!root) return [];
+  const separator = root.includes('\\') ? '\\' : '/';
+  return keys.flatMap(key => {
+    if (saved && !key.startsWith('saved/')) return [];
+    const parts = (saved ? key.slice('saved/'.length) : key).split('/');
+    if (parts.some(part => !part || part === '.' || part === '..' || /[\\\0]/.test(part) || (separator === '\\' && part.includes(':')))) return [];
+    return [root.replace(/[\\/]$/, '') + separator + parts.join(separator)];
+  });
+}
 
 export type ResourceKind = 'video' | 'image' | 'audio' | 'mg' | 'other';
 
@@ -43,7 +89,7 @@ export interface ResourceDragItem {
   fromProject?: string;
   /** Not a clip but what goes on one (a look, lib/library) or on a cut (a fade): dropped there, not on a track. */
   apply?: 'look' | 'fade';
-  /** A line of the library's words: what it says once put in (the timeline's preview of it says it too). */
+  /** Words of the library: what they say once put in (the timeline's preview says it too); '': a title made by a page of its own, saying what its tile says. */
   words?: string;
   /** A line of the library's words in a look of the person's own (a saved preset): its CSS variables. */
   vars?: Record<string, string>;
@@ -51,25 +97,34 @@ export interface ResourceDragItem {
 
 const KINDS: readonly ResourceKind[] = ['video', 'image', 'audio', 'mg', 'other'];
 
-let liveResourceDrag: ResourceDragItem | null = null;
+let liveResourceDrag: ResourceDragItem[] = [];
 
 export function peekResourceDrag(): ResourceDragItem | null {
+  return liveResourceDrag[0] ?? null;
+}
+
+export function peekResourceDragItems(): readonly ResourceDragItem[] {
   return liveResourceDrag;
 }
 
 export function clearResourceDrag(): void {
-  liveResourceDrag = null;
+  liveResourceDrag = [];
+  localMedia = null;
+  said = null;
 }
 
 export function setResourceDragData(
   data: Pick<DataTransfer, 'setData'>,
   file: ResourceDragItem,
+  files?: readonly ResourceDragItem[],
 ): void {
   const item = normalizeResourceDragItem(file);
-  liveResourceDrag = item;
   if (!item) return;
+  const items = [item, ...(files ?? []).map(normalizeResourceDragItem).filter((f): f is ResourceDragItem => f != null && f.path !== item.path)];
+  liveResourceDrag = items;
   data.setData(RESOURCE_DRAG_TYPE, JSON.stringify(item));
   data.setData('text/plain', item.path);
+  if (items.length > 1) data.setData(RESOURCE_DRAG_ITEMS_TYPE, JSON.stringify(items));
 }
 
 /* ── the picture that follows the pointer ──
@@ -77,12 +132,18 @@ export function setResourceDragData(
    should become the clip it will be (the timeline draws it where it lands). So the browser is given a blank one and the
    dragged element's copy follows the pointer here, hidden while the timeline shows the clip instead. */
 
-let picture: HTMLElement | null = null;
+let picture: { source: HTMLElement; holder: HTMLElement } | null = null;
+
+/** A folder is both draggable and a drop target. Never highlight it as a target for itself. */
+export function isDragSource(element: EventTarget): boolean {
+  return picture?.source === element;
+}
+
 const BLANK = typeof Image === 'undefined' ? null : Object.assign(new Image(), { src: 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7' });
 
 const follow = (e: DragEvent) => {
   /* the last dragover of some browsers says 0, 0 */
-  if (picture && (e.clientX || e.clientY)) picture.style.translate = `${e.clientX}px ${e.clientY}px`;
+  if (picture && (e.clientX || e.clientY)) picture.holder.style.translate = `${e.clientX}px ${e.clientY}px`;
 };
 /* let go where it came from (a panel marked `data-drag-home`: the library, the media pane), and nothing there takes
    it: taken as a drop that does nothing, so it ends at once. Refused, the browser would first fly its picture back to
@@ -96,7 +157,7 @@ const home = (e: DragEvent) => {
 const dropPicture = (e?: Event) => {
   /* let go at home: nothing done there (not its path typed into a field it was let go on) */
   if (e?.type === 'drop' && atHome(e)) e.preventDefault();
-  picture?.remove();
+  picture?.holder.remove();
   picture = null;
   document.removeEventListener('dragover', follow, true);
   document.removeEventListener('dragover', home);
@@ -108,19 +169,20 @@ const dropPicture = (e?: Event) => {
  * At `dragstart`: the element dragged (`e.currentTarget`) follows the pointer as it was grabbed, a little see-through,
  * in place of the browser's picture.
  */
-export function dragPicture(e: { currentTarget: EventTarget; dataTransfer: DataTransfer; clientX: number; clientY: number }): void {
+/** `own`: a picture made for it (placed from the pointer) instead of a copy of the element. */
+export function dragPicture(e: { currentTarget: EventTarget; dataTransfer: DataTransfer; clientX: number; clientY: number }, own?: HTMLElement): void {
   const from = e.currentTarget as HTMLElement;
   if (!BLANK || !(from instanceof HTMLElement)) return;
   dropPicture();
   const box = from.getBoundingClientRect();
-  const copy = from.cloneNode(true) as HTMLElement;
-  copy.style.cssText = `position:absolute;left:${box.left - e.clientX}px;top:${box.top - e.clientY}px;width:${box.width}px;height:${box.height}px;margin:0`;
+  const copy = own ?? from.cloneNode(true) as HTMLElement;
+  if (!own) copy.style.cssText = `position:absolute;left:${box.left - e.clientX}px;top:${box.top - e.clientY}px;width:${box.width}px;height:${box.height}px;margin:0`;
   const holder = document.createElement('div');
   holder.setAttribute('aria-hidden', 'true');
   holder.style.cssText = `position:fixed;left:0;top:0;z-index:2147483647;pointer-events:none;opacity:.85;translate:${e.clientX}px ${e.clientY}px`;
   holder.append(copy);
   document.body.append(holder);
-  picture = holder;
+  picture = { source: from, holder };
   e.dataTransfer.setDragImage(BLANK, 0, 0);
   document.addEventListener('dragover', follow, true);
   /* after the page's own handlers (bubbling): a place that takes the drop decides first */
@@ -131,7 +193,7 @@ export function dragPicture(e: { currentTarget: EventTarget; dataTransfer: DataT
 
 /** While the timeline draws the dragged thing as the clip it will be: its picture is not shown. */
 export function hideDragPicture(hidden: boolean): void {
-  if (picture) picture.style.visibility = hidden ? 'hidden' : '';
+  if (picture) picture.holder.style.visibility = hidden ? 'hidden' : '';
 }
 
 /**
@@ -153,6 +215,18 @@ export function readResourceDragData(
   } catch {
     return null;
   }
+}
+
+export function readResourceDragItems(
+  data: Pick<DataTransfer, 'getData'>,
+): ResourceDragItem[] {
+  try {
+    const parsed: unknown = JSON.parse(data.getData(RESOURCE_DRAG_ITEMS_TYPE) || 'null');
+    const items = Array.isArray(parsed) ? parsed.map(normalizeResourceDragItem).filter((f): f is ResourceDragItem => Boolean(f)) : [];
+    if (items.length) return items;
+  } catch { /* fall back to the single item */ }
+  const item = readResourceDragData(data);
+  return item ? [item] : [];
 }
 
 function normalizeResourceDragItem(value: unknown): ResourceDragItem | null {
@@ -184,7 +258,7 @@ function normalizeResourceDragItem(value: unknown): ResourceDragItem | null {
     ...(typeof item.saved === 'string' && item.saved ? { saved: item.saved } : {}),
     ...(typeof item.fromProject === 'string' && item.fromProject ? { fromProject: item.fromProject } : {}),
     ...(item.apply === 'look' || item.apply === 'fade' ? { apply: item.apply } : {}),
-    ...(typeof item.words === 'string' && item.words ? { words: item.words } : {}),
+    ...(typeof item.words === 'string' ? { words: item.words } : {}),
     ...(item.vars && typeof item.vars === 'object' && Object.values(item.vars).every((v) => typeof v === 'string') ? { vars: item.vars } : {}),
   };
 }

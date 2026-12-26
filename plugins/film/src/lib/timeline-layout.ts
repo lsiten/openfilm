@@ -10,7 +10,7 @@ import { clipSpan } from '../../lib/film-doc.mjs';
 import { fileStem, filmSrcIsLibrary, filmTrackBadges, filmTrackKind, filmTrackPrefix, type FilmBox } from './film.ts';
 
 import { DISPLAY_FPS, exactRate } from './timecode.ts';
-import { trimFence } from './timeline-drag.ts';
+import { localMsOf, type SpeedCurve } from './clip-clock.ts';
 
 /**
  * What film.html says about a clip beyond its placement. Only drag gestures and menus read these; placement never
@@ -102,10 +102,11 @@ export function zoomForPxPerMs(totalMs: number, width: number, pxPerMs: number):
   return clamp((pxPerMs * totalMs) / width, zoomMinOf(totalMs), zoomMaxOf(totalMs));
 }
 
-/** The time the canvas spans at this zoom: at least one view, so the ruler runs on past the end of the film. */
+/** Leave a quarter of the viewport after the last frame for the next drop. This space belongs to the ruler alone. */
 export function canvasTimeMs(totalMs: number, width: number, pxPerMs: number): number {
   if (!(pxPerMs > 0)) return Math.max(0, totalMs);
-  return Math.max(totalMs, width / pxPerMs);
+  const view = Math.max(0, width) / pxPerMs;
+  return Math.max(totalMs + view / 4, view);
 }
 
 /** The furthest the dragged clip (and those moving with it) reaches. 0 when nothing is being dragged. */
@@ -137,8 +138,7 @@ export function liveCanvasMs(args: {
 }
 
 /**
- * The thumb of the range bar under the timeline. Its width goes against the zoom: at 100% or less the film is all in
- * view, the thumb fills the bar and cannot move; above that it is bar / zoom, shortest at the highest zoom.
+ * The thumb covers the visible fraction of the scrollable canvas, including the space after the last clip.
  */
 export function filmZoomThumb(args: {
   zoom: number;
@@ -341,6 +341,20 @@ export function rulerMarks(fromMs: number, toMs: number, steps: RulerSteps): Rul
 
 /* ── Tracks and clips ─────────────────────────────────────────────────────── */
 
+/**
+ * The colors a person marks clips with on the timeline, as editors label them (#574): film.html's `data-label`, an
+ * attribute of Studio's own that says nothing to the film (SPEC §1), so it goes with the clip when it is moved, cut,
+ * copied or shared. Any other value is no label.
+ */
+export const CLIP_LABELS = ['red', 'orange', 'yellow', 'green', 'teal', 'blue', 'purple', 'pink'] as const;
+export type ClipLabel = (typeof CLIP_LABELS)[number];
+
+/** The label a clip of film.html carries (`data-label`), or null. */
+export function clipLabel(clip: Record<string, unknown> | undefined): ClipLabel | null {
+  const v = (clip?.attrs as Record<string, unknown> | undefined)?.['data-label'];
+  return typeof v === 'string' && (CLIP_LABELS as readonly string[]).includes(v) ? v as ClipLabel : null;
+}
+
 /** What a clip on the timeline is — the timeline's own grouping: its color and the kind of row it sits on. */
 export type TimelineBlockKind = 'mg' | 'video' | 'voice' | 'sfx' | 'music' | 'caption';
 
@@ -350,13 +364,17 @@ export interface TimelineBlock {
   generation?: 'running' | 'failed';
   /** The library's text (isLibraryText): the words it says, as its overrides set them; absent when they are its own. */
   words?: string;
-  /** A caption track's cue (lib/caption-blocks): its file and its id there. No clip of film.html, edited as one. */
-  cue?: { src: string; id: string };
+  /** A caption track's cue (lib/caption-blocks): its file, id, one-based line and film.html track. Edited as a clip. */
+  cue?: { src: string; id: string; index?: number; track?: number };
+  /** Its title is the name the person gave it (ownName), shown over its words or the library's name for it. */
+  named?: boolean;
   startMs: number;
   endMs: number;
   kind: TimelineBlockKind;
   /** Its bar's color, in place of its kind's (a layer's label, in Motion). */
   color?: string;
+  /** The color the person marked it with (film.html's `data-label`): its bar's, over any other. */
+  label?: ClipLabel;
   /** Where its keyframes are, ms from its start: marked on its bar (a layer's, in Motion). */
   keysMs?: readonly number[];
   /** Turned off (or on a hidden track): drawn see-through. */
@@ -398,6 +416,8 @@ export interface TimelineBlock {
   inMs?: number;
   /** Source ms per film ms (the clip's `speed`); absent = 1. The block covers `[inMs, inMs + length × speed)` of its source. */
   speed?: number;
+  /** Its speed over its time, `speed` the average (lib/clip-clock). */
+  curve?: SpeedCurve;
   /** The block plays the source range from its upper end. */
   reverse?: boolean;
   /** Gain in dB. */
@@ -433,6 +453,13 @@ export interface TimelineBlock {
   durRef?: string;
   /** It has no length (see TimelineClipMeta): the film cannot be drawn until it gets one. */
   noLength?: boolean;
+  /**
+   * Something of the Library tried on the film (lib/tried-place): `new`, no clip of the film but where the thing would
+   * lie; `lit`, a clip of the film it would change; `placed`, a clip that has just gone in.
+   */
+  tried?: 'new' | 'lit' | 'placed';
+  /** What kind of thing that is (`new`). */
+  triedOf?: string;
 }
 
 export interface TimelineTrack {
@@ -483,6 +510,8 @@ export interface TimelineTrack {
    * track (they cut no film there).
    */
   overlay?: boolean;
+  /** Where something tried would go between two clips of this row, or after one (lib/tried-place): a mark there. */
+  triedAt?: { ms: number; name: string; of: string };
   blocks: TimelineBlock[];
 }
 
@@ -505,6 +534,8 @@ export interface TimelineFilm {
     sourceDurMs?: number;
     /** The element millisecond the clip starts at. */
     inMs?: number;
+    /** A page's speed: its seconds per film second (absent = 1). */
+    speed?: number;
     box?: TimelineBlock['box'];
     size?: TimelineBlock['size'];
     z?: number;
@@ -524,7 +555,9 @@ export interface TimelineFilm {
     /** The source millisecond the clip starts at. */
     inMs?: number;
     speed?: number;
+    curve?: SpeedCurve;
     rate?: number;
+    reverse?: boolean;
     gainDb?: number;
     duck?: boolean;
     off?: boolean;
@@ -541,6 +574,7 @@ export interface TimelineFilm {
     durMs: number;
     inMs?: number;
     speed?: number;
+    curve?: SpeedCurve;
     reverse?: boolean;
     /** The file's whole length: how far the clip can still be pulled. */
     sourceDurMs?: number;
@@ -570,6 +604,8 @@ export interface TimelineFilm {
 interface Block {
   id: string;
   title: string;
+  nextMs?: number;
+  named?: boolean;
   words?: string;
   startMs: number;
   endMs: number;
@@ -582,6 +618,7 @@ interface Block {
   sourceDurMs?: number;
   inMs?: number;
   speed?: number;
+  curve?: SpeedCurve;
   reverse?: boolean;
   gainDb?: number;
   volume?: number;
@@ -627,6 +664,28 @@ export function blockTitleOf(block: { title: string; atRef?: string | undefined;
 
 /** The same row allocation is used when exporting Studio's row names. */
 const layered = layerBlocks;
+
+/** Right half of trimFence for a whole track, before splitting overlaps into rows. The earliest
+ * start at or after this one with a different block id wins. Equal starts fence each other. */
+function trimEnds(blocks: Block[]): void {
+  blocks.sort((a, b) => a.startMs - b.startMs);
+  let first: Block | undefined, other: Block | undefined;
+  for (let end = blocks.length; end > 0;) {
+    let i = end;
+    const start = blocks[end - 1]!.startMs;
+    do {
+      const b = blocks[--i]!;
+      if (first?.id !== b.id) other = first;
+      first = b;
+    } while (i > 0 && blocks[i - 1]!.startMs === start);
+    for (let j = i; j < end; j++) {
+      const b = blocks[j]!;
+      const next = first?.id === b.id ? other : first;
+      if (next) b.nextMs = Math.max(next.startMs, b.endMs);
+    }
+    end = i;
+  }
+}
 
 /**
  * Each clip where film.html puts it now.
@@ -675,8 +734,14 @@ function withDocTimes(film: TimelineFilm): TimelineFilm {
 
 /** Where a project keeps a text of the library once taken (server takeSaved: `saved/openfilm/text-<name>/`). */
 const LIBRARY_TEXT = 'saved/openfilm/text-';
-/** Whether a clip is one of the library's texts (a line of words, a name card, a callout…). */
-export const isLibraryText = (src: string | undefined): boolean => Boolean(src?.split('#')[0]?.startsWith(LIBRARY_TEXT));
+/**
+ * Whether a clip is one of the library's texts (a line of words, a name card, a callout…): the project's copy, or one
+ * that came in with a thing of Saved (a preset) or that a compound clip's film names from its folder (`../../saved/…`).
+ */
+export const isLibraryText = (src: string | undefined): boolean => {
+  const path = src?.split('#')[0] ?? '';
+  return path.startsWith(LIBRARY_TEXT) || path.includes(`/${LIBRARY_TEXT}`);
+};
 
 /** The words a clip's overrides give its page (each part's text), joined; null when none. */
 function overrideWords(clip: Record<string, unknown> | undefined): string | null {
@@ -754,8 +819,15 @@ function trimRoom(
   inMs?: number,
   speed = 1,
   reverse = false,
+  curve?: SpeedCurve,
 ): Pick<Block, 'room' | 'sourceDurMs'> {
   if (sourceDurMs == null) return {};
+  if (curve) {
+    /* at the speeds its curve says there */
+    const clip = { startMs: 0, endMs: durMs, inMs: inMs ?? 0, speed, reverse, curve };
+    const [head, tail] = reverse ? [sourceDurMs, 0] : [0, sourceDurMs];
+    return { room: { headMs: Math.max(0, -localMsOf(clip, head)), tailMs: Math.max(0, localMsOf(clip, tail) - durMs) }, sourceDurMs };
+  }
   const inPoint = Math.max(0, inMs ?? 0);
   /* the source's slack, in film ms: a sped-up clip reaches the end of its file sooner */
   const k = speed > 0 ? speed : 1;
@@ -769,8 +841,8 @@ function trimRoom(
   };
 }
 
-function speedOf(speed: number | undefined): Pick<Block, 'speed'> {
-  return speed != null && speed > 0 && speed !== 1 ? { speed } : {};
+function speedOf(speed: number | undefined, curve?: SpeedCurve): Pick<Block, 'speed' | 'curve'> {
+  return { ...(speed != null && speed > 0 && speed !== 1 ? { speed } : {}), ...(curve ? { curve } : {}) };
 }
 
 function soundBlockOf(s: TimelineFilm['sounds'][number]): Block {
@@ -788,9 +860,10 @@ function soundBlockOf(s: TimelineFilm['sounds'][number]): Block {
     ...(s.inMs ? { inMs: s.inMs } : {}),
     ...(s.clipId ? { clipId: s.clipId } : {}),
     ...(s.off ? { off: true } : {}),
-    ...speedOf(s.speed ?? s.rate),
+    ...speedOf(s.speed ?? s.rate, s.curve),
+    ...(s.reverse ? { reverse: true } : {}),
     ...audioExtras(s),
-    ...trimRoom(s.durMs, s.sourceDurMs, s.inMs, s.speed ?? s.rate),
+    ...trimRoom(s.durMs, s.sourceDurMs, s.inMs, s.speed ?? s.rate, s.reverse, s.curve),
     ...metaFields(s.meta),
   };
 }
@@ -842,9 +915,9 @@ function videoBlockOf(
     ...(anchor ? { anchor } : {}),
     ...(ownAudio ? { ownAudio: true } : {}),
     ...(v.streamsMissing?.length ? { streamsMissing: v.streamsMissing } : {}),
-    ...speedOf(v.speed),
+    ...speedOf(v.speed, v.curve),
     ...(v.reverse ? { reverse: true } : {}),
-    ...trimRoom(v.durMs, v.sourceDurMs, v.inMs, v.speed, v.reverse),
+    ...trimRoom(v.durMs, v.sourceDurMs, v.inMs, v.speed, v.reverse, v.curve),
     ...audioExtras(v),
     ...visualExtras(v),
     ...metaFields(v.meta),
@@ -865,6 +938,8 @@ export function layoutTracks(evaluated: TimelineFilm): TimelineTrack[] {
   const film = withDocTimes(evaluated);
   const disabled = new Set(docTracksOf(film.doc).flatMap((tr) => (Array.isArray(tr.clips) ? tr.clips : [])
     .filter((c) => c && typeof c === 'object' && c.disabled).map((c) => c.id)));
+  const labels = new Map(docTracksOf(film.doc).flatMap((tr) => (Array.isArray(tr.clips) ? tr.clips as Record<string, unknown>[] : []))
+    .flatMap((c) => { const label = typeof c?.id === 'string' ? clipLabel(c) : null; return label ? [[c.id as string, label] as const] : []; }));
   const tracks: TimelineTrack[] = [];
   interface DocRow {
     name: string; kind: string; blocks: Block[];
@@ -895,18 +970,35 @@ export function layoutTracks(evaluated: TimelineFilm): TimelineTrack[] {
   const sceneAnchor = new Map<string, TimelineBlock['anchor']>();
   /* a video's own size is on its scene (one is registered for every picture clip) */
   const sceneSize = new Map<string, NonNullable<TimelineBlock['size']>>();
+  // A location can occur more than once during an edit. Null means it has multiple
+  // sources, so there is always a scene with a different source at that key.
+  const byClip = new Map<string, string | null>();
+  const byLoc = new Map<string, string | null>();
+  const anonymous = new Map<string, string | null>();
+  const remember = (index: Map<string, string | null>, key: string, src: string) => {
+    const previous = index.get(key);
+    index.set(key, previous === undefined || previous === src ? src : null);
+  };
   for (const s of film.scenes) {
     if (s.loc && s.anchor) sceneAnchor.set(s.loc, s.anchor);
     if (s.loc && s.size) sceneSize.set(s.loc, s.size);
+    if (!s.src) continue;
+    if (s.clipId) remember(byClip, s.clipId, s.src);
+    if (s.loc) {
+      remember(byLoc, s.loc, s.src);
+      if (!s.clipId) remember(anonymous, s.loc, s.src);
+    }
   }
 
   /* a video playing inside a page carries the page's location and clip id: it belongs to the page's block; only a
      video placed on a track replaces its scene's window */
-  const mainVideos = film.videos.filter(video => !film.scenes.some(scene => {
-    if (!scene.src || scene.src === video.src) return false;
-    if (scene.clipId && video.clipId) return scene.clipId === video.clipId;
-    return Boolean(scene.loc && scene.loc === video.loc);
-  }));
+  const mainVideos = film.videos.filter((video) => {
+    const owner = video.clipId ? byClip.get(video.clipId) : undefined;
+    if (owner !== undefined && owner !== video.src) return false;
+    // Fall back to the location only when at least one side has no id.
+    const at = video.loc ? (video.clipId ? anonymous : byLoc).get(video.loc) : undefined;
+    return at === undefined || at === video.src;
+  });
 
   /* matched by loc, not by track kind: MG and footage can be neighbors on one picture track */
   const videoLocs = new Set<string>();
@@ -916,25 +1008,34 @@ export function layoutTracks(evaluated: TimelineFilm): TimelineTrack[] {
 
   const docClips = new Map(docTracksOf(film.doc).flatMap((t) => (Array.isArray(t.clips) ? t.clips as Record<string, unknown>[] : []))
     .filter((c) => typeof c?.id === 'string').map((c) => [c.id as string, c]));
+  /* a clip called by the name the person gave it, not its file's */
+  const named = (b: Block): Block => {
+    const own = ownName(b.clipId ? docClips.get(b.clipId) : undefined);
+    return own ? { ...b, title: own, named: true } : b;
+  };
   for (const s of film.scenes) {
     if (!s.track || s.durMs <= 0 || (s.loc != null && videoLocs.has(s.loc))) continue;
     claim(s.track.index, s.clipId);
     const words = isLibraryText(s.src) ? overrideWords(s.clipId ? docClips.get(s.clipId) : undefined) ?? fileStem(s.src ?? '') : null;
+    const own = ownName(s.clipId ? docClips.get(s.clipId) : undefined);
     take(s.track).blocks.push({
       id: s.key,
       ...(words != null ? { words } : {}),
       /* a clip is called by its file, as in any editor (its id is film.html's, shown in the inspector); a page's
          file name drops the extension: `.html` says what it is written in, not what the clip is */
-      title: fileStem(s.src ?? '') || s.clipId || fileStem(s.label),
+      title: own ?? (fileStem(s.src ?? '') || s.clipId || fileStem(s.label)),
+      ...(own ? { named: true } : {}),
       startMs: s.startMs,
       endMs: s.startMs + s.durMs,
       kind: 'mg',
       ...(s.loc ? { loc: s.loc } : {}),
       ...(s.anchor ? { anchor: s.anchor } : {}),
       /* an MG's right edge is unlimited (past its end it holds the last frame); its left edge stops at its start,
-         with or without a duration of its own (without the limit a left edge past 0 only slid the page along). A
-         thing of the library's is pulled out as far as there is room: it lengthens (film-shape: as a still) */
-      ...(filmSrcIsLibrary(s.src) ? {} : { room: { headMs: Math.max(0, s.inMs ?? 0) } }),
+         with or without a duration of its own (without the limit a left edge past 0 only slid the page along), at
+         its speed. A thing of the library's is pulled out as far as there is room: it lengthens (film-shape: as a
+         still) */
+      ...(filmSrcIsLibrary(s.src) ? {} : { room: { headMs: Math.max(0, s.inMs ?? 0) / (s.speed && s.speed > 0 ? s.speed : 1) } }),
+      ...speedOf(s.speed),
       ...visualExtras(s),
       ...(s.ownAudio ? { ownAudio: true } : {}),
       ...audioExtras(s),
@@ -949,12 +1050,15 @@ export function layoutTracks(evaluated: TimelineFilm): TimelineTrack[] {
      Matching by loc alone is not enough: right after a drop the film is evaluated before every clip carries its loc,
      and an unmatched sound would show as an extra audio track for a second. So a sound with no place in film.html, on
      the same file over exactly the same span as a video, is that video's sound. */
-  const videoSpans = new Map<string, { startMs: number; durMs: number }[]>();
-  for (const v of mainVideos) {
-    if (!v.track || v.durMs <= 0) continue;
-    const list = videoSpans.get(v.src) ?? [];
-    list.push({ startMs: v.startMs, durMs: v.durMs });
-    videoSpans.set(v.src, list);
+  const videoSpans = new Map<string, TimelineFilm['videos'][number][]>();
+  if (film.sounds.some((s) => !s.loc)) {
+    for (const v of mainVideos) {
+      if (!v.track || v.durMs <= 0) continue;
+      const list = videoSpans.get(v.src) ?? [];
+      list.push(v);
+      videoSpans.set(v.src, list);
+    }
+    for (const list of videoSpans.values()) list.sort((a, b) => a.startMs - b.startMs);
   }
   /* a video's own sound stays with its clip */
   const ownAudioOf = (s: TimelineFilm['sounds'][number]): boolean => {
@@ -962,9 +1066,20 @@ export function layoutTracks(evaluated: TimelineFilm): TimelineTrack[] {
     /* a sound that is a clip of film.html is one of its own, even of a video's file at the video's very seconds (its
        sound taken apart from the picture) */
     if (s.loc) return false;
-    return (videoSpans.get(s.src) ?? []).some(
-      (span) => Math.abs(span.startMs - s.startMs) <= 2 && Math.abs(span.durMs - s.durMs) <= 2,
-    );
+    const spans = videoSpans.get(s.src);
+    if (!spans) return false;
+    let lo = 0, hi = spans.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (s.startMs - spans[mid]!.startMs > 2) lo = mid + 1;
+      else hi = mid;
+    }
+    for (let i = lo; i < spans.length; i++) {
+      const span = spans[i]!;
+      if (span.startMs - s.startMs > 2) break;
+      if (Math.abs(span.durMs - s.durMs) <= 2) return true;
+    }
+    return false;
   };
   const videoHasOwnAudio = new Set<string>();
   for (const s of film.sounds) {
@@ -975,18 +1090,18 @@ export function layoutTracks(evaluated: TimelineFilm): TimelineTrack[] {
     if (!v.track || v.durMs <= 0) continue;
     claim(v.track.index, v.clipId);
     const size = v.loc ? sceneSize.get(v.loc) : undefined;
-    take(v.track).blocks.push(videoBlockOf(
+    take(v.track).blocks.push(named(videoBlockOf(
       size ? { ...v, size } : v,
       v.loc ? sceneAnchor.get(v.loc) : undefined,
       videoHasOwnAudio.has(`${v.src}@${Math.round(v.startMs)}`),
-    ));
+    )));
   }
 
   for (const s of film.sounds) {
     if (!s.track || !Number.isFinite(s.durMs) || s.durMs <= 0) continue;
     if (ownAudioOf(s)) continue;
     claim(s.track.index, s.clipId);
-    take(s.track).blocks.push(soundBlockOf(s));
+    take(s.track).blocks.push(named(soundBlockOf(s)));
   }
 
   /*
@@ -1056,9 +1171,10 @@ export function layoutTracks(evaluated: TimelineFilm): TimelineTrack[] {
     const hidden = Boolean(flags?.hidden);
     const muted = Boolean(flags?.muted);
     const locked = Boolean(flags?.locked);
-    const painted = (hidden ? blocks.map((b) => ({ ...b, off: true as const })) : blocks).map((b) => {
-      const nextMs = trimFence(b, blocks.filter((o) => o.id !== b.id)).endMs;
-      return { ...b, ...(nextMs != null ? { nextMs } : {}), ...(b.clipId && disabled.has(b.clipId) ? { disabled: true, off: true } : {}) };
+    trimEnds(blocks);
+    const painted = blocks.map((b) => {
+      const label = b.clipId ? labels.get(b.clipId) : undefined;
+      return { ...b, ...(hidden ? { off: true } : {}), ...(b.clipId && disabled.has(b.clipId) ? { disabled: true, off: true } : {}), ...(label ? { label } : {}) };
     });
     const layers = layered(painted);
     /* an empty track still takes a row: rows split on overlap, no clips is not no track */
@@ -1124,6 +1240,19 @@ export function layoutTracks(evaluated: TimelineFilm): TimelineTrack[] {
  * The name shown on a clip without an id (a row not on film.html): the file name with its extension
  * (`assets/videos/opening.mp4` → `opening.mp4`). A clip on film.html is shown by its id, which names it in the film.
  */
+/**
+ * The name a clip was given in Studio (`data-name`, the timeline's Rename), else the preset of the person's own it came
+ * in as (`data-preset`, a compound clip); null when it is called by its file.
+ */
+export function ownName(clip: Record<string, unknown> | undefined): string | null {
+  const attrs = clip?.attrs as Record<string, unknown> | undefined;
+  for (const key of ['data-name', 'data-preset']) {
+    const v = attrs?.[key];
+    if (typeof v === 'string' && v.trim()) return v.trim();
+  }
+  return null;
+}
+
 function nameOf(path: string): string {
   return path.split('/').pop() ?? path;
 }

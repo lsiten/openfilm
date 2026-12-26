@@ -2,7 +2,8 @@
  * film.html: what it says. The one reading of a project's edit, shared by everything that plays it: Studio (its
  * preview and its export), and `look` / `render` (the timeline, timeline.mjs). A film that one of them accepts the
  * other accepts, and the same clip lands at the same seconds and the same place in both. Plain JavaScript that imports
- * only media-kind.mjs (what kind of media a file is), served beside it, so a browser page can import it as it is.
+ * only media-kind.mjs (what kind of media a file is), clip-audio.mjs (how a clip's sound is changed) and speed-curve.mjs
+ * (the clock of a clip whose speed changes), served beside it, so a browser page can import it as it is.
  *
  * The file is HTML; what it says is a value (`{ stage, tracks: [{ clips }] }`), the one every reader and editor works
  * on. The file is read into that value and the value written back into the file, changing only what changed.
@@ -14,15 +15,19 @@
  *   clipSpan(clip, …)       → which seconds of its source a clip plays, and how long it lasts on the film
  *   pictureRect(kind, …)    → where a clip's picture lands on the stage (its `box`)
  */
+import { AUDIO_FIELDS, checkAudio } from './clip-audio.mjs';
 import { clipKind } from './media-kind.mjs';
+import { clockFilm, clockSource, clockSpeed, curveAverage, curveClock, curveOfText, curveProblem, curveText } from './speed-curve.mjs';
 
+/* how a clip's sound is changed: clip-audio.mjs's, given here with the rest of what a clip says */
+export * from './clip-audio.mjs';
 /* what kind of media a file is: the kernel's (media-kind.mjs), given here as before */
 export { clipKind, hasPicture, isPage, isStill, soundOnly } from './media-kind.mjs';
 
 export const FILM_FILE = 'film.html';
 /** The stage of a film that says none. */
 export const DEFAULT_STAGE = Object.freeze({ w: 1920, h: 1080 });
-/** A video's or a sound's `speed`: 0.1× to 100×, the range people expect of an editor; the export plays any of it. */
+/** A video's, a sound's or a page's `speed`: 0.1× to 100×, the range people expect of an editor; the export plays any of it. */
 export const SPEED_MIN = 0.1;
 export const SPEED_MAX = 100;
 /**
@@ -37,12 +42,20 @@ const TRIM_EPS = 1e-6;
 /* film.html's seconds are written to the millisecond, and Studio's timeline counts a file's length in whole
    milliseconds rounded down: a trim one millisecond past a file's length is its end */
 const PAST_END_EPS = 0.001 + TRIM_EPS;
+/* A container end, a browser's playable duration and a cut on the frame grid can be slightly
+   apart. Allow up to 50 ms of source time (a 24 fps frame plus rounding), only at the out
+   point of a clip that actually starts inside the file. Never move the next cut. */
+export const MEDIA_END_TOLERANCE = 0.05 + TRIM_EPS;
+export class MediaTrimError extends RangeError {}
+// A browser seek and its retries can advance by up to two milliseconds.
+const SEEK_MARGIN = 0.0021;
+export const lastMediaSeek = (from, end) => Math.max(from, end - SEEK_MARGIN);
 
 /**
- * What a sound is for: `sfx`, `music` and `voice` by a folder it is in (where openfilm get saves them:
+ * What a sound is for: `sfx`, `music` and `voice` by a folder it is in (where openfilm media get saves them:
  * assets/audio/sfx/, music/, vo/; an agent's own assets/sfx/ alike), the nearest one deciding; elsewhere a name that
- * says music (bed, music, song, loop…) or an effect (sfx, hit, whoosh…) decides; anything else (a video's own sound
- * among them) is a voice.
+ * says music (bed, music, song, loop…) or an effect (sfx, hit, whoosh…) decides, and the Library's say which they are;
+ * anything else (a video's own sound among them) is a voice.
  */
 export function soundRole(src) {
   const path = String(src).toLowerCase();
@@ -53,6 +66,9 @@ export function soundRole(src) {
     if (/^(vo|voices?|voice-?over|narration)$/.test(folder)) return 'voice';
   }
   const name = path.split('/').pop() ?? '';
+  /* one of the Library's says so itself, whatever else its name says (community-sound-music-box-…) */
+  const own = /^community-(music|sound)-/.exec(name)?.[1];
+  if (own) return own === 'music' ? 'music' : 'sfx';
   if (/(^|[^a-z])(bed|music|song|soundtrack|score|theme|loop|ambient|ambience|beat)([^a-z]|$)/.test(name)) return 'music';
   if (/(^|[^a-z])(sfx|fx|hit|whoosh|swoosh|riser|impact|ding|chime)([^a-z]|$)/.test(name)) return 'sfx';
   return 'voice';
@@ -93,10 +109,10 @@ const pair = (v, ok) => Array.isArray(v) && v.length === 2 && ok(v[0]) && ok(v[1
 
 /** The fields each kind of clip takes, in the order they are written back. */
 const CLIP_FIELDS = {
-  page: ['src', 'id', 'at', 'time', 'disabled', 'box', 'size', 'class', 'style', 'overrides', 'attrs'],
-  video: ['src', 'id', 'at', 'time', 'disabled', 'box', 'volume', 'speed', 'reverse', 'class', 'style', 'overrides', 'attrs'],
+  page: ['src', 'id', 'at', 'time', 'disabled', 'box', 'speed', 'size', 'class', 'style', 'overrides', 'attrs'],
+  video: ['src', 'id', 'at', 'time', 'disabled', 'box', 'volume', 'speed', 'speedCurve', 'reverse', 'class', 'style', 'overrides', 'attrs'],
   still: ['src', 'id', 'at', 'time', 'disabled', 'box', 'class', 'style', 'overrides', 'attrs'],
-  sound: ['src', 'id', 'sound', 'stream', 'at', 'time', 'disabled', 'volume', 'speed', 'overrides', 'attrs'],
+  sound: ['src', 'id', 'sound', 'stream', 'at', 'time', 'disabled', 'volume', 'speed', 'speedCurve', 'reverse', 'overrides', 'attrs'],
 };
 /** The most sounds a clip can name in one file (`#track=`). */
 export const STREAMS_MAX = 64;
@@ -104,14 +120,20 @@ export const STREAMS_MAX = 64;
 const KEPT_ATTRIBUTE = /^(alt|title|lang|dir|data-[a-z0-9-]+|aria-[a-z]+)$/;
 /** What a track keeps of its element that says nothing to the film: a name, a class, a description. */
 const KEPT_TRACK_ATTRIBUTE = /^(id|class|title|lang|dir|data-[a-z0-9-]+|aria-[a-z]+)$/;
-const OVERRIDE_FIELDS = ['at', 'n', 't', 's', 'r', 'style', 'lock', 'text', 'split', 'fade'];
+const OVERRIDE_FIELDS = ['at', 'n', 't', 's', 'r', 'style', 'lock', 'text', 'runs', 'split', 'fade', 'volume', 'audio', 'voiceClean', 'audioRepair'];
+/** The most points a clip's volume over its time has (its own entry's `volume`). */
+export const VOLUME_KEYS_MAX = 1000;
+/** A stretch of an override's words in a look of its own (its `runs`). */
+const RUN_FIELDS = ['from', 'to', 'style'];
+/** The most stretches one line of words is cut into. */
+const RUNS_MAX = 200;
 /** How an element's words animate part by part (an override's `split`). */
 const SPLIT_FIELDS = ['by', 'animation', 'stagger', 'start', 'order'];
 /** A key of an override's style: a CSS property in camelCase, or a custom property as CSS writes it (`--accent`). */
 const STYLE_KEY = /^(?:[a-zA-Z]{1,40}|--[A-Za-z0-9_-]{1,60})$/;
 const BOX_FIELDS = ['x', 'y', 'w', 'h', 'r'];
-/** The largest side a page is laid out at (`size`): a stage's. */
-const PAGE_SIZE_MAX = 8192;
+/** The largest side a page is laid out at (`size`): a stage's (a wall of screens is 10800 × 1080). */
+const PAGE_SIZE_MAX = 16384;
 /** A copy of `row` with only `fields`, in that order: what is written back reads the same every time. */
 const ordered = (row, fields) => Object.fromEntries(fields.filter((k) => row[k] !== undefined).map((k) => [k, row[k]]));
 const TRACK_FIELDS = ['clips', 'locked', 'hidden', 'muted', 'attrs', 'captions'];
@@ -141,16 +163,41 @@ function checkBox(v, where, problems) {
   if (v.r !== undefined && !isFinite(v.r)) problems.push(`${where}rotate has to be a number of degrees.`);
 }
 
+/** A clip's volume over its time: points of [second of its file, level, curve?], in order of time (SPEC §1). */
+function checkVolumeKeys(v, where, problems) {
+  if (!Array.isArray(v) || !v.length || v.length > VOLUME_KEYS_MAX || !v.every(isVolumePoint)) {
+    problems.push(`${where}volume is its level over its time, [[second of its file, level], …]: from 1 to ${VOLUME_KEYS_MAX} points, seconds 0 or more as #t= counts them, levels 0 or more (1 the file's own level); a point may name the curve to the next as a third: ${VOLUME_EASES.filter((e) => e !== 'linear').map((e) => `"${e}"`).join(', ')} (none: linear).`);
+    return;
+  }
+  for (let i = 1; i < v.length; i++) {
+    if (!(v[i][0] > v[i - 1][0])) { problems.push(`${where}volume's points go in order of time, each later than the one before (${v[i - 1][0]} s, then ${v[i][0]} s).`); return; }
+  }
+}
+
 function checkOverride(o, where, problems, kind) {
   if (!isObject(o)) { problems.push(`${where}an override has to be an object: { "at": "#title", … }.`); return; }
-  /* an entry without `at` is the clip's own: its fades */
+  /* an entry without `at` is the clip's own: its fades, and a video's or a sound's volume over its time and how its
+     sound is changed */
   if (o.at === undefined) {
-    unknownKeys(o, ['fade'], `${where}the clip's own entry (no at) holds fade only: `, problems);
-    if (!pair(o.fade, (v) => isFinite(v) && v >= 0)) problems.push(`${where}fade has to be [in, out]: seconds, 0 or more.`);
+    const heard = kind === 'video' || kind === 'sound';
+    unknownKeys(o, heard ? ['fade', 'volume', 'audio', 'voiceClean', 'audioRepair'] : ['fade'], `${where}the clip's own entry (no at) holds ${heard ? 'fade, volume, audio, voiceClean and audioRepair' : 'fade'} only: `, problems);
+    if (o.fade === undefined && (!heard || (o.volume === undefined && o.audio === undefined && o.voiceClean === undefined && o.audioRepair === undefined))) {
+      problems.push(`${where}the clip's own entry (no at) holds its fades, { "fade": [in, out] }${heard ? ', its volume over its time, { "volume": [[second of its file, level], …] }, or how its sound is changed, { "audio": { "denoise": 0.5 } }' : ''}.`);
+      return;
+    }
+    if (o.fade !== undefined && !pair(o.fade, (v) => isFinite(v) && v >= 0)) problems.push(`${where}fade has to be [in, out]: seconds, 0 or more.`);
+    if (heard && o.volume !== undefined) checkVolumeKeys(o.volume, where, problems);
+    if (heard && o.audio !== undefined) checkAudio(o.audio, where, problems);
+    if (heard && o.voiceClean !== undefined && !(typeof o.voiceClean === 'number' && o.voiceClean >= 0 && o.voiceClean <= 1)) {
+      problems.push(`${where}voiceClean must be a number from 0 to 1.`);
+    }
+    if (heard && o.audioRepair !== undefined && !isAudioRepair(o.audioRepair)) {
+      problems.push(`${where}audioRepair needs a project WAV, the original source, its stream number and optional settings from 0 to 100.`);
+    }
     return;
   }
   if (kind !== 'page') { problems.push(`${where}at names an element inside a web page; this clip is not one (its own entry has no at: { "fade": [in, out] }).`); return; }
-  unknownKeys(o, OVERRIDE_FIELDS.filter((k) => k !== 'fade'), where, problems);
+  unknownKeys(o, OVERRIDE_FIELDS.filter((k) => !['fade', 'volume', 'audio', 'voiceClean', 'audioRepair'].includes(k)), where, problems);
   if (typeof o.at !== 'string' || !o.at || o.at.length > 512) problems.push(`${where}at has to be a CSS selector of the element.`);
   if (o.n !== undefined && !(Number.isInteger(o.n) && o.n > 0)) problems.push(`${where}n has to be a whole number from 1.`);
   if (o.t !== undefined && !pair(o.t, isFinite)) problems.push(`${where}t has to be [x, y] in px.`);
@@ -158,14 +205,15 @@ function checkOverride(o, where, problems, kind) {
   if (o.r !== undefined && !isFinite(o.r)) problems.push(`${where}r has to be a number of degrees.`);
   if (o.style !== undefined) {
     const entries = isObject(o.style) ? Object.entries(o.style) : null;
-    /* a value up to 2000 characters: a mask's inline SVG (`mask-image: url("data:image/svg+xml,…")`) runs to a few hundred */
+    /* a value up to 2000 characters; a mask's (its inline SVG, and its stroke's in `filter`) more: a shape drawn by hand has many points */
     if (!entries || entries.length > 24
-      || !entries.every(([k, v]) => STYLE_KEY.test(k) && ((typeof v === 'string' && v.length <= 2000) || isFinite(v)))) {
+      || !entries.every(([k, v]) => STYLE_KEY.test(k) && ((typeof v === 'string' && v.length <= (k === 'mask-image' || k === 'filter' ? 24_000 : 2000)) || isFinite(v)))) {
       problems.push(`${where}style has to be at most 24 properties, camelCase or custom (--name), each text or a number.`);
     }
   }
   if (o.lock !== undefined && o.lock !== true) problems.push(`${where}lock is true, or not written.`);
   if (o.text !== undefined && (typeof o.text !== 'string' || o.text.length > 2000)) problems.push(`${where}text has to be text (at most 2000 characters).`);
+  if (o.runs !== undefined) checkRuns(o, where, problems);
   if (o.split !== undefined) {
     const sp = o.split;
     if (!isObject(sp)) { problems.push(`${where}split has to be { "by": "char", "animation": "rise .5s ease-out", "stagger": 0.04 }.`); return; }
@@ -176,6 +224,36 @@ function checkOverride(o, where, problems, kind) {
     if (sp.start !== undefined && !(isFinite(sp.start) && sp.start >= 0)) problems.push(`${where}split.start has to be seconds, 0 or more.`);
     if (sp.order !== undefined && !['forward', 'reverse', 'center', 'random'].includes(sp.order)) problems.push(`${where}split.order is "forward", "reverse", "center" or "random".`);
   }
+}
+
+/**
+ * An override's `runs`: stretches of its `text` in a look of their own, each { from, to, style }, from and to counting
+ * the text's characters (a line break one), to not included, in order and apart.
+ */
+function checkRuns(o, where, problems) {
+  if (typeof o.text !== 'string') { problems.push(`${where}runs style stretches of its text: write the words with them ("text").`); return; }
+  if (!Array.isArray(o.runs) || o.runs.length > RUNS_MAX) {
+    problems.push(`${where}runs has to be a list of at most ${RUNS_MAX} stretches: [{ "from": 0, "to": 2, "style": { "color": "#ffd400" } }].`);
+    return;
+  }
+  const length = [...o.text].length;
+  let end = 0;
+  o.runs.forEach((r, i) => {
+    const at = `${where}runs[${i}]: `;
+    if (!isObject(r)) { problems.push(`${at}a stretch has to be { "from": 0, "to": 2, "style": { … } }.`); return; }
+    unknownKeys(r, RUN_FIELDS, at, problems);
+    if (!(Number.isInteger(r.from) && Number.isInteger(r.to) && r.from >= 0 && r.to > r.from && r.to <= length)) {
+      problems.push(`${at}from and to are whole numbers of characters into the text (0 to ${length}, a line break one of them), to after from.`);
+      return;
+    }
+    if (r.from < end) problems.push(`${at}stretches go in order and apart: this one starts before the last one ends (${end}).`);
+    end = Math.max(end, r.to);
+    const entries = isObject(r.style) ? Object.entries(r.style) : null;
+    if (!entries || !entries.length || entries.length > 24
+      || !entries.every(([k, v]) => STYLE_KEY.test(k) && ((typeof v === 'string' && v.length <= 500) || isFinite(v)))) {
+      problems.push(`${at}style has to be 1 to 24 properties, camelCase or custom (--name), each text or a number.`);
+    }
+  });
 }
 
 /** One clip, checked for what its file is. Returns the clip with its fields in their written order. */
@@ -199,10 +277,22 @@ function readClip(raw, where, problems) {
     return null;
   }
   const before = problems.length;
-  /* times are kept to the millisecond (SPEC), in place like the ids (fillClipIds): what is written back is what was
-     read. Finer is noise no frame shows, and clips that touch would overlap by it */
-  if (typeof raw.at === 'number' && isFinite(raw.at)) raw.at = toMs(raw.at);
-  if (Array.isArray(raw.time)) raw.time = raw.time.map((v) => (typeof v === 'number' && isFinite(v) ? toMs(v) : v));
+  const rate = frameCutRate(raw);
+  if (macFrameCuts && rate && (kind === 'video' || kind === 'sound')) {
+    raw = { ...raw };
+    if (raw.at !== undefined) raw.at = markedTime(raw.at, rate);
+    if (Array.isArray(raw.time) && raw.time.every(Number.isFinite)) {
+      const times = raw.time.map((v) => markedTime(v, rate));
+      // Never turn an intentional sliver into an empty range or repair an invalid range.
+      if (times.length === 1 || (times.length === 2 && raw.time[1] > raw.time[0] && times[1] > times[0])) raw.time = times;
+    }
+  } else if (!rate) {
+    if (typeof raw.at === 'number' && isFinite(raw.at)) raw.at = toMs(raw.at);
+    if (Array.isArray(raw.time)) {
+      const seconds = kind === 'video' || kind === 'sound' ? (n) => explicitMediaFrame(n) ?? toMs(n) : toMs;
+      raw.time = raw.time.map((v) => (typeof v === 'number' && isFinite(v) ? seconds(v) : v));
+    }
+  }
   if (raw.at !== undefined && typeof raw.at !== 'number') {
     problems.push(`${at}at has to be a number of seconds from the film's start: work out the number before writing it.`);
     return null;
@@ -217,6 +307,7 @@ function readClip(raw, where, problems) {
   if (raw.time !== undefined) checkTime(raw.time, at, problems);
   if (raw.disabled !== undefined && raw.disabled !== true) problems.push(`${at}disabled is true, or not written.`);
   if (raw.reverse !== undefined && raw.reverse !== true) problems.push(`${at}reverse is true, or not written.`);
+  if (raw.reverse && kind === 'sound' && clipKind(raw.src) !== 'video') problems.push(`${at}reverse applies to videos only, including their detached sounds.`);
   /* the first sound is the one a file plays without a #track=: written so, it is not written */
   if (raw.stream === 1) { raw = { ...raw }; delete raw.stream; }
   if (raw.stream !== undefined && CLIP_FIELDS[kind].includes('stream') && !(Number.isInteger(raw.stream) && raw.stream >= 1 && raw.stream <= STREAMS_MAX)) {
@@ -226,6 +317,10 @@ function readClip(raw, where, problems) {
   if (raw.speed !== undefined && CLIP_FIELDS[kind].includes('speed') && !(isFinite(raw.speed) && raw.speed >= SPEED_MIN && raw.speed <= SPEED_MAX)) {
     problems.push(`${at}speed has to be a number from ${SPEED_MIN} to ${SPEED_MAX}.`);
   }
+  if (raw.speedCurve !== undefined && CLIP_FIELDS[kind].includes('speedCurve')) {
+    const wrong = curveProblem(raw.speedCurve, SPEED_MIN, SPEED_MAX);
+    if (wrong) problems.push(`${at}a speed curve ${wrong}, like [[2, 1], [3.4, 5], [6, 1]].`);
+  }
   if (raw.box !== undefined && kind !== 'sound') checkBox(raw.box, at, problems);
   if (raw.size !== undefined && !(isObject(raw.size) && Object.keys(raw.size).length === 2 && [raw.size.w, raw.size.h].every((v) => Number.isInteger(v) && v > 0 && v <= PAGE_SIZE_MAX))) {
     problems.push(`${at}size is the px a page is laid out at, whole numbers up to ${PAGE_SIZE_MAX}: { "w": 1920, "h": 1080 }.`);
@@ -234,8 +329,13 @@ function readClip(raw, where, problems) {
     /* no count: a page may have as many layers as it draws, and each the person changed is an entry */
     if (!Array.isArray(raw.overrides)) problems.push(`${at}overrides has to be a list.`);
     else {
-      /* fades to the millisecond, as every time is */
+      /* fades to the millisecond, as every time is; a volume's points too, their levels to a ten-thousandth (a curve
+         kept, linear's name dropped: it is none) */
       for (const o of raw.overrides) if (isObject(o) && Array.isArray(o.fade)) o.fade = o.fade.map((v) => (typeof v === 'number' && isFinite(v) ? toMs(v) : v));
+      for (const o of raw.overrides) {
+        if (!isObject(o) || o.at !== undefined || !Array.isArray(o.volume)) continue;
+        o.volume = o.volume.map((p) => (volumeShaped(p) ? volumePoint(toMs(p[0]), roundLevel(p[1]), p[2]) : p));
+      }
       raw.overrides.forEach((o, i) => checkOverride(o, `${at}overrides[${i}]: `, problems, kind));
       const own = raw.overrides.filter((o) => isObject(o) && o.at === undefined);
       if (own.length > 1) problems.push(`${at}overrides has one entry of the clip's own (without at), not ${own.length}.`);
@@ -256,12 +356,32 @@ function readClip(raw, where, problems) {
   const clip = ordered(raw, CLIP_FIELDS[kind]);
   if (clip.box) clip.box = ordered(clip.box, BOX_FIELDS);
   if (clip.size) clip.size = { w: clip.size.w, h: clip.size.h };
-  if (clip.overrides) clip.overrides = clip.overrides.map((o) => ordered(o, OVERRIDE_FIELDS));
+  if (clip.overrides) clip.overrides = clip.overrides.map((o) => ordered(o.audio ? { ...o, audio: ordered(o.audio, AUDIO_FIELDS) } : o, OVERRIDE_FIELDS));
   return clip;
 }
 
 /** Seconds, to the millisecond. @param {number} s */
 const toMs = (s) => Math.round(s * 1000) / 1000 || 0;
+// Standard video clocks whose timestamps can be written in a media fragment without a project frame marker.
+const SOURCE_CLOCKS = [
+  [24, 1], [25, 1], [30, 1], [48, 1], [50, 1], [60, 1], [100, 1], [120, 1],
+  [24000, 1001], [30000, 1001], [48000, 1001], [60000, 1001], [120000, 1001],
+];
+
+/** An explicitly written physical frame time, either exact or rounded to the nearest nanosecond.
+ * Ordinary millisecond cuts keep their side of the boundary. @param {number} value */
+function explicitMediaFrame(value) {
+  if (value === toMs(value) || value < 0) return null;
+  for (const [numerator, denominator] of SOURCE_CLOCKS) {
+    const tick = Math.round(value * numerator / denominator);
+    const seconds = tick * denominator / numerator;
+    if (value === seconds || value === Number(seconds.toFixed(9))) return seconds;
+  }
+  return null;
+}
+
+/** A level of a volume's point, to a ten-thousandth (a hundredth of a dB at the file's own level). @param {number} v */
+const roundLevel = (v) => Math.round(v * 1e4) / 1e4 || 0;
 
 /** A name without the dashes at its ends (by index: a pattern for it backtracks over a long run of them). */
 function trimDashes(/** @type {string} */ name) {
@@ -298,12 +418,48 @@ export const EFFECTS = Object.freeze({
   ay: { unit: 'px', rest: 0, syntax: '<length>', filter: null },
 });
 
+/**
+ * A picture's finish (SPEC.md `--of-sharpen`…), each a number in a custom property of its own, 0 when it does nothing:
+ * its least and its most. Drawn by finish.mjs; registered beside the effects, so keyframes ease them.
+ */
+export const FINISH = Object.freeze({
+  sharpen: { min: 0, max: 1 },
+  clarity: { min: -1, max: 1 },
+  grain: { min: 0, max: 1 },
+  vignette: { min: -1, max: 1 },
+});
+
+/**
+ * The numbers of a clip's mask (clip-mask.mjs), each in a custom property of its own (SPEC.md `--mask-x`…) that says it
+ * in the place of the one its `mask-image` draws; `none`, the mask's own. What a mask moves by: mask-motion.mjs draws it.
+ */
+export const MASK_NUMBERS = Object.freeze(/** @type {const} */ (['x', 'y', 'w', 'h', 'rotate', 'feather', 'radius']));
+
+/**
+ * The parts of a clip's color its keyframes move, each in a custom property of its own (SPEC.md `--color-exposure`…)
+ * that stands in the place of what its grade's files say, and how many numbers each is (0: a curve, its points' x and y
+ * in turn). What each is, and how a grade is with it: openfilm's color/moving.mjs. Not registered: a host works a color
+ * out from its keyframes itself, for moments ahead too (color-motion.mjs).
+ */
+export const COLOR_NUMBERS = Object.freeze(/** @type {const} */ ({
+  temperature: 1, tint: 1, exposure: 1, contrast: 1, highlights: 1, shadows: 1, whites: 1, blacks: 1, brilliance: 1, saturation: 1, vibrance: 1, fade: 1,
+  'red-hue': 1, 'red-saturation': 1, 'red-lightness': 1, 'orange-hue': 1, 'orange-saturation': 1, 'orange-lightness': 1,
+  'yellow-hue': 1, 'yellow-saturation': 1, 'yellow-lightness': 1, 'green-hue': 1, 'green-saturation': 1, 'green-lightness': 1,
+  'cyan-hue': 1, 'cyan-saturation': 1, 'cyan-lightness': 1, 'blue-hue': 1, 'blue-saturation': 1, 'blue-lightness': 1,
+  'purple-hue': 1, 'purple-saturation': 1, 'purple-lightness': 1, 'magenta-hue': 1, 'magenta-saturation': 1, 'magenta-lightness': 1,
+  lift: 4, gamma: 4, gain: 4, 'wheel-shadows': 3, 'wheel-midtones': 3, 'wheel-highlights': 3,
+  curve: 0, 'curve-red': 0, 'curve-green': 0, 'curve-blue': 0, filter: 1, lut: 1,
+}));
+
 /** The effects' custom properties registered in a window (the film's, a page's), so their keyframes ease. */
 export function registerEffects(win) {
   if (!win?.CSS?.registerProperty) return;
-  for (const [name, { unit, rest, syntax }] of Object.entries(EFFECTS)) {
-    try { win.CSS.registerProperty({ name: `--fx-${name}`, syntax, inherits: false, initialValue: `${rest}${unit}` }); } catch { /* already */ }
-  }
+  const register = (/** @type {{ name: string, syntax: string, initialValue: string }} */ property) => {
+    try { win.CSS.registerProperty({ ...property, inherits: false }); } catch { /* already */ }
+  };
+  for (const [name, { unit, rest, syntax }] of Object.entries(EFFECTS)) register({ name: `--fx-${name}`, syntax, initialValue: `${rest}${unit}` });
+  for (const name of Object.keys(FINISH)) register({ name: `--of-${name}`, syntax: '<number>', initialValue: '0' });
+  for (const name of MASK_NUMBERS) register({ name: `--mask-${name}`, syntax: '<number> | none', initialValue: 'none' });
 }
 
 /**
@@ -412,7 +568,7 @@ function readCaptions(raw, where, problems) {
   if (!isObject(raw)) { problems.push(`${where}: a caption track is a <track kind="captions" src="captions/….vtt">.`); return null; }
   const extra = Object.keys(raw).filter((k) => !CAPTION_FIELDS.includes(k));
   if (extra.length) { problems.push(`${where}: a caption track's <track> takes kind, src, srclang and label: ${extra.join(' · ')}`); return null; }
-  if (typeof raw.src !== 'string' || !/\.vtt$/i.test(raw.src.split(/[?#]/, 1)[0])) { problems.push(`${where}: a caption track's src is a WebVTT file (captions/….vtt).`); return null; }
+  if (typeof raw.src !== 'string' || !/\.vtt$/i.test(ADDRESS.test(raw.src) ? raw.src.split(/[?#]/, 1)[0] : raw.src)) { problems.push(`${where}: a caption track's src is a WebVTT file (captions/….vtt).`); return null; }
   const kind = raw.kind ?? 'captions';
   if (!CAPTION_KINDS.includes(kind)) { problems.push(`${where}: a caption track's kind is captions or subtitles.`); return null; }
   for (const k of ['srclang', 'label']) if (raw[k] !== undefined && typeof raw[k] !== 'string') { problems.push(`${where}: ${k} is text.`); return null; }
@@ -428,19 +584,66 @@ export function parseFilm(value) {
 
 /* ── timing ──────────────────────────────────────────────────────────────── */
 
-/** The rate a clip plays its source at: 1 for web pages and stills, which have no `speed`. */
+/**
+ * The rate a clip plays its source at: a video's, a sound's or a page's `speed` (a page's frame(t) asked for its
+ * seconds that much faster, a film in the film heard so too); 1 for stills, which have no time of their own.
+ */
 export function clipSpeed(clip) {
-  const kind = kindOf(clip);
-  if (kind === 'page' || kind === 'still') return 1;
+  if (kindOf(clip) === 'still') return 1;
   const v = clip.speed;
   return isFinite(v) && v >= SPEED_MIN && v <= SPEED_MAX ? v : 1;
 }
 
-/** A trimmed clip whose entire span is outside the source ranges being drawn. */
+/** The frame grid of a clip split by the editor. Other clips retain their original timebase. */
+export function frameCutRate(clip) {
+  return validCutRate(clip.attrs?.['data-openfilm-frame-cut']);
+}
+
+function validCutRate(value) {
+  const rate = Number(value);
+  return Number.isFinite(rate) && rate >= 1 && rate <= 120 ? rate : 0;
+}
+
+// Generated Mac edits can spell 2/30 as 0.0666666667. At the exact seek time
+// the old clip has ended, but the next one has yet to start. Recover only
+// decimal spellings on the declared frame grid, including a truncated last digit.
+const macFrameCuts = globalThis.process?.platform
+  ? globalThis.process.platform === 'darwin' : /^Mac/.test(globalThis.navigator?.platform ?? '');
+
+function markedTime(value, rate) {
+  if (!Number.isFinite(value) || value <= 0) return value;
+  const frame = Math.round(value * rate) / rate;
+  if (frame === value || frame === 0 || !Number.isFinite(frame)) return value;
+  return value === Number(frame.toFixed(9)) || value === Number(frame.toFixed(10)) ||
+    value === Math.floor(frame * 1e10) / 1e10 ? frame : value;
+}
+
+/** Adding a trim to a nonzero source in point and subtracting it again can leave a frame boundary one ULP late. */
+export function clipEnd(clip, length) {
+  const at = clip.at ?? 0;
+  const end = at + length;
+  const rate = frameCutRate(clip);
+  // An ordinary millisecond trim can also end on a display sample. Compute the
+  // authored end in integer milliseconds so a one-frame gap stays blank.
+  if (!rate && clip.time?.length === 2 && clipSpeed(clip) === 1) {
+    const [from, to] = clip.time;
+    if (length === to - from && [at, from, to].every((v) => Number.isSafeInteger(Math.round(v * 1000)) && Math.round(v * 1000) / 1000 === v)) {
+      return (Math.round(at * 1000) + Math.round(to * 1000) - Math.round(from * 1000)) / 1000;
+    }
+  }
+  if (!rate || !Number.isFinite(end)) return end;
+  const frame = Math.round(end * rate) / rate;
+  const sourceTime = Math.max(...(clip.time ?? [0])) / clipSpeed(clip);
+  const tolerance = 4 * Number.EPSILON * Math.max(1, end, sourceTime);
+  return Math.abs(frame - end) <= tolerance ? frame : end;
+}
+
+/** A clip starting after every selection needs no duration to rule it out. */
 export function clipOutsideRanges(clip, ranges) {
-  if (!ranges?.length || clip.time?.length !== 2) return false;
+  if (!ranges?.length) return false;
   const start = clip.at ?? 0;
-  const end = start + (clip.time[1] - clip.time[0]) / clipSpeed(clip);
+  if (clip.time?.length !== 2) return ranges.every(([, to]) => start >= to);
+  const end = clipEnd(clip, (clip.time[1] - clip.time[0]) / clipSpeed(clip));
   return ranges.every(([from, to]) => start >= to || end <= from);
 }
 
@@ -452,8 +655,8 @@ export function clipOutsideRanges(clip, ranges) {
  * for a page without a duration, which has no end either: its `time` is its length too.
  *
  * Returns `{ from, to, speed, length }`: the source seconds [from, to) and the film seconds the clip takes,
- * `(to − from) / speed`. A web page may run past its own end (it holds its last frame); a file may not. Throws, with
- * the clip named by `where`, when the trim is impossible.
+ * `(to − from) / speed`. A page can hold its last frame. For small file duration discrepancies
+ * `lastSeek` limits seeks without shortening the edit. A larger error names the clip.
  */
 export function clipSpan(clip, native, where = 'clip') {
   const kind = kindOf(clip);
@@ -477,27 +680,91 @@ export function clipSpan(clip, native, where = 'clip') {
   }
   const to = time[1] ?? native;
   if (from < -TRIM_EPS) throw new Error(`${where}: #t=${from},… starts below 0 (#t= is a part of the file, within [0, its length]).`);
-  if (to + TRIM_EPS < from) throw new Error(`${where}: #t=${from},${to} has to end after it starts.`);
+  let lastSeek;
   if (kind !== 'page' && isFinite(native) && native > 0) {
-    if (to > native + PAST_END_EPS) throw new Error(`${where}: #t=${from},${to} ends past the file's length of ${native} s (#t= is a part of the file, within [0, its length]).`);
-    if (from > native + PAST_END_EPS) throw new Error(`${where}: #t=${from},${to} starts past the file's length of ${native} s (#t= is a part of the file, within [0, its length]).`);
+    if (from >= native && !(from === to && from <= native + PAST_END_EPS)) throw Object.assign(new MediaTrimError(`${where}: #t=${from},${to} starts past the file's length of ${native} s (#t= is a part of the file, within [0, its length]).`), { filmTrimPastEndClip: clip.id });
+    if (to > native + MEDIA_END_TOLERANCE) throw Object.assign(new MediaTrimError(`${where}: #t=${from},${to} ends past the file's length of ${native} s (#t= is a part of the file, within [0, its length]).`), { filmTrimPastEndClip: clip.id });
+    if (to > native && from < native) lastSeek = lastMediaSeek(from, native);
   }
+  if (to + TRIM_EPS < from) throw new Error(`${where}: #t=${from},${to} has to end after it starts.`);
   const speed = clipSpeed(clip);
-  return { from, to, speed, length: (to - from) / speed };
+  const clock = clip.speedCurve && to > from && CLIP_FIELDS[kind].includes('speedCurve') ? curveClock(clip.speedCurve, from, to, speed) : null;
+  return { from, to, speed, length: (to - from) / speed, ...(clock ? { clock } : {}), ...(lastSeek != null ? { lastSeek } : {}) };
 }
+
+/** The mark of a page clip that goes round: past the page's own end it begins again, for as long as the clip shows. */
+export const LOOP_ATTR = 'data-openfilm-loop';
+
+/** The second of its file a clip shows `localSec` into its span, played forward or (`reverse`) backwards: at its speed, and by its curve when it has one. */
+export const playedAt = (span, localSec, reverse) => (span.clock
+  ? clockSource(span.clock, reverse ? span.length - localSec : localSec)
+  : reverse ? span.to - localSec * span.speed : span.from + localSec * span.speed);
+
+/** How far into its span on the film a clip shows second `sourceSec` of its file. */
+export const filmSecondOf = (span, sourceSec, reverse = false) => {
+  const speed = span.speed > 0 ? span.speed : 1;
+  const forward = span.clock ? clockFilm(span.clock, sourceSec) : (sourceSec - span.from) / speed;
+  return reverse ? (span.to - span.from) / speed - forward : forward;
+};
+
+/** The speed a clip plays at `localSec` into its span: its `speed`, or what its curve says there. */
+export const speedAt = (span, localSec, reverse = false) => (span.clock ? clockSpeed(span.clock, reverse ? span.length - localSec : localSec) : span.speed ?? 1);
 
 /**
  * The source second a clip shows `localSec` into the film's span of it. A web page past its own end holds its last
- * frame (`native` − 1 ms: the page's frame(t) takes t in [0, duration)).
+ * frame (`native` − 1 ms: the page's frame(t) takes t in [0, duration)), or begins again when its clip says so
+ * (LOOP_ATTR).
  */
 export function sourceAt(span, localSec, clip, native) {
   /* A backward seek starts just inside the previous frame. The host and seek retries can add up to 2 ms. */
-  if (clip.reverse) return Math.max(span.from, span.to - localSec * span.speed - 0.0021);
-  const t = span.from + localSec * span.speed;
-  return kindOf(clip) === 'page' && isFinite(native) ? Math.max(0, Math.min(t, native - 1e-3)) : t;
+  const t = clip.reverse ? Math.max(span.from, playedAt(span, localSec, true) - SEEK_MARGIN) : playedAt(span, localSec, false);
+  if (span.lastSeek != null) return Math.min(t, span.lastSeek);
+  if (kindOf(clip) !== 'page' || !isFinite(native)) return t;
+  /* a time a hair short of the end is the end (a film's seconds are sums): the round begins, not its last frame again */
+  const round = clip.attrs?.[LOOP_ATTR] !== undefined && native > 0 && t > native - 1e-6 ? Math.max(0, t - native * Math.floor((t + 1e-6) / native)) : t;
+  return Math.max(0, Math.min(round, native - 1e-3));
 }
 
 /* ── fades ───────────────────────────────────────────────────────────────── */
+
+/** A repair is a full-length WAV beside the original media. A nested film names its media from its own folder. */
+export function isAudioRepair(value) {
+  return isObject(value) && typeof value.src === 'string' && /\.wav$/i.test(value.src)
+    && !/^[\/]|[\\:\x00-\x1f]/.test(value.src) && value.src.replace(/^(\.\.\/)+/, '').split('/').every((p) => p && !p.startsWith('.'))
+    && typeof value.source === 'string' && value.source.length > 0 && value.source !== value.src
+    && Number.isInteger(value.stream) && value.stream >= 1 && value.stream <= STREAMS_MAX
+    && Object.keys(value).every((k) => ['src', 'source', 'stream', 'settings'].includes(k))
+    && (value.settings === undefined || (isObject(value.settings) && Object.entries(value.settings).every(([k, v]) =>
+      ['denoise', 'wind', 'room', 'declip'].includes(k) && isFinite(v) && v >= 0 && v <= 100)));
+}
+
+/** A different file or stream must never inherit the repaired samples of the previous one. */
+export function audioRepairOf(clip) {
+  const repair = Array.isArray(clip?.overrides) && clip.overrides.find(o => o && o.at === undefined)?.audioRepair;
+  return isAudioRepair(repair) && repair.source === clip.src && repair.stream === (clip.stream ?? 1) ? repair : null;
+}
+
+/** Both paths in a repair follow the original when moving clips between timeline folders. */
+export function mapClipSources(clip, move) {
+  const src = move(clip.src);
+  const repair = audioRepairOf(clip);
+  if (!repair) return { ...clip, src };
+  const overrides = clip.overrides.map(o => o.audioRepair === repair
+    ? { ...o, audioRepair: { ...repair, src: move(repair.src), source: src } } : o);
+  return { ...clip, src, overrides };
+}
+
+/** An explicit role wins. A repair inherits the original file's stem instead of that of the generated WAV. */
+export function clipMix(clip) {
+  const amount = clip.overrides?.find((o) => o.at === undefined)?.voiceClean;
+  const label = clip.attrs?.['data-sound-role'];
+  const role = label === 'ambience' ? 'sfx' : label === 'mixed' ? 'footage' : label;
+  const fallback = audioRepairOf(clip) && (clipKind(clip.src) === 'video' ? 'footage' : soundRole(clip.src));
+  return {
+    ...(['music', 'voice', 'sfx', 'footage'].includes(role) ? { role } : fallback ? { role: fallback } : {}),
+    ...(typeof amount === 'number' && amount > 0 && amount <= 1 ? { chain: [{ name: 'voice-clean', amount }] } : {}),
+  };
+}
 
 /** A clip's fades, `[in, out]` in seconds (its overrides' entry without `at`), or null when it has none. */
 export function clipFade(clip) {
@@ -519,6 +786,144 @@ export function fadeGain(local, length, fade) {
   if (fin > 0) g = Math.min(g, local / fin);
   if (fout > 0) g = Math.min(g, (length - local) / fout);
   return Math.max(0, Math.min(1, g));
+}
+
+/* ── easings ──────────────────────────────────────────────────────────────── */
+
+/** The easings a keyframe offers, by name, as CSS (clip-motion.mjs; a volume point takes all but hold, VOLUME_EASES). */
+export const EASES = {
+  linear: 'linear',
+  'ease-in': 'cubic-bezier(0.42, 0, 1, 1)',
+  'ease-out': 'cubic-bezier(0, 0, 0.58, 1)',
+  'ease-in-out': 'cubic-bezier(0.42, 0, 0.58, 1)',
+  hold: 'steps(1, end)',
+};
+
+/** A cubic bezier easing at x (0–1). */
+function bezier(/** @type {number[]} */ [x1, y1, x2, y2], /** @type {number} */ x) {
+  const at = (/** @type {number} */ a, /** @type {number} */ b, /** @type {number} */ s) => 3 * a * s * (1 - s) ** 2 + 3 * b * s * s * (1 - s) + s ** 3;
+  let lo = 0, hi = 1;
+  for (let i = 0; i < 30; i++) { const mid = (lo + hi) / 2; if (at(x1, x2, mid) < x) lo = mid; else hi = mid; }
+  return at(y1, y2, (lo + hi) / 2);
+}
+/** How far an easing (a name of EASES, or CSS) has gone at x (0–1). */
+export function eased(/** @type {string | undefined} */ ease, /** @type {number} */ x) {
+  const name = ease && ease in EASES ? EASES[/** @type {keyof EASES} */ (ease)] : ease ?? 'linear';
+  if (name === 'linear') return x;
+  if (name.startsWith('steps')) return x < 1 ? 0 : 1;
+  const args = bezierArgs(name);
+  return args ? bezier(args.split(',').map(Number), x) : x;
+}
+/**
+ * What the first `cubic-bezier(…)` with something in it says, as `/cubic-bezier\(([^)]+)\)/` finds it, in one pass
+ * (null: none, or none closed).
+ */
+function bezierArgs(/** @type {string} */ name) {
+  for (let at = name.indexOf('cubic-bezier('); at >= 0; at = name.indexOf('cubic-bezier(', at + 1)) {
+    const from = at + 'cubic-bezier('.length, close = name.indexOf(')', from);
+    if (close < 0) return null;
+    if (close > from) return name.slice(from, close);
+  }
+  return null;
+}
+
+/* ── volume over time ────────────────────────────────────────────────────── */
+
+/**
+ * The curves a volume point's stretch to the next takes (SPEC §1), by name as EASES has them: linear (written as
+ * nothing), ease-in (starts slow), ease-out (ends slow), ease-in-out (both).
+ */
+export const VOLUME_EASES = Object.freeze(/** @type {const} */ (['linear', 'ease-in', 'ease-out', 'ease-in-out']));
+/** A curve heard backwards (a reversed clip plays its stretches from their end): slow start and slow end trade places. */
+const BACKWARDS = /** @type {Record<string, string>} */ ({ 'ease-in': 'ease-out', 'ease-out': 'ease-in', 'ease-in-out': 'ease-in-out' });
+export const backwardsEase = (/** @type {string | undefined} */ ease) => (ease ? BACKWARDS[ease] : undefined);
+/** Shaped as a volume point: `[second, level]`, or `[second, level, curve]`. */
+function volumeShaped(/** @type {unknown} */ p) {
+  return Array.isArray(p) && (p.length === 2 || (p.length === 3 && VOLUME_EASES.includes(p[2]))) && isFinite(p[0]) && isFinite(p[1]);
+}
+/** A volume point as film.html writes it: shaped as one, each number 0 or more. */
+function isVolumePoint(/** @type {unknown} */ p) {
+  return volumeShaped(p) && p[0] >= 0 && p[1] >= 0;
+}
+/** A point with its curve when it has one (linear: none). */
+const volumePoint = (/** @type {number} */ x, /** @type {number} */ v, /** @type {unknown} */ ease) => (
+  /** @type {[number, number] | [number, number, string]} */ (typeof ease === 'string' && ease !== 'linear' && BACKWARDS[ease] ? [x, v, ease] : [x, v]));
+
+/**
+ * A video's or a sound's volume over its time (its overrides' entry without `at`, `volume`): its points, each
+ * `[second of its file, level]` in order of time, and the curve of its stretch to the next as a third when it is not
+ * linear, or null when it has none (SPEC §1).
+ * @returns {([number, number] | [number, number, string])[] | null}
+ */
+export function clipVolumeKeys(clip) {
+  const own = Array.isArray(clip?.overrides) ? clip.overrides.find((o) => isObject(o) && o.at === undefined) : null;
+  const keys = own?.volume;
+  if (!Array.isArray(keys) || !keys.length || !keys.every(isVolumePoint)) return null;
+  return keys.map((p) => volumePoint(p[0], p[1], p[2]));
+}
+
+/**
+ * The level of a line of points `[x, level, curve?]` (in order of x) at `x`: the first point's before it, the last
+ * one's after it, and between two from one to the next with its cube root changing at a steady rate, as the volume
+ * line is drawn (close to a steady change in decibels, and reaching silence); or, when the first of the two names a
+ * curve (ease-in, ease-out, ease-in-out), at the rate that curve gives, as a keyframe's easing does. SPEC §1.
+ * @param {readonly (readonly [number, number, string?])[] | null | undefined} points @param {number} x
+ */
+export function levelAt(points, x) {
+  if (!points?.length) return 1;
+  if (!(x > points[0][0])) return points[0][1];
+  for (let i = 1; i < points.length; i++) {
+    if (x < points[i][0]) {
+      const [a, va, ease] = points[i - 1], [b, vb] = points[i];
+      const ca = Math.cbrt(va), cb = Math.cbrt(vb);
+      if (ease && ease !== 'linear') return (ca + (cb - ca) * eased(ease, (x - a) / (b - a))) ** 3;
+      return (ca + ((cb - ca) * (x - a)) / (b - a)) ** 3;
+    }
+  }
+  return points[points.length - 1][1];
+}
+
+/**
+ * Points of a volume over time within a part of the file, `time` a clip's `[start, end]` (`[start]` or none: to its
+ * end), with a point at each edge the line goes on past: on the line there where it is straight, the point beyond the
+ * edge where it curves (its curve is the stretch's whole, so the half hears what it heard).
+ * @param {[number, number, string?][]} keys @param {unknown} time @returns {[number, number, string?][]}
+ */
+export function volumeKeysWithin(keys, time) {
+  const part = Array.isArray(time) ? /** @type {number[]} */ (time) : [];
+  const lo = Number(part[0] ?? 0), hi = part.length === 2 ? Number(part[1]) : Infinity;
+  const eps = 1e-6;
+  const out = keys.filter(([s]) => s >= lo - eps && s <= hi + eps);
+  /* the last point before the part, and the first after it; the stretch going on past the end starts at the last
+     point up to the end */
+  const before = keys.filter(([s]) => s < lo - eps).at(-1);
+  const after = Number.isFinite(hi) ? keys.find(([s]) => s > hi + eps) : undefined;
+  const into = keys.filter(([s]) => s <= hi + eps).at(-1);
+  if (before && !(out.length && Math.abs(out[0][0] - lo) <= eps)) out.unshift(before[2] ? before : [lo, levelAt(keys, lo)]);
+  if (after && !(out.length && Math.abs(/** @type {[number, number]} */ (out.at(-1))[0] - hi) <= eps)) out.push(into?.[2] ? after : [hi, levelAt(keys, hi)]);
+  return out;
+}
+
+/**
+ * A clip's volume points as its sound plays them: `[seconds into the clip on the film, level, curve?]`, in order of
+ * that time, from its file's seconds (`span` its clipSpan: from its `#t=` start, at its speed or by its speed curve,
+ * backwards when reversed: then each stretch's curve is the one of the stretch it plays backwards, its slow start its
+ * slow end).
+ * Points outside the part it plays are kept: the line through its edges is theirs. Null without any.
+ * @param {{ overrides?: readonly unknown[], reverse?: boolean } | null | undefined} clip
+ * @param {{ from: number, to: number, speed: number, clock?: [number, number, number][] }} span
+ * @returns {([number, number] | [number, number, string])[] | null}
+ */
+export function clipLevels(clip, span) {
+  const keys = clipVolumeKeys(clip);
+  if (!keys) return null;
+  const u = (/** @type {number} */ s) => Math.round(filmSecondOf(span, s, Boolean(clip?.reverse)) * 1e6) / 1e6;
+  if (!clip?.reverse) return keys.map(([s, v, ease]) => volumePoint(u(s), v, ease));
+  const n = keys.length;
+  return keys.map((_, j) => {
+    const [s, v] = keys[n - 1 - j];
+    return volumePoint(u(s), v, backwardsEase(keys[n - 2 - j]?.[2]));
+  });
 }
 
 /** A clip's fades fitted to its `length` (see fadeGain), or null. @returns {[number, number] | null} */
@@ -633,15 +1038,15 @@ const keyframesText = (/** @type {string} */ name, /** @type {string} */ body) =
 const KEYFRAMES_NAME = /^-?[A-Za-z_][\w-]*$/;
 /** A clip's attributes, each with what it says. */
 /** What a clip may say: SPEC.md §1 and the film skill (plugins/film/skills/film) name each, as tested (plugins/film/lib/film-skill.test.mjs). */
-export const CLIP_ATTRIBUTES = new Set(['id', 'src', 'at', 'disabled', 'speed', 'reverse', 'volume', 'muted', 'size', 'class', 'style', 'overrides']);
+export const CLIP_ATTRIBUTES = new Set(['id', 'src', 'at', 'disabled', 'speed', 'speed-curve', 'reverse', 'volume', 'muted', 'size', 'class', 'style', 'overrides']);
 
 /** What one kind of clip does not take, and why. */
 const NO_SOUND = 'has no sound: a sound is a clip of its own, an <audio> (or a <video>\'s own sound)';
 const PAGE_ONLY = 'size is the px a web page is laid out at: a file has its own size.';
 const NOT_OF_KIND = {
-  page: { volume: `a page ${NO_SOUND}.`, muted: `a page ${NO_SOUND}.`, speed: 'a page has no speed: its own frame(t) decides how fast it moves.' },
+  page: { volume: `a page ${NO_SOUND}.`, muted: `a page ${NO_SOUND}.`, 'speed-curve': 'a speed curve is for footage, a video or a sound: a page moves by its own frame(t), and takes one speed.' },
   video: { size: PAGE_ONLY },
-  still: { volume: `a still ${NO_SOUND}.`, muted: `a still ${NO_SOUND}.`, speed: 'a still has no speed: it holds for as long as its #t=0,length.', size: PAGE_ONLY },
+  still: { volume: `a still ${NO_SOUND}.`, muted: `a still ${NO_SOUND}.`, speed: 'a still has no speed: it holds for as long as its #t=0,length.', 'speed-curve': 'a still has no speed: it holds for as long as its #t=0,length.', size: PAGE_ONLY },
   sound: { style: 'a sound has no look: it is heard, not seen.', size: PAGE_ONLY },
 };
 
@@ -662,6 +1067,7 @@ const ATTRIBUTE_HINTS = {
   height: 'style="height: …px" (stage px)',
   rate: 'speed="…"',
   playbackrate: 'speed="…"',
+  'speed-ramp': 'speed-curve="2 1, 3.4 5, 6 1" (seconds of the file, and the speed at each)',
   gain: 'volume="…" (1 is the file\'s own level, 0 silent)',
   autoplay: 'nothing: the film plays its clips itself',
   controls: 'nothing: the film plays its clips itself',
@@ -746,10 +1152,14 @@ function markup(text) {
         if (q === '"' || q === "'") {
           const close = text.indexOf(q, k + 1);
           const stop = close < 0 ? text.length : close;
+          attr.valueStart = k + 1;
+          attr.valueEnd = stop;
           attr.value = decode(text.slice(k + 1, stop));
           j = Math.min(text.length, stop + 1);
         } else {
           const bare = /^[^\s>]*/.exec(text.slice(k))[0];
+          attr.valueStart = k;
+          attr.valueEnd = k + bare.length;
           attr.value = decode(bare);
           j = k + bare.length;
         }
@@ -769,6 +1179,40 @@ function markup(text) {
     }
   }
   return out;
+}
+
+/**
+ * Rewrite the raw resource attributes and CSS of a film in document order. Preserve the rest byte for byte,
+ * including timestamps, track labels and page overrides (whose URLs resolve against the embedded page).
+ */
+export function rewriteFilmResources(text, url, css) {
+  const marks = markup(text);
+  let out = '', cursor = 0;
+  const replace = (start, end, edit) => {
+    out += text.slice(cursor, start) + edit(text.slice(start, end));
+    cursor = end;
+  };
+  for (const [i, mark] of marks.entries()) {
+    if (mark.type !== 'open') continue;
+    for (const attr of mark.attrs) {
+      if (attr.bare) continue;
+      if (attr.name === 'style') replace(attr.valueStart, attr.valueEnd, css);
+      else if (['src', 'poster', 'href'].includes(attr.name)) replace(attr.valueStart, attr.valueEnd, url);
+      else if (attr.name === 'overrides' && attr.value.includes('audioRepair')) {
+        let overrides;
+        try { overrides = JSON.parse(attr.value); } catch { continue; }
+        const own = Array.isArray(overrides) && overrides.find(o => o?.at === undefined && isAudioRepair(o?.audioRepair));
+        if (!own) continue;
+        for (const k of ['src', 'source']) own.audioRepair[k] = srcPath(url(srcHref(own.audioRepair[k])));
+        const json = JSON.stringify(overrides);
+        replace(attr.valueStart, attr.valueEnd, () => text[attr.valueStart - 1] === '"'
+          ? escapeAttr(json) : json.replace(/&/g, '&amp;').replace(/'/g, '&#39;'));
+      }
+    }
+    const inner = marks[i + 1];
+    if (mark.name === 'style' && inner?.raw) replace(inner.start, inner.end, css);
+  }
+  return out + text.slice(cursor);
 }
 
 /**
@@ -828,6 +1272,105 @@ export function lutsOf(clip) {
 }
 
 /**
+ * How a video clip is steadied (SPEC.md `--of-stabilize`): `strength`, 1–100, and `crop`, whether it is enlarged so no
+ * edge moved in shows (its `--of-stabilize-crop`, `auto` unless `none`). Null when it is not, or for another kind of clip.
+ * The host steadies its picture in the copy it grades (seekable.mjs); a browser alone shows it as it is.
+ * @param {{ src?: unknown, sound?: unknown, style?: unknown } | null | undefined} clip @returns {{ strength: number, crop: boolean } | null}
+ */
+export function steadyOf(clip) {
+  if (kindOf(clip) !== 'video' || typeof clip?.style !== 'string' || !clip.style.includes('--of-stabilize')) return null;
+  const all = declarations(clip.style);
+  const strength = Math.round(Number(all.findLast(([prop]) => prop === '--of-stabilize')?.[1]));
+  if (!(strength >= 1)) return null;
+  return { strength: Math.min(100, strength), crop: all.findLast(([prop]) => prop === '--of-stabilize-crop')?.[1]?.trim() !== 'none' };
+}
+
+/** A curve's own speeds, brought to the average the clip plays at (clipSpan); none for a clip of one speed.
+ * @param {{ speed?: number, speedCurve?: [number, number][], time?: number[] }} clip @returns {[number, number][] | undefined} */
+const curveSpeeds = (clip) => {
+  const { time = [], speedCurve: points } = clip;
+  const k = points && time.length === 2 && time[1] > time[0] ? clipSpeed(clip) / curveAverage(points, time[0], time[1]) : 1;
+  return points?.map(([s, v]) => /** @type {[number, number]} */ ([s, Math.max(0.01, Number((v * k).toFixed(3)))]));
+};
+
+/**
+ * What is done to a video clip's picture before its grade, in the copy the host makes of it (seekable.mjs, treat.mjs):
+ * steadied (steadyOf), its noise taken out (`--of-denoise`, 1–100), a light that flickers evened out (`--of-deflicker:
+ * on`), smeared by its motion as an open shutter would (`--of-motion-blur`, 1–100) and, where it plays slower than it
+ * was shot, given the frames in between (`--of-slow-motion`: `flow`, worked out by the motion, or `blend`, one fading
+ * into the next). How fast it plays is said with the last two, which go by it. Null when nothing is done to it, or for
+ * another kind of clip; a browser alone shows the picture as it is.
+ * @param {{ src?: unknown, sound?: unknown, style?: unknown, speed?: number, speedCurve?: [number, number][], time?: number[] } | null | undefined} clip
+ * @returns {{ steady?: { strength: number, crop: boolean }, denoise?: number, deflicker?: boolean, blur?: number, slow?: 'flow' | 'blend', speed?: number, curve?: [number, number][] } | null}
+ */
+export function treatOf(clip) {
+  if (kindOf(clip) !== 'video' || typeof clip?.style !== 'string' || !/--of-(?:stabilize|denoise|deflicker|motion-blur|slow-motion)\b/.test(clip.style)) return null;
+  const all = declarations(clip.style), said = (/** @type {string} */ name) => all.findLast(([prop]) => prop === name)?.[1]?.trim().toLowerCase();
+  const amount = (/** @type {string} */ name) => { const n = Math.round(Number(said(name))); return n >= 1 ? Math.min(100, n) : 0; };
+  const steady = steadyOf(clip), denoise = amount('--of-denoise'), blur = amount('--of-motion-blur'), way = said('--of-slow-motion');
+  const whole = clipSpeed(clip), curve = curveSpeeds(clip);
+  const slow = (way === 'flow' || way === 'blend') && clipSlowed(clip) ? way : null;
+  if (!steady && !denoise && !blur && !slow && said('--of-deflicker') !== 'on') return null;
+  return {
+    ...(steady ? { steady } : {}), ...(denoise ? { denoise } : {}), ...(said('--of-deflicker') === 'on' ? { deflicker: true } : {}), ...(blur ? { blur } : {}), ...(slow ? { slow } : {}),
+    ...(!blur && !slow ? {} : curve ? { curve } : whole !== 1 ? { speed: whole } : {}),
+  };
+}
+
+/**
+ * Whether any part of a clip plays slower than it was shot, by its speed or by its curve: where frames in between
+ * (SPEC.md `--of-slow-motion`) have a place. A hair under 1× is not slower.
+ * @param {{ speed?: number, speedCurve?: [number, number][], time?: number[] }} clip
+ */
+export const clipSlowed = (clip) => (curveSpeeds(clip)?.map(([, v]) => v) ?? [clipSpeed(clip)]).some((v) => v < 0.98);
+
+/** What is done to a picture (treatOf) as a page asks its host for the copy (`__film/graded`), and as the host reads it.
+ * @param {ReturnType<typeof treatOf>} treat @returns {[string, string][]} */
+export const treatAsk = (treat) => (!treat ? [] : /** @type {[string, string | undefined | false][]} */ ([
+  ['steady', treat.steady && String(treat.steady.strength)], ['steady-crop', treat.steady && !treat.steady.crop && 'none'],
+  ['denoise', treat.denoise && String(treat.denoise)], ['deflicker', treat.deflicker && 'on'], ['blur', treat.blur && String(treat.blur)], ['slow', treat.slow],
+  ['speed', treat.speed && String(treat.speed)], ['curve', treat.curve && treat.curve.map((p) => p.join(' ')).join(',')],
+]).filter(/** @returns {p is [string, string]} */ (p) => Boolean(p[1])));
+/** @param {{ get(name: string): string | null } | null | undefined} query @returns {ReturnType<typeof treatOf>} */
+export function treatAsked(query) {
+  const amount = (/** @type {string} */ name) => { const n = Math.round(Number(query?.get(name) ?? 0)); return n >= 1 && n <= 100 ? n : 0; };
+  const strength = amount('steady'), denoise = amount('denoise'), blur = amount('blur'), slow = query?.get('slow');
+  const speed = Number(query?.get('speed') ?? 1);
+  const curve = (query?.get('curve') ?? '').split(',').filter(Boolean).map((p) => /** @type {[number, number]} */ (p.split(' ').map(Number)));
+  const drawn = curve.length > 1 && curve.length <= 60 && curve.every((p, i) => p.length === 2 && p.every(Number.isFinite) && p[1] > 0 && (i === 0 || p[0] > curve[i - 1][0]));
+  const treat = {
+    ...(strength ? { steady: { strength, crop: query?.get('steady-crop') !== 'none' } } : {}), ...(denoise ? { denoise } : {}),
+    ...(query?.get('deflicker') === 'on' ? { deflicker: true } : {}), ...(blur ? { blur } : {}), ...(slow === 'flow' || slow === 'blend' ? { slow: /** @type {'flow' | 'blend'} */ (slow) } : {}),
+  };
+  if (!Object.keys(treat).length) return null;
+  return { ...treat, ...(!treat.blur && !treat.slow ? {} : drawn ? { curve } : speed > 0 && speed <= SPEED_MAX && speed !== 1 ? { speed } : {}) };
+}
+
+/** The ways `--of-flip` says: across (`x`), down (`y`); null: neither. @param {string | undefined} value @returns {{ x: boolean, y: boolean } | null} */
+export function flipWays(value) {
+  const words = (value ?? '').trim().toLowerCase().split(/\s+/);
+  const x = words.includes('x'), y = words.includes('y');
+  return x || y ? { x, y } : null;
+}
+/** Whether a picture is turned over (SPEC.md `--of-flip`), and which ways; null when it is not. @param {unknown} style */
+export function flipOf(style) {
+  if (typeof style !== 'string' || !style.includes('--of-flip')) return null;
+  return flipWays(declarations(style).findLast(([prop]) => prop === '--of-flip')?.[1]);
+}
+
+/**
+ * What `--of-fill` says the stage behind a picture is filled with: the picture itself blurred, how strongly (0–100;
+ * `blur` alone is 50), or a color, as written; null: nothing.
+ * @param {string | undefined} value @returns {{ blur: number } | { color: string } | null}
+ */
+export function stageFill(value) {
+  const v = (value ?? '').trim();
+  if (!v || v === 'none') return null;
+  const blur = /^blur(?:\s+(\d*\.?\d+))?$/i.exec(v);
+  return blur ? { blur: Math.min(100, blur[1] == null ? 50 : Number(blur[1])) } : { color: v };
+}
+
+/**
  * The files a page or a still clip is graded by (SPEC.md `--of-lut`), in order as written; none for any other clip.
  * The browser draws its grade (color/page-grade.mjs). @param {{ src?: unknown, sound?: unknown, style?: unknown } | null | undefined} clip
  */
@@ -881,7 +1424,10 @@ function clipOfTag(tag, where, problems) {
         const time = parts.filter((p) => p.startsWith('t='));
         const track = parts.filter((p) => p.startsWith('track='));
         const m = time.length === 1 ? /^t=([^,]*)(?:,(.*))?$/.exec(time[0]) : null;
-        const from = m ? fragmentSeconds(m[1]) : NaN;
+        // Fixed-scale decimal writers may serialize a zero in-point as 0E-10.
+        const scaledZero = macFrameCuts && m && /^0(?:\.0+)?[eE]-\d+$/.test(m[1]) && (kind === 'video' || kind === 'sound')
+          && validCutRate(tag.attrs.findLast((a) => a.name === 'data-openfilm-frame-cut')?.value);
+        const from = scaledZero ? 0 : m ? fragmentSeconds(m[1]) : NaN;
         const to = m && m[2] !== undefined ? fragmentSeconds(m[2]) : undefined;
         const n = track.length === 1 ? /^track=(\d{1,3})$/.exec(track[0]) : null;
         const known = time.length + track.length === parts.length && time.length <= 1 && track.length <= 1;
@@ -906,9 +1452,14 @@ function clipOfTag(tag, where, problems) {
     else if (name === 'muted') muted = true;
     else if (name === 'disabled') raw.disabled = true;
     else if (name === 'reverse') {
-      if (kind !== 'video') problems.push(`${where}: reverse applies to videos only.`);
+      if (kind !== 'video' && kind !== 'sound') problems.push(`${where}: reverse applies to videos only.`);
       else if (value && value.toLowerCase() !== 'reverse') problems.push(`${where}: write reverse as a boolean attribute, or omit it.`);
       else raw.reverse = true;
+    }
+    else if (name === 'speed-curve') {
+      const points = curveOfText(value);
+      if (!points) problems.push(`${where}: speed-curve is points of a second of the file and the speed there, like speed-curve="2 1, 3.4 5, 6 1" — "${value}" is not.`);
+      else raw.speedCurve = points;
     }
     else if (name === 'overrides') {
       try { raw.overrides = JSON.parse(value); }
@@ -950,8 +1501,9 @@ function clipOfTag(tag, where, problems) {
 /**
  * Read a film.html: the value it says (clips named, see readFilm), checked, or every problem in it, each with the
  * line it is on. `layout` is where each part of the value is in the text, for filmHtml to write over.
+ * @param {string} text @param {Map<string, number>} [sourceStarts] source trim starts as written, keyed by the validated clip IDs
  */
-export function readFilmFile(text) {
+export function readFilmFile(text, sourceStarts) {
   const marks = markup(text);
   const problems = [];
   const lineAt = lineFinder(text);
@@ -1055,7 +1607,7 @@ export function readFilmFile(text) {
     if (m.type === 'open' && m.name === 'track') {
       /* a caption track: its one <track> (SPEC §1 Captions); readFilm says what is wrong with it */
       const raw = {};
-      for (const a of m.attrs) raw[a.name] = a.value;
+      for (const a of m.attrs) raw[a.name] = a.name === 'src' ? srcPath(a.value) : a.value;
       if (track.raw.captions) problems.push(`${at(m)}: a caption track holds one <track>.`);
       else track.raw.captions = raw;
       pending = [];
@@ -1091,7 +1643,10 @@ export function readFilmFile(text) {
   layout.tail = pending;
   const value = { stage: stage ?? { ...DEFAULT_STAGE }, tracks, ...(Object.keys(keyframes).length ? { keyframes } : {}) };
   if (problems.length) return { value: null, doc: null, problems, layout: null };
+  // A physical media render can sample on the source clock before the editor rounds unmarked trims to milliseconds.
+  const written = sourceStarts && tracks.flatMap((track) => track.clips.filter((clip) => clip.time?.length).map((clip) => [clip, clip.time[0]]));
   const read = readFilm(value);
+  if (read.doc && written) for (const [clip, start] of written) sourceStarts.set(clip.id, start);
   /* the value's places (tracks[1].clips[0]) said as the file's lines */
   const said = read.problems.map((p) => p.replace(/\btracks\[(\d+)\](?:\.clips\[(\d+)\])?(?: "[^"]*")?/g, (all, t, c) => {
     const place = lines[Number(t)];
@@ -1099,6 +1654,28 @@ export function readFilmFile(text) {
     return c === undefined ? `${FILM_FILE}:${place.line} <section>` : `${FILM_FILE}:${place.clips[Number(c)]}`;
   }));
   return { value: read.doc ? value : null, doc: read.doc, problems: said, layout: read.doc ? layout : null };
+}
+
+/** What a film.html in other letters than UTF-8 is refused with. */
+export const NOT_UTF8 = `${FILM_FILE} is not in UTF-8: save it as UTF-8 to edit it`;
+
+/**
+ * Read film.html from raw bytes only when they are strict UTF-8 and parse as a film. Latin-1 / GBK / UTF-16 bytes are
+ * refused with a problem to convert to UTF-8 (`utf8` false), never silently decoded into U+FFFD paths pointing at files
+ * that are not there.
+ * @param {Uint8Array} bytes
+ */
+export function readFilmUtf8(bytes) {
+  /* ignoreBOM: true keeps a leading UTF-8 BOM in `text` (like fs.readFile 'utf8' always did), so `text` re-encodes to the exact disk bytes for replaceIfStill and revOf(text) matches revOf(bytes) */
+  const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+  let text;
+  try { text = decoder.decode(bytes); }
+  catch {
+    return { text: new TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes), value: null, doc: null, problems: [NOT_UTF8], utf8: false };
+  }
+  if (!text.trim()) return { text, value: null, doc: null, problems: [`${FILM_FILE} is empty`], utf8: true };
+  const { value, doc, problems } = readFilmFile(text);
+  return { text, value: doc ? value : null, doc, problems, utf8: true };
 }
 
 /**
@@ -1115,9 +1692,10 @@ export function clipTag(clip) {
   const kind = kindOf(clip);
   const tag = TAG_OF_KIND[kind];
   const t = clip.time;
-  const num = (n) => String(Number(n.toFixed(3)));
+  const num = (n) => frameCutRate(clip) ? String(n) : String(Number(n.toFixed(3)));
+  const seconds = !frameCutRate(clip) && (kind === 'video' || kind === 'sound') ? (n) => String(explicitMediaFrame(n) ?? num(n)) : num;
   const fragment = [
-    ...(t ? [t.length === 2 ? `t=${num(t[0])},${num(t[1])}` : `t=${num(t[0])}`] : []),
+    ...(t ? [t.length === 2 ? `t=${seconds(t[0])},${seconds(t[1])}` : `t=${seconds(t[0])}`] : []),
     ...(kind === 'sound' && clip.stream > 1 ? [`track=${clip.stream}`] : []),
   ];
   const src = srcHref(clip.src) + (fragment.length ? `#${fragment.join('&')}` : '');
@@ -1127,6 +1705,7 @@ export function clipTag(clip) {
   if (clip.at) parts.push(`at="${num(clip.at)}"`);
   if (clip.disabled) parts.push('disabled');
   if (clip.speed != null && clip.speed !== 1) parts.push(`speed="${clip.speed}"`);
+  if (clip.speedCurve) parts.push(`speed-curve="${curveText(clip.speedCurve)}"`);
   if (clip.reverse) parts.push('reverse');
   if (clip.volume === 0) parts.push('muted');
   else if (clip.volume != null && clip.volume !== 1) parts.push(`volume="${clip.volume}"`);

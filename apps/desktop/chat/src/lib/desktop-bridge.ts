@@ -15,14 +15,16 @@ export type DesktopAgentId = 'claude' | 'codex' | 'cursor' | 'copilot' | 'openco
 
 /** The chat's agents: the person's own (Codex, Claude Code, Qwen Code, …), and the app's own on their own key. */
 export type LocalAgentId = 'openfilm' | 'claude' | 'codex' | 'copilot' | 'cursor' | 'opencode' | 'codebuddy' | 'qwen' | 'kimi' | 'minimax' | 'deepseek' | 'antigravity'
-  | 'qoder' | 'grok' | 'kiro' | 'mimo' | 'devin' | 'muse' | 'hermes' | 'byok';
+  | 'qoder' | 'grok' | 'kiro' | 'mimo' | 'devin' | 'muse' | 'hermes' | 'doubao' | 'byok';
 
 /** One agent as the app's roster has it (apps/desktop/src/agent-roster.mjs; Studio's lib/host.ts HostAgent). */
 export interface RosterAgent {
   id: LocalAgentId;
   name: string;
   shown: boolean;
-  status: 'ready' | 'off' | 'sign-in' | 'waiting' | 'missing' | 'key' | 'checking';
+  /** 'offline', 'unavailable': the app's own (apps/desktop src/openfilm-agent.mjs), while OpenFilm's service cannot be
+   *  reached or turns it away; it is asked again */
+  status: 'ready' | 'off' | 'sign-in' | 'waiting' | 'missing' | 'key' | 'checking' | 'offline' | 'unavailable';
   install?: string | null;
   setupRequired?: string | null;
   configurationRevision?: number;
@@ -79,13 +81,27 @@ export interface ModelConnectionFailure {
   partial: boolean;
 }
 
-export type LocalAgentFailure = { ok: false; error: string; balance?: Balance; modelConnection?: ModelConnectionFailure };
+export interface LocalStall {
+  phase: 'stopping' | 'stopped';
+  /** ACP step that did not answer (session/prompt), for the on-demand detail. */
+  step: string;
+  waitedMs: number;
+  timeoutMs: number;
+  agentLabel?: string;
+  /** Project-relative path from the shell, after it records the timeout. */
+  log?: string;
+  /** The person forced the session closed during the grace period. */
+  manualStopped?: boolean;
+}
+
+export type LocalAgentFailure = { ok: false; error: string; code?: string; balance?: Balance; modelConnection?: ModelConnectionFailure; stall?: LocalStall; sessionClosed?: boolean };
 
 /** session/update as is (ACP's SessionUpdate); the UI picks what to draw by `sessionUpdate`. */
 export type LocalAgentEvent =
   | { key: string; kind: 'update'; update: { sessionUpdate: string } & Record<string, unknown> }
   | { key: string; kind: 'permission'; requestId: string; params: { toolCall?: { title?: string }; options: Array<{ optionId: string; name: string; kind: string }> } }
   | { key: string; kind: 'question'; requestId: string; message: string; toolCallId: string | null; questions: LocalAgentQuestion[] }
+  | { key: string; kind: 'stalled'; step: string; waitedMs: number; timeoutMs: number; agentLabel?: string }
   | { key: string; kind: 'exit'; code: number | null; stderr: string }
   /* the turn settled — also said on the channel, for a page that was reloaded while it ran */
   | ({ key: string; kind: 'done'; turnId: string; sessionClosed?: boolean }
@@ -141,7 +157,7 @@ export interface LocalAgentQuestion {
 }
 
 /** An answer: the option picked, or the text written. */
-export type LocalAgentAnswer = { label: string } | { text: string };
+export type LocalAgentAnswer = { label: string; index?: number } | { text: string };
 
 export interface DesktopBridge {
   /** The shell's version, to spot an old shell when debugging. */
@@ -244,7 +260,8 @@ export interface DesktopBridge {
     /** The page has put this finished turn back: the shell forgets it. */
     ack?(key: string, turnId: string): Promise<{ ok: true }>;
     /** A message sent while a turn runs, into that turn; ok: false when it did not join it. Older shells lack it. */
-    steer?(key: string, text: string, images?: PromptImage[]): Promise<{ ok: boolean; outcome: string }>;
+    /** `turnId`: the message's own turn, which what the agent does from then on belongs to (Studio's journal of who wrote what). */
+    steer?(key: string, text: string, images?: PromptImage[], turnId?: string): Promise<{ ok: boolean; outcome: string }>;
     /** What the agent does with nobody having written is the turn `turnId` (null: no longer), in its log. */
     adopt?(key: string, turnId: string | null, meta?: LocalAgentTurnMeta): Promise<{ ok: boolean }>;
     cancel(key: string, turnId?: string): Promise<{ ok: true }>;

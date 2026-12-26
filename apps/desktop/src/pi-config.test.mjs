@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { IMAGE_BUDGET, THINKING, TOO_LARGE, agentTools, contextLength, contextUsed, effortOption, failureText, fitImages, modelEffort, modelOption, modelsJson, outOfBalance, providerOf, retryNotice, stopReason, toolCall, toolContent } from './pi-config.mjs';
+import { IMAGE_BUDGET, THINKING, TOO_LARGE, agentTools, contextLength, contextUsed, effortOption, failureText, fitImages, isBalanceError, modelEffort, modelOption, modelsJson, outOfBalance, providerOf, retryNotice, stopReason, toolCall, toolContent } from './pi-config.mjs';
 
 /** One of the person's own models, as the roster's harness gives it. */
 const own = (id, over = {}) => ({ id, name: id.toUpperCase(), api: 'openai-completions', baseUrl: `https://${id}.test/v1`, keyEnv: `K_${id}`, model: `${id}-model`, levels: ['auto'], effort: 'auto', ...over });
@@ -47,8 +47,8 @@ test("the chat's menu reads the person's models by their names, each picked by i
 });
 
 test('what Pi does reads in the chat as Codex\'s did: a command\'s kind and title, a file\'s path, the result\'s text and pictures', () => {
-  assert.deepEqual(toolCall('bash', { command: 'openfilm look' }), { kind: 'execute', title: 'openfilm look', rawInput: { command: 'openfilm look' } });
-  assert.deepEqual(toolCall('powershell', { command: 'openfilm look' }), { kind: 'execute', title: 'openfilm look', rawInput: { command: 'openfilm look' } });
+  assert.deepEqual(toolCall('bash', { command: 'openfilm film look' }), { kind: 'execute', title: 'openfilm film look', rawInput: { command: 'openfilm film look' } });
+  assert.deepEqual(toolCall('powershell', { command: 'openfilm film look' }), { kind: 'execute', title: 'openfilm film look', rawInput: { command: 'openfilm film look' } });
   assert.deepEqual(toolCall('read', { path: 'film.html' }), { kind: 'read', title: 'Read film.html', rawInput: { path: 'film.html' } });
   assert.equal(toolCall('write', { path: 'a.html' }).kind, 'edit');
   assert.deepEqual(toolContent({ content: [{ type: 'text', text: 'ok' }, { type: 'image', data: 'AA', mimeType: 'image/png' }] }), [
@@ -81,6 +81,79 @@ test('no balance left, as each service says it, is one outcome with the service\
     "DeepSeek doesn't have enough balance for this. Top it up there, or switch to another service, then try again.");
 });
 
+test('OpenFilm budget refusals link to the same account page on both hosts', () => {
+  const message = '402: {"message":"This request needs at least 24 OpenFilm credits. You have 10 available. Try a shorter conversation or a lower-cost model.","type":"request_over_budget","code":"request_over_budget","metadata":{"available_credits":10,"required_credits":24,"reserve_credits":0}}';
+  for (const baseUrl of ['https://openfilm.dev/v1/agent', 'https://api.openfilm.dev/v1/agent']) {
+    assert.deepEqual(outOfBalance({ id: 'openfilm', baseUrl }, new Error(message))?.balance,
+      { provider: 'OpenFilm', url: 'https://openfilm.dev/account' }, baseUrl);
+  }
+});
+
+test('balance errors are recognized across adapter and ACP error formats', () => {
+  const provider = { id: 'openfilm', baseUrl: 'https://openfilm.dev/v1/agent' };
+  const adapterError = 'byok-m1 API error (402): {"message":"This request needs at least 24 OpenFilm credits.","code":"request_over_budget"}';
+  const cases = [
+    ['OpenAI Responses adapter', new Error(adapterError)],
+    ['API Error status prefix', 'API Error: 402 Request rejected'],
+    ['ACP prefix', new Error('Internal error: 402 Request rejected')],
+    ['ACP data string', { message: 'Internal error', data: '402 Request rejected' }],
+    ['ACP data message', { message: 'Internal error', data: { message: '402 Request rejected' } }],
+    ['ACP data details', { message: 'Internal error', data: { details: 'Internal error: 402 Request rejected' } }],
+    ['ACP nested data error message', { message: 'Internal error', data: { error: { message: 'Insufficient Balance' } } }],
+    ['newline after 402', '402\nPayment Required'],
+    ['JSON code', '{"code":"request_over_budget"}'],
+    ['JSON type', '{"type":"request_over_budget"}'],
+    ['Nested JSON code', '{"error":{"code":"request_over_budget"}}'],
+    ['Top-level code with nested error', '{"code":"request_over_budget","error":{"message":"refused"}}'],
+    ['Wrapped JSON with prefix and suffix', 'provider {primary} {"code":"request_over_budget"} [req-1]'],
+  ];
+  for (const [format, error] of cases) {
+    assert.equal(isBalanceError(error), true, format);
+    assert.equal(outOfBalance(provider, error)?.code, 'balance', format);
+  }
+});
+
+test('structured ACP errors keep quota codes and distinguish plan restrictions from an empty balance', () => {
+  const provider = { id: 'openai', baseUrl: 'https://api.openai.com/v1' };
+  const failure = (data) => outOfBalance(provider, { message: 'Internal error', data });
+  assert.equal(failure({ error: { code: 'insufficient_quota', message: 'You exceeded your current quota' } })?.code, 'balance');
+  assert.equal(failure({ code: 'request_over_budget' })?.code, 'balance');
+  assert.equal(failure({ error: { type: 'request_over_budget' } })?.code, 'balance');
+  assert.equal(failure({ message: '402: Request denied', code: 'paid_plan_required' }), null);
+  assert.equal(failure({ error: { type: 'subscription_required', message: '402 Payment Required' } }), null);
+  assert.equal(failure({ message: '503: Gateway error', error: { code: 'request_over_budget' } }), null);
+  assert.equal(failure({ metadata: { code: 'request_over_budget' } }), null);
+});
+
+test('plan restrictions and unrelated errors do not count as balance errors', () => {
+  const provider = { id: 'openfilm', baseUrl: 'https://openfilm.dev/v1/agent' };
+  for (const message of [
+    '402: {"code":"paid_plan_required"}',
+    '402: {"code":"subscription_required"}',
+    '402: {"code":"feature_not_available"}',
+    'cache recorded 402 rows',
+    '500: http://localhost:402 is unreachable',
+    '400: {"port":402 }',
+    '500: 402: shard unavailable',
+    '500: upstream timeout at 12:402:17',
+    '500: upstream reported byok-m1 API error (402): {"code":"request_over_budget"}',
+    '503: upstream payment required',
+    '413: insufficient credits',
+    'ECONNRESET: payment required',
+    '4020 status code',
+    '402a status code',
+    '500: {"message":"field request_over_budget was unexpected"}',
+    '500: {"code":"request_over_budget"',
+    '429 Rate limit reached for gpt-6 in organization org-1 on tokens per min',
+    '529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}',
+    'Internal error: 401 key revoked',
+  ]) {
+    const error = new Error(message);
+    assert.equal(isBalanceError(error), false, message);
+    assert.equal(outOfBalance(provider, error), null, message);
+  }
+});
+
 test('a model given levels is its service twice: as itself (no reasoning setting) and thinking, told only those levels', () => {
   assert.deepEqual(modelEffort(['max', 'auto', 'off', 'turbo', 'low'], 'low'), { levels: ['auto', 'off', 'low', 'max'], effort: 'low' });
   assert.deepEqual(modelEffort([], 'high'), { levels: ['auto'], effort: 'auto' }, 'none given: Auto alone');
@@ -99,7 +172,7 @@ test('a model given levels is its service twice: as itself (no reasoning setting
 test('the effort option: for a model offering more than one, its levels named', () => {
   assert.equal(effortOption(['auto'], 'auto'), null);
   assert.deepEqual(effortOption(['auto', 'xhigh'], 'xhigh'), { id: 'effort', name: 'Effort', category: 'thought_level', type: 'select', currentValue: 'xhigh',
-    options: [{ value: 'auto', name: 'Auto' }, { value: 'xhigh', name: 'Extra high' }] });
+    options: [{ value: 'auto', name: 'Auto' }, { value: 'xhigh', name: 'Extra' }] });
 });
 
 test('why a turn failed, in plain words: a service that sent nothing in time, a conversation too long for the model; else as Pi said it', () => {
@@ -117,21 +190,19 @@ test('why a turn failed, in plain words: a service that sent nothing in time, a 
   const disconnected = 'The connection to the model service was interrupted. Continue to pick up this task.';
   assert.equal(failureText('Connection error.'), disconnected);
   assert.equal(failureText('terminated'), disconnected);
-  assert.equal(retryNotice({ errorMessage: 'Connection error.' })._meta.openfilm.noticeKey, 'composer.modelConnectionRetry');
 });
 
-test('a model service tried again, as a notice: one that sent nothing in time in plain words, else with what Pi said', () => {
-  assert.deepEqual(retryNotice({ type: 'auto_retry_start', attempt: 1, maxAttempts: 1, delayMs: 2000, errorMessage: 'Request timed out.' }), {
-    sessionUpdate: 'notice', severity: 'warning', title: 'The model request timed out; trying again (1 of 1).', description: 'Request timed out.',
-  });
-  assert.deepEqual(retryNotice({ type: 'auto_retry_start', attempt: 1, maxAttempts: 2, delayMs: 2000, errorMessage: '503 Service Unavailable' }), {
-    sessionUpdate: 'notice', severity: 'warning', title: 'The model service failed; trying again (1 of 2).', description: '503 Service Unavailable',
-  });
+test('a model service tried again says nothing in the chat: only the failure after the last try is shown', () => {
+  for (const errorMessage of ['Connection error.', 'terminated', 'Request timed out.', '503 Service Unavailable', '524 {"error_name":"origin_response_timeout"}', '']) {
+    assert.equal(retryNotice({ type: 'auto_retry_start', attempt: 1, maxAttempts: 2, delayMs: 2000, errorMessage }), null, errorMessage);
+  }
 });
 
-test("each of the person's models reads pictures as Pi does (2000 px, 4.5 MB at most), and a request carries 32 MB of them", () => {
-  const [model] = modelsJson([own('a')]).providers[providerOf('a')].models;
-  assert.equal(model.inputLimits, undefined, 'Pi\'s own picture limits');
+test("each model has Pi encode its pictures once at 1568 px and 512 KB at most (Pi's values for a model that sees), and a request carries 32 MB of them", () => {
+  const json = modelsJson([own('a', modelEffort(['auto', 'high'], 'high'))]);
+  for (const provider of [providerOf('a'), THINKING(providerOf('a'))]) {
+    assert.deepEqual(json.providers[provider].models[0].inputLimits, { images: { resize: { maxWidth: 1568, maxHeight: 1568, maxBytes: 512 * 1024, jpegQuality: 75 } } }, provider);
+  }
   assert.equal(IMAGE_BUDGET, 32 * 1024 * 1024);
 });
 
@@ -227,11 +298,9 @@ test('the byte guard includes UTF-8 text, system and tools, and leaves space for
   assert.equal(fitImages([{ role: 'user', content: [{ type: 'image', data: 'x'.repeat(20) }] }], 0).kept, 0, 'a picture too large by itself is omitted');
 });
 
-test('Cloudflare and model gateway timeouts show a short message while diagnostics retain the original error', () => {
+test('Cloudflare and model gateway timeouts fail with a short message while diagnostics retain the original error', () => {
   const errorMessage = '524 {"error_name":"origin_response_timeout", "ray_id":"example"}';
-  const notice = retryNotice({ errorMessage });
-  assert.match(notice.title, /took too long to respond/);
-  assert.equal(notice.description, undefined);
+  assert.equal(retryNotice({ errorMessage }), null, 'tried again without a word');
   assert.equal(failureText('504 {"error":{"code":"upstream_timeout"}}'), 'The model service took too long to respond. Try again or switch models.');
   assert.throws(() => stopReason({ stopReason: 'error', errorMessage }), (e) => {
     assert.equal(e.details, errorMessage);

@@ -24,10 +24,11 @@ import { recycleRefusalOf, recycleRefusalWords, type RecycleRefusal } from '@/li
 import { useT } from '@/i18n';
 import { folderApi, folderCounts, folderTrail, newProjectIn, type ProjectFolder } from '@/lib/project-folders';
 import { stillThere } from '@/lib/project-delete';
+import { takeOffList } from '@/lib/project-listing';
 import { renameProjectError } from '@/lib/rename-error';
 import { studioHost } from '@/lib/host';
 import { SourceError, sourcesApi } from '@/lib/project-sources';
-import { LIST_WAIT_MS, onProjectCoverChange, posterUrl, within } from '@/lib/projects-page';
+import { LIST_WAIT_MS, onProjectCoverChange, onProjectRenamed, posterUrl, within } from '@/lib/projects-page';
 import { ConfirmDialog } from './ConfirmDialog';
 import { ProjectsView, type LibraryProject } from './ProjectsView';
 import { FolderBrowserDialog, GitHubDialog } from './ProjectSources';
@@ -38,7 +39,7 @@ import { ProjectsSidebar } from './ProjectsSidebar';
 import { SidePageBar, SidePageFrame, SidePageHead } from './SidePage';
 import { NewProjectButton, ProjectStarts, type ProjectStartWays } from './ProjectStarts';
 import sideStyles from './ProjectsSidebar.module.css';
-import { openOn } from '@/lib/workbench-start';
+import { startOn } from '@/lib/workbench-start';
 import { sideHistory } from '@/lib/side-history';
 import { readResourceView, RESOURCE_VIEW_KEY, type ResourceView } from '@/lib/resource-center';
 
@@ -118,9 +119,11 @@ function useProjectLibrary(open: boolean) {
     const visible = () => { if (document.visibilityState === 'visible') refresh(); };
     refresh();
     const stop = onProjectCoverChange(refresh);
+    // Desktop can bring an already-mounted Projects page forward after another tab deleted a project.
+    const stopPick = studioHost?.tabs?.onPick(refresh);
     window.addEventListener('focus', visible);
     document.addEventListener('visibilitychange', visible);
-    return () => { alive = false; stop(); window.removeEventListener('focus', visible); document.removeEventListener('visibilitychange', visible); };
+    return () => { alive = false; stop(); stopPick?.(); window.removeEventListener('focus', visible); document.removeEventListener('visibilitychange', visible); };
   }, [open, tries]);
   const retryLoad = React.useCallback(() => setTries((n) => n + 1), []);
 
@@ -134,12 +137,25 @@ function useProjectLibrary(open: boolean) {
     }, () => {});
   }, []);
 
+  /* projects deleted or taken off the list, in this page or another (main.mjs closeGoneTabs): left out at once, so the
+     home shown in place of the project deleted never shows it again for a moment; then read afresh (a folder deleted
+     with them goes too) */
+  React.useEffect(() => studioHost?.tabs?.onGone?.((ids) => {
+    const gone = new Set(ids);
+    listRevision.current++;
+    setProjects((list) => (list.some((p) => gone.has(p.id)) ? list.filter((p) => !gone.has(p.id)) : list));
+    setTries((n) => n + 1);
+  }), []);
+
   /* the library moved (Settings): its projects, where they are now */
   React.useEffect(() => {
     if (!open) return undefined;
     window.addEventListener(LIBRARY_EVENT, reloadFolders);
     return () => window.removeEventListener(LIBRARY_EVENT, reloadFolders);
   }, [open, reloadFolders]);
+
+  /* renamed here or in the sidebar: the server cleans the name for the file system, so show what the folder is really called */
+  React.useEffect(() => onProjectRenamed((renamed) => setProjects((list) => list.map((p) => (p.id === renamed.id ? { ...p, ...renamed } : p)))), []);
 
   /**
    * How many of `ids` an agent is working in right now, read afresh (an agent may have started or finished since the
@@ -156,14 +172,17 @@ function useProjectLibrary(open: boolean) {
   /** What to say when an agent is working in `n` of the projects asked to be deleted (`of` of them). */
   const agentRunning = (n: number, of: number) => (n === 1 && of === 1 ? t('projects.agentRunningDelete') : t('projects.agentRunningDeleteMany').replace('{n}', String(n)));
 
+  /* off the list, this page's and the sidebar's, in every page at once, their tabs closed (lib/project-listing); one an
+     agent is at work in stays */
   async function removeFromList(ids: string[]) {
-    const results = await Promise.allSettled(ids.map((id) => api.unlistProject(id)));
-    const removed = new Set(ids.filter((_, index) => results[index]?.status === 'fulfilled'));
-    if (removed.size) {
+    const { removed, working, failed } = await takeOffList(ids);
+    if (removed.length) {
+      const off = new Set(removed);
       listRevision.current++;
-      setProjects((list) => list.filter((p) => !removed.has(p.id)));
+      setProjects((list) => list.filter((p) => !off.has(p.id)));
     }
-    if (removed.size < ids.length) flash(t('projects.removeFromListFailed'));
+    if (working.length) flash(t('projects.agentRunningRemove'));
+    else if (failed.length) flash(t('projects.removeFromListFailed'));
   }
 
   /** Delete projects (their folders go to the Trash), optimistically; the ones that fail come back. Returns the ids deleted. */
@@ -249,8 +268,6 @@ function useProjectLibrary(open: boolean) {
     setProjects((list) => list.map((p) => (p.id === id ? { ...p, name } : p)));
     try {
       const renamed = await api.rename(id, name);
-      /* the server cleans the name for the file system: show what the folder is really called */
-      setProjects((list) => list.map((p) => (p.id === id ? { ...p, ...renamed } : p)));
       /* its tab says the new name, also while that tab has no page to say it */
       const tab = (await studioHost?.tabs?.list().catch(() => null))?.tabs.find((x) => x.projectId === id);
       if (tab) void studioHost?.tabs?.retitle?.(tab.id, renamed.name);
@@ -342,12 +359,19 @@ export function ProjectsPopover({
     return () => window.removeEventListener('keydown', onKey);
   }, [open, embedded, close, pendingDelete, pendingFolder, pendingBatch, askStart]);
 
-  const go = (projectId: string, kind: 'creating' | 'opening') => {
+  const go = (projectId: string, kind: 'creating' | 'opening', withoutPreview = false) => {
     /* the project already open: nowhere to go, and an "Opening" that would never end */
-    if (embedded) { setBusy(null); onOpen(projectId); return; }
-    if (projectId === currentProjectId) { close(); return; }
+    if (projectId === currentProjectId) {
+      if (withoutPreview) studioHost?.tabs?.openWithoutPreview?.(projectId);
+      setBusy(null);
+      close();
+      return;
+    }
     /* with tabs it opens in its own tab, not this page: this window stays until that tab covers it (closed first, the
-       page behind would show for a moment), then it is done here; a few seconds at most */
+       page behind would show for a moment), then it is done here; a few seconds at most. The app's Projects page
+       (`embedded`: the home's, or one beside a project's sidebar) says it is opening it until then too: it went on
+       showing the projects as they were while the project's page was made ready behind it (River, 2026-12-12: "why
+       does opening a project take so long with nothing happening, shouldn't a double click open it at once") */
     const tabs = studioHost?.tabs;
     if (tabs) {
       setBusy(kind);
@@ -355,15 +379,18 @@ export function ProjectsPopover({
       const timer = setTimeout(() => done(), COVER_WAIT_MS);
       const done = () => { stop(); clearTimeout(timer); setBusy(null); close(); };
       stop = tabs.onCovered?.(done) ?? (() => {});
-      onOpen(projectId);
+      if (withoutPreview && tabs.openWithoutPreview) tabs.openWithoutPreview(projectId);
+      else onOpen(projectId);
       return;
     }
+    /* a Studio without tabs: it goes to the project in this page */
+    if (embedded) { setBusy(null); onOpen(projectId); return; }
     setBusy(kind);
     onOpen(projectId);
   };
 
   /** The card may have gone since the last refresh: check before opening a tab or entering the editor. */
-  async function openListed(project: LibraryProject) {
+  async function openListed(project: LibraryProject, withoutPreview = false) {
     if (project.missing) { lib.flash(t('projects.missingOpen')); return; }
     setBusy('opening');
     try {
@@ -374,7 +401,7 @@ export function ProjectsPopover({
         lib.flash(t('projects.missingOpen'));
         return;
       }
-      go(project.id, 'opening');
+      go(project.id, 'opening', withoutPreview);
     } catch (e) {
       setBusy(null);
       lib.retryLoad();
@@ -406,7 +433,7 @@ export function ProjectsPopover({
     setBusy('creating');
     try {
       const project = await newProjectIn(folderId, { create: () => api.newProject(t('project.untitled')), move: folderApi.move });
-      if (workbench) openOn(project.id, workbench);
+      if (workbench) startOn(project.id, workbench);
       go(project.id, 'creating');
     } catch {
       setBusy(null);
@@ -526,7 +553,7 @@ export function ProjectsPopover({
 
   const content = (
     <>
-      {!embedded && <div className="fixed inset-0 z-[10040] bg-black/60" onMouseDown={close} />}
+      {!embedded && <div className="fixed inset-0 z-[10040] bg-[var(--dialog-shade)]" onMouseDown={close} />}
       <div
         role={embedded ? 'region' : 'dialog'}
         aria-label={t('resourceCenter.title')}
@@ -567,6 +594,7 @@ export function ProjectsPopover({
                 onLocate={(project) => void locate(project)}
                 /* presence is checked again before opening the editor */
                 onOpen={(project) => { void openListed(project); }}
+                onOpenWithoutPreview={studioHost?.tabs?.openWithoutPreview ? (project) => { void openListed(project, true); } : undefined}
                 onRename={(projectId, name) => void lib.renameProject(projectId, name)}
                 onDuplicate={(project) => void duplicateProject(project)}
                 onRemoveFromList={(ids) => void lib.removeFromList(ids)}

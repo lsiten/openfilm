@@ -22,6 +22,7 @@
 import { mkdir, readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { clipKind, clipSpan, declarations, kindOf, readFilmFile, soundRole } from '../lib/film-doc.mjs';
+import { clockFilm } from '../lib/speed-curve.mjs';
 import { probe } from 'openfilm/kernel/server/derived';
 import { readProjectFilm } from './film.mjs';
 import { HttpError, json, readJson } from 'openfilm/kernel/server/http';
@@ -31,7 +32,7 @@ import { writeAtomic } from 'openfilm/kernel/server/atomic';
 import { inProject } from 'openfilm/kernel/server/files';
 import { alignTranslation, segmentLine, subtitleEnd, umIsWord } from 'openfilm/kernel/server/subtitle-segments';
 import { readTranscript, setLine, transcriptIsCurrent, translationsOf, writeTranscript } from 'openfilm/kernel/server/transcripts';
-import { cssRules, cuePlain, cueSettings, readVtt } from '../lib/captions.mjs';
+import { cssRules, cuePlain, cueSettings, readVtt, regionBox } from '../lib/captions.mjs';
 
 export { spokenLines, stripAudioTags } from 'openfilm/kernel/server/transcripts';
 export { SUBTITLE_SEGMENT_RULES } from 'openfilm/kernel/server/subtitle-segments';
@@ -41,6 +42,15 @@ export { SUBTITLE_SEGMENT_RULES } from 'openfilm/kernel/server/subtitle-segments
 /** @typedef {import('openfilm/kernel/server/transcripts').SpokenLine} SpokenLine */
 
 export const SUBTITLE_STYLE_FILE = `${TOOL_DIR}/subtitles.json`;
+
+/** A visible, explicitly declared subtitle file required by an editing-project delivery. */
+export class CaptionSourceError extends Error {
+  /** @param {string} source @param {number} track @param {'location' | 'missing' | 'unreadable'} reason */
+  constructor(source, track, reason) {
+    super(`Caption track ${track}: ${source} (${reason})`);
+    this.detail = { source, track, reason };
+  }
+}
 
 export class CaptionError extends Error {
   /** @param {string} message @param {number} status @param {string} [code] */
@@ -69,6 +79,7 @@ export const MIN_CAPTION_MS = 300;
 /** A word counts as inside a trim within this much. */
 const SLACK_MS = 60;
 const EDGE_PUNCT = /^[\s，,、。．.；;：:！!？?…]+|[\s，,、；;：:]+$/g;
+const HAS_WORD = /[\p{L}\p{N}]/u;
 const LEAD_PUNCT = /^[\s，,、。．.；;：:！!？?…]+/;
 /* standalone fillers (Chinese e, en, e; uh, um) are not printed; sentence particles that carry meaning are, and so is
    "um" where it is a word (umIsWord: Portuguese, German) */
@@ -88,10 +99,41 @@ const FULL_PUNCT = { ',': '\uff0c', ';': '\uff1b', ':': '\uff1a', '?': '\uff1f',
  * @param {string} t @param {boolean} [umWord]
  */
 export function captionText(t, umWord = umIsWord(t)) {
-  const out = subtitleEnd(t.replace(FALSE_START, (all, lead, stub, next) => (String(next).toLowerCase().startsWith(String(stub).toLowerCase()) ? lead : all))
-    .replace(HALF_PUNCT, (_all, mark) => FULL_PUNCT[mark] ?? mark)
-    .replace(FILLER, '$1').replace(UM, (all, lead) => (umWord ? all : lead)).replace(/\s+(?:\.{2,}|…+)\s*$/u, '').replace(/\s{2,}/g, ' ').replace(LEAD_PUNCT, '')).trim();
-  return /[\p{L}\p{N}]/u.test(out) ? out : '';
+  return captionPrint(t, umWord).text;
+}
+
+/**
+ * The same, and where each of its characters is in `t` (`at`, by code unit).
+ * @param {string} t @param {boolean} [umWord] @returns {{ text: string, at: number[] }}
+ */
+function captionPrint(t, umWord = umIsWord(t)) {
+  let text = t;
+  let at = Array.from({ length: t.length }, (_, i) => i);
+  /** Replace as String.replace does; what is put in stands where the match begins (`atEnd`: where it ends). */
+  const put = (/** @type {RegExp} */ re, /** @type {(...groups: string[]) => string} */ by, atEnd = false) => {
+    /** @type {number[]} */
+    let next = [];
+    let done = 0;
+    text = text.replace(re, (...args) => {
+      const offset = /** @type {number} */ (args.find((arg) => typeof arg === 'number'));
+      const made = by(...args);
+      const from = atEnd ? offset + args[0].length - made.length : offset;
+      next = next.concat(at.slice(done, offset), at.slice(from, from + made.length));
+      done = offset + args[0].length;
+      return made;
+    });
+    at = next.concat(at.slice(done));
+  };
+  put(FALSE_START, (all, lead, stub, next) => (next.toLowerCase().startsWith(stub.toLowerCase()) ? lead : all));
+  put(HALF_PUNCT, (_all, mark) => FULL_PUNCT[mark] ?? mark, true);
+  put(FILLER, (_all, lead) => lead);
+  put(UM, (all, lead) => (umWord ? all : lead));
+  put(/\s+(?:\.{2,}|…+)\s*$/u, () => '');
+  put(/\s{2,}/g, () => ' ');
+  put(LEAD_PUNCT, () => '');
+  const end = subtitleEnd(text).trim();
+  const start = text.indexOf(end);
+  return HAS_WORD.test(end) ? { text: end, at: at.slice(start, start + end.length) } : { text: '', at: [] };
 }
 
 /**
@@ -150,14 +192,20 @@ function piecesOf(line, extra) {
   return known;
 }
 
+/** The first place in a printed text that comes from `index` of what was said, or later (captionPrint's `at`). @param {readonly number[]} at @param {number} index */
+function placeOf(at, index) {
+  const i = at.findIndex((from) => from >= index);
+  return i < 0 ? at.length : i;
+}
+
 /**
  * One clip's subtitles. `span` is where it plays: source ms from `fromMs`, on the film from `startMs` for `durMs`, at
- * `speed` source ms per film ms. Each line is cut into subtitles first (segmentLine), its translations to follow
+ * `speed` source ms per film ms (its average along `clock`, when its speed changes). Each line is cut into subtitles first (segmentLine), its translations to follow
  * (alignTranslation); each cue says which piece of which line of which source it shows (`src`, `line`: the line's
  * start in the source, `part`: the piece, when the line has more than one), so the person's correction goes back into
  * that transcript.
  * @param {readonly SpokenLine[]} lines
- * @param {{ fromMs: number, startMs: number, durMs: number, speed: number }} span
+ * @param {{ fromMs: number, startMs: number, durMs: number, speed: number, clock?: [number, number, number][] }} span
  * `cut`: the transcript was cut by hand (transcripts.mjs CUT_NOTE): each line is one subtitle, as it is.
  * `umWord`: "um" is a word in this transcript (umIsWord of all its lines); without it each piece tells by itself.
  * @param {{ alt?: AltLines, speaker?: string, clip?: string, src?: string, cut?: boolean, umWord?: boolean }} [extra]
@@ -166,7 +214,11 @@ function piecesOf(line, extra) {
 export function clipCues(lines, span, extra = {}) {
   const speed = span.speed > 0 ? span.speed : 1;
   const until = span.fromMs + span.durMs * speed;
-  const film = (/** @type {number} */ sourceMs) => Math.round(span.startMs + (sourceMs - span.fromMs) / speed);
+  const { clock } = span;
+  /* film ms from the clip's start to a source ms, and between two */
+  const into = (/** @type {number} */ sourceMs) => (clock ? clockFilm(clock, sourceMs / 1000) * 1000 : (sourceMs - span.fromMs) / speed);
+  const film = (/** @type {number} */ sourceMs) => Math.round(span.startMs + into(sourceMs));
+  const lasts = (/** @type {number} */ fromMs, /** @type {number} */ toMs) => (clock ? into(toMs) - into(fromMs) : (toMs - fromMs) / speed);
   /** @type {FilmSubtitleCue[]} */
   const out = [];
   for (const line of lines) {
@@ -179,30 +231,31 @@ export function clipCues(lines, span, extra = {}) {
       const mine = piece.marks?.length
         ? piece.marks.some((m) => m.startMs >= span.fromMs - SLACK_MS && m.startMs < until - SLACK_MS)
         : (piece.startMs + piece.endMs) / 2 >= span.fromMs && (piece.startMs + piece.endMs) / 2 < until;
-      const said = captionText(trimToWindow(piece, span.fromMs, until), extra.umWord);
+      const trimmed = trimToWindow(piece, span.fromMs, until);
+      const { text: said, at } = captionPrint(trimmed, extra.umWord);
       /* what a trim leaves of a piece can be a scrap; a piece itself is as long as segmentLine made it */
       const cut = from > piece.startMs || to < piece.endMs;
-      if (!mine || !said || to <= from || (cut && (to - from) / speed < MIN_CAPTION_MS)) continue;
-      /* the words shown: those the trim left in the text (trimToWindow), each from its mark to the next (the last to
-         the piece's end, or to where the trim cuts it), on the film; the last one ends as the subtitle does (no
-         trailing comma in Chinese, nor the comma a trim leaves it on) */
+      if (!mine || !said || to <= from || (cut && lasts(from, to) < MIN_CAPTION_MS)) continue;
+      /* the words printed: those the trim left in the text (trimToWindow), as the subtitle writes them, without the
+         fillers and false starts it leaves out (nor a mark one of them leaves behind); each from its mark to the next (the last to the piece's end, or to
+         where the trim cuts it), on the film */
       const marks = piece.marks ?? [];
       const [first, last] = wordsInWindow(piece, span.fromMs, until) ?? [0, -1];
+      const origin = piece.text.indexOf(trimmed, first > 0 ? marks[first].index : 0);
       const words = marks.slice(first, last + 1).map((m, i) => {
-        /* the word after it in the line, shown or cut away: where this one's letters end */
         const next = marks[first + i + 1];
-        const more = first + i < last;
         const startMs = Math.min(to, Math.max(from, m.startMs));
-        const endMs = more ? Math.min(to, next.startMs) : to;
-        const text = piece.text.slice(m.index, next ? next.index : undefined).trim();
-        return { text: more ? text : subtitleEnd(next ? text.replace(EDGE_PUNCT, '') : text), startMs: film(startMs), durMs: Math.max(1, Math.round((endMs - startMs) / speed)) };
+        const endMs = i < last - first ? Math.min(to, next.startMs) : to;
+        const text = said.slice(placeOf(at, m.index - origin), next ? placeOf(at, next.index - origin) : undefined).trim();
+        const left = HAS_WORD.test(text) || !HAS_WORD.test(piece.text.slice(m.index, next?.index));
+        return { text: left ? text : '', startMs: film(startMs), durMs: Math.max(1, Math.round(lasts(startMs, endMs))) };
       }).filter((w) => w.text);
       const alt = Object.fromEntries(alts.map(([language, parts]) => [language, subtitleEnd(parts[piece.part].text)]).filter(([, text]) => text));
       out.push({
         startMs: film(from),
-        durMs: Math.round((to - from) / speed),
+        durMs: Math.round(lasts(from, to)),
         text: said,
-        ...(words.length > 1 ? { words } : {}),
+        ...(last > first && words.length ? { words } : {}),
         ...(extra.speaker ? { speaker: extra.speaker } : {}),
         ...(Object.keys(alt).length ? { alt } : {}),
         ...(extra.clip ? { clip: extra.clip } : {}),
@@ -317,7 +370,7 @@ export async function filmCaptions(root, options = {}) {
     let span;
     try { span = clipSpan(clip, native ?? NaN); } catch { continue; }
     cues.push(...clipCues(said.lines, {
-      fromMs: span.from * 1000, startMs: (clip.at ?? 0) * 1000, durMs: span.length * 1000, speed: span.speed,
+      fromMs: span.from * 1000, startMs: (clip.at ?? 0) * 1000, durMs: span.length * 1000, speed: span.speed, ...(span.clock ? { clock: span.clock } : {}),
     }, { alt: said.alt, ...(said.speaker ? { speaker: said.speaker } : {}), clip: clip.id, src: clip.src, ...(said.cut ? { cut: true } : {}), umWord: said.umWord }));
   }
   cues.sort((a, b) => a.startMs - b.startMs);
@@ -536,36 +589,51 @@ export async function subtitlesForExport(root, { timelineOnly = false, timeline 
 async function captionTrackCues(root, timelineOnly, timeline) {
   const film = timeline === undefined ? await readProjectFilm(root) : readFilmFile(timeline);
   const tracks = /** @type {import('../lib/film-doc.d.mts').FilmDoc | null} */ (film.doc)?.tracks ?? [];
-  const visible = tracks.flatMap((t) => (t.captions && !t.hidden ? [t.captions.src] : []));
+  const visible = tracks.flatMap((t, index) => t.captions && !t.hidden ? [{ ...t.captions, index }] : []);
   if (timelineOnly) {
-    return (await Promise.all(visible.map((src) => captionFileCues(root, src, true)))).flatMap((cues) => cues ?? [])
+    return (await Promise.all(visible.map(async ({ src, index, label, srclang }) => {
+      const captionTrack = { index, label, language: srclang };
+      return (await captionFileCues(root, src, index + 1) ?? []).map(cue => ({ ...cue, captionTrack }));
+    }))).flat()
       .sort((a, b) => a.startMs - b.startMs);
   }
-  return visible[0] ? captionFileCues(root, visible[0]) : null;
+  return visible[0] ? captionFileCues(root, visible[0].src) : null;
 }
 
-/** @param {string} root @param {string} src @param {boolean} [withLook] */
-async function captionFileCues(root, src, withLook = false) {
+/** @param {string} root @param {string} src @param {number} [track] Timeline track number for an editing-project delivery, which needs its text and style. */
+async function captionFileCues(root, src, track) {
   const file = inProject(root, src);
-  const text = file ? await readFile(file, 'utf8').catch(() => null) : null;
-  if (text == null) return null;
+  if (!file) {
+    if (track !== undefined) throw new CaptionSourceError(src, track, 'location');
+    return null;
+  }
+  let text;
+  try { text = await readFile(file, 'utf8'); }
+  catch (error) {
+    if (track === undefined) return null;
+    const code = /** @type {NodeJS.ErrnoException} */ (error).code;
+    throw new CaptionSourceError(src, track, code === 'ENOENT' || code === 'ENOTDIR' ? 'missing' : 'unreadable');
+  }
+  const withLook = track !== undefined;
   const vtt = readVtt(text);
   const base = new Map();
-  let render = vtt.regions.length > 0;
+  const regions = new Map(vtt.regions.map(regionBox).map(box => [box.id, box]));
   /** @type {Map<string, Map<string, string>>} */
   const overrides = new Map();
   if (withLook) for (const { prelude, block } of cssRules(vtt.styles.join('\n'))) {
     const selector = prelude.trim();
     const id = /^::cue\(\s*#((?:\\.|[^\\\s)])+)\s*\)$/.exec(selector)?.[1]?.replace(/\\(.)/g, '$1');
-    if (selector !== '::cue' && !id) { render = true; continue; }
+    if (selector !== '::cue' && !id) continue;
     const rule = id ? overrides.get(id) ?? new Map() : base;
     for (const [key, value] of declarations(block)) rule.set(key, value);
     if (id) overrides.set(id, rule);
   }
   return vtt.cues.map((c) => {
     const own = overrides.get(c.id);
+    const settings = cueSettings(c.settings);
+    const region = regions.get(settings.region);
     return { startMs: Math.round(c.start * 1000), durMs: Math.round((c.end - c.start) * 1000), text: cuePlain(c.text).trim(),
-      ...(withLook ? { draftLook: { css: Object.fromEntries([...base, ...(own ?? [])]), align: cueSettings(c.settings).align,
-        settings: c.settings, ...(render || /<(?!\/)/.test(c.text) ? { render: true } : {}) } } : {}) };
+      ...(withLook ? { draftLook: { css: Object.fromEntries([...base, ...(own ?? [])]), align: settings.align,
+        settings: c.settings, ...(region ? { region } : {}) } } : {}) };
   });
 }

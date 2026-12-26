@@ -98,6 +98,8 @@ test('files dropped from the computer go one after another on one track, each fr
       { element: { src: still.path, time: [0, 4] }, at: 13.033, durMs: 4000, track: 0 },
     ],
   });
+  assert.equal(assetRunMs([clip, still], 12_000), 5033, 'preview includes the frame boundary between the clips');
+  assert.equal(assetRunMs([clip, still], 12_010), 5023, 'alignment depends on the landing');
   /* where the run does not fit, a new track opens above the row; the rest follow onto it */
   const run = assetRunInsert([clip, still], tracks, { lane: 0, band: 'body' }, 6000);
   assert.deepEqual('inserts' in run && run.inserts.map((i) => i.track), [{ insert: 0 }, 0]);
@@ -178,6 +180,9 @@ test('the preview of a drop looks as it will land: a line of words its words, a 
   const text = assetDropPreview(words, tracks, { lane: 0, band: 'body' }, 12_000);
   assert.equal(text?.title, '默认文本');
   assert.equal(text?.look, 'text');
+  /* a title that says what its page says: by its name, drawn as words */
+  const title = assetDropPreview({ ...words, name: 'Bold', words: '' }, tracks, { lane: 0, band: 'body' }, 12_000);
+  assert.deepEqual([title?.title, title?.look], ['Bold', 'text']);
   const sticker = assetDropPreview({ path: 'openfilm/stickers/tap/files/tap.html', name: 'Tap', kind: 'mg', durationMs: 3000, saved: 'openfilm/stickers/tap' }, tracks, { lane: 0, band: 'body' }, 12_000);
   assert.equal(sticker?.look, 'sticker');
   assert.equal(assetDropPreview(video, tracks, { lane: 0, band: 'body' }, 12_000)?.look, undefined);

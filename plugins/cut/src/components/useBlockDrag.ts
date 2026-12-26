@@ -17,7 +17,7 @@
  */
 import * as React from 'react';
 
-import { applyDrag, dragCompanions, dragLifted, flushShiftMs, groupLaneShift, linkedIds, magnetOn, mainTrackOf, MIN_BLOCK_MS, moveDestFor, moveEditMode, planCopies, planEdges, planMove, planRippleTrim, planSpeed, ridesOf, SNAP_THRESHOLD_PX, snapTargetsFor, sourceLeftMs, trimFence, type Block, type BlockMove, type DragMode, type DropBand, type DropLane, type EditModel, type EditPlan, type MoveMode, type SnapTarget, type TimelineBlock, type TimelineTrack, type TrackDest, type TrackDrop } from '@openfilm/film/page';
+import { applyDrag, dragCompanions, dragLifted, trimCompanions, flushShiftMs, groupLaneShift, linkedIds, magnetOn, mainTrackOf, MIN_BLOCK_MS, moveDestFor, moveEditMode, planCopies, planEdges, planMove, planRippleTrim, planSpeed, ridesOf, MOVE_SNAP_PX, snapTargetsFor, sourceLeftMs, trimFence, type Block, type BlockMove, type DragMode, type DropBand, type DropLane, type EditModel, type EditPlan, type MoveMode, type SnapTarget, type TimelineBlock, type TimelineTrack, type TrackDest, type TrackDrop } from '@openfilm/film/page';
 import { type Op } from '@openfilm/film/page';
 import { edgeHeld, speedDragEdge, speedForLength, speedRoomMs } from '../lib/clip-speed';
 import { switchesOf, type TimelinePrefs } from '../lib/timeline-prefs';
@@ -155,12 +155,14 @@ function opensOf(
   return out;
 }
 
-/** The history label of a gesture, naming the clip (see OperationHistory's stepText). */
-function stepOf(mode: GestureMode, ripple: boolean, clipId: string): string {
+/** The history label of a gesture, naming the clip (see OperationHistory's stepText); several trimmed together, up to
+ * two named, more said as a move or trim (as ProjectView's editStepLabel does). */
+function stepOf(mode: GestureMode, ripple: boolean, clipId: string, along: readonly string[] = []): string {
+  if (along.length > 1) return 'plugin.cut.history.stepMove';
   const key = mode === 'move' ? 'plugin.cut.history.stepMoved'
     : mode === 'speed-start' || mode === 'speed-end' ? 'plugin.cut.history.stepSpeed'
       : ripple ? 'plugin.cut.history.stepRippleTrimmed' : 'plugin.cut.history.stepTrimmed';
-  return `${key}|${clipId}`;
+  return `${key}|${[clipId, ...along].join(', ')}`;
 }
 
 export function useBlockDrag(opts: {
@@ -247,6 +249,7 @@ export function useBlockDrag(opts: {
 
     const startX = e.clientX;
     const startY = e.clientY;
+    let lastHandX = startX;
     const pointerId = e.pointerId;
     const pointerTarget = e.currentTarget;
     const { pxPerMs, lanes, allBlocks, model, prefs } = latest.current;
@@ -270,7 +273,12 @@ export function useBlockDrag(opts: {
       : edgeMode === 'trim-start' ? block.startMs
         : undefined;
     const locked = new Set(lanes.filter((lane) => lane.locked).flatMap((lane) => lane.blocks.map((b) => b.id)));
-    const blockOfClip = new Map(allBlocks.flatMap((b) => (b.clipId ? [[b.clipId, b] as const] : [])));
+    const blockOfClip = new Map<string, TimelineBlock>();
+    const blockById = new Map<string, TimelineBlock>();
+    for (const b of allBlocks) {
+      if (b.clipId) blockOfClip.set(b.clipId, b);
+      if (!blockById.has(b.id)) blockById.set(b.id, b);
+    }
     const writable = (b: TimelineBlock | undefined): b is TimelineBlock => Boolean(b?.loc && b.clipId && b.anchor?.move && !locked.has(b.id));
     /* the clips linked to this one, unless ⌥ says alone */
     const partnersOf = (b: TimelineBlock): TimelineBlock[] => (!alone && b.clipId
@@ -281,10 +289,18 @@ export function useBlockDrag(opts: {
       ? [...new Set([
         ...dragCompanions(block.id, selected ?? latest.current.selectedIds ?? []),
         ...partnersOf(block).map((b) => b.id),
-      ])].filter((id) => id !== block.id).map((id) => allBlocks.find((b) => b.id === id)).filter(writable)
+      ])].filter((id) => id !== block.id).map((id) => blockById.get(id)).filter(writable)
       : [];
     const inHand = new Set([block.id, ...crowd.map((b) => b.id)]);
-    const partners = mode === 'move' ? [] : partnersOf(block);
+    /* Leave a linked group on its normal ripple path unless the selection includes other clips too.
+       An explicit group trim keeps each clip in place. Alt trims the held clip alone. */
+    const linked = mode === 'move' ? [] : partnersOf(block);
+    const linkedSet = new Set(linked.map((b) => b.id));
+    const trimAlong = mode !== 'move' && !speedEdge && !alone
+      ? trimCompanions(block.id, selected ?? latest.current.selectedIds ?? [], allBlocks).filter((b) => Boolean(
+        !linkedSet.has(b.id) && (b.loc || b.cue) && b.clipId && b.anchor?.resize && (edgeMode === 'trim-end' || b.anchor.move) && !locked.has(b.id)))
+      : [];
+    const partners = [...linked, ...trimAlong];
     const ids = [block.clipId!, ...(mode === 'move' ? crowd : partners).map((b) => b.clipId!)];
     const movedClips = new Set(ids);
     const main = mainTrackOf(model);
@@ -303,11 +319,13 @@ export function useBlockDrag(opts: {
     const homeLane = homeLaneIndex >= 0 ? lanes[homeLaneIndex] : undefined;
     const singleLanes = dropLanesOf(lanes, [block.id]);
     const groupLanes = crowd.length ? dropLanesOf(lanes, [block.id, ...crowd.map((b) => b.id)]) : singleLanes;
+    let indexedLanes: readonly TimelineTrack[] | undefined;
+    const laneById = new Map<string, number>();
     const snapCache = new Map<string, SnapTarget[]>();
     /* a trim stops at the neighbors on the clip's own track (every row of it) */
     const fence = edgeMode === 'trim-start' || edgeMode === 'trim-end' ? trimFence(geom, singleLanes[homeLaneIndex]?.occupied ?? []) : undefined;
     /* on the main track with the magnet a trim ripples: what follows moves with the edge */
-    const ripple = magnetOn(model, homeLane?.docIndex, prefs.magnet) && (edgeMode === 'trim-start' || edgeMode === 'trim-end');
+    const ripple = !trimAlong.length && magnetOn(model, homeLane?.docIndex, prefs.magnet) && (edgeMode === 'trim-start' || edgeMode === 'trim-end');
 
     let dragging = false;
     let last: DragPreview | null = null;
@@ -316,6 +334,10 @@ export function useBlockDrag(opts: {
     /* ⌥ while moving: the other edit mode (insert ↔ overwrite) */
     let altNow = false;
     let edgeRaf = 0;
+    /* Last non-zero horizontal hand movement: auto-scroll must not push on while the hand pulls back. */
+    let handDx = 0;
+    /* A trimmed end edge has no room left on its side (source end or neighbor fence): stop pushing the view right. */
+    let endLimitStop = false;
 
     /** A plan's places by block id (the halves an edit cuts off are not blocks yet: not drawn until written). */
     const ghostsOf = (plan: EditPlan, except: ReadonlySet<string>): Map<string, { startMs: number; endMs: number } | null> => {
@@ -331,6 +353,7 @@ export function useBlockDrag(opts: {
     const apply = (): void => {
       const ev = lastEv;
       if (!ev || !dragging) return;
+      endLimitStop = false;
       const { model: m, prefs: p } = latest.current;
       /* while auto-scrolling the pointer stands still: add what was scrolled, or the clip stops at the window edge */
       const scrolled = (latest.current.scrollEl?.current?.scrollLeft ?? startScrollLeft) - startScrollLeft;
@@ -403,21 +426,30 @@ export function useBlockDrag(opts: {
       if (mode !== 'move') {
         /* a trim: the clips stay on their rows; the plan says where every edge lands. Rippling (the main track with the
            magnet), the neighbor is no fence: it moves along */
-        const out = applyDrag(geom, edgeMode, deltaMs, targets, pxPerMs, block.room, undefined, ripple ? undefined : fence);
         const edge = mode === 'trim-end' ? 'end' : 'start';
-        const want = edge === 'end' ? out.endMs - geom.endMs : out.startMs - geom.startMs;
+        /* Pulling out a magnetic head keeps its start fixed, even at zero. Measure the growing tail for
+           frame rounding and snapping, but take the extra footage from the head. Skip the old cut. */
+        const extendHead = ripple && edge === 'start' && deltaMs < 0;
+        const out = extendHead
+          ? applyDrag(geom, 'trim-end', -deltaMs, targets.filter((t) => t.ms - geom.endMs >= 1), pxPerMs, { tailMs: block.room?.headMs })
+          : applyDrag(geom, edgeMode, deltaMs, targets, pxPerMs, block.room, undefined, ripple ? undefined : fence);
+        const want = extendHead ? Math.min(0, geom.endMs - out.endMs)
+          : edge === 'end' ? out.endMs - geom.endMs : out.startMs - geom.startMs;
         const plan = ripple
           ? planRippleTrim(m, ids, edge, want, switchesOf(p))
           : planEdges(m, ids.map((id) => ({ id, kind: edge })), want, switchesOf(p));
         const snappedTo = plan.deltaMs === want ? out.snappedTo : null;
         const own = plan.placed.get(block.clipId!);
-        /* While a magnetic head trim is held, show the head moving under the hand and leave following clips in
-           place. On release the ripple plan closes the gap and shifts what follows. */
-        const deferHeadRipple = ripple && edge === 'start';
+        /* When shortening, keep the head under the hand until release closes the gap. When extending,
+           preview the ripple immediately so the extra footage and following clips stay visible. */
+        const deferHeadRipple = ripple && edge === 'start' && plan.deltaMs > 0;
         const startMs = deferHeadRipple ? geom.startMs + plan.deltaMs : own?.startMs ?? geom.startMs;
         const endMs = deferHeadRipple ? geom.endMs : own?.endMs ?? geom.endMs;
         /* how much source is left past that edge once it moved (pulled out, the edge moves away from the clip) */
         const left = (sourceLeftMs(m, block.clipId!, edge) ?? Infinity) - (edge === 'end' ? plan.deltaMs : -plan.deltaMs);
+        const fenceEnd = ripple ? undefined : fence?.endMs;
+        /* Raw target still at/past the limit while the edge already sits on it: more scrolling cannot extend the cut. */
+        endLimitStop = edge === 'end' && (left < 1 || (fenceEnd != null && endMs >= fenceEnd - 1)) && geom.endMs + deltaMs >= endMs - 1;
         const tip: GestureTip = {
           kind: ripple ? 'ripple' : 'trim', deltaMs: plan.deltaMs, lengthMs: own ? own.endMs - own.startMs : geom.endMs - geom.startMs,
           atMs: edge === 'end' ? endMs : startMs, lane: homeLaneIndex,
@@ -454,8 +486,13 @@ export function useBlockDrag(opts: {
       const doc = hoverRow?.docIndex;
       const opensAt = band !== 'body' && doc != null && !copy && !beforeStart && !homeLane?.captions && !crowd.some((b) => b.cue)
         ? doc + (band === 'below' ? 1 : 0) : null;
+      /*
+       * A clip snapped to the playhead keeps that moment: a plain drop (⌥ not held) over a neighbor must not become an
+       * insert beside it or a replace, unless the main track's magnet arranges it. Overlap still follows the rules.
+       */
       const onTrack = hovered && band === 'body' && !grouped && doc != null && !hoverRow?.captions
-        && (hoverRow?.role === 'audio') === isSound(block);
+        && (hoverRow?.role === 'audio') === isSound(block)
+        && !(out.snappedTo?.kind === 'playhead' && !magnetOn(m, doc, p.magnet) && !altNow);
       const insertAtMs = onTrack && hovered.zone !== 'replace'
         ? hovered.zone === 'before' ? hovered.block.startMs : hovered.block.endMs : undefined;
       const replaceId = onTrack && hovered.zone === 'replace' ? hovered.block.clipId : undefined;
@@ -465,18 +502,25 @@ export function useBlockDrag(opts: {
       const groupOpens = grouped && onFilm.length ? opensAt ?? (
         hit.lane < 0 ? onFilm[0]!.docIndex! : hit.lane >= latest.current.lanes.length ? onFilm.at(-1)!.docIndex! + 1 : null
       ) : null;
+      if (grouped && indexedLanes !== latest.current.lanes) {
+        indexedLanes = latest.current.lanes;
+        laneById.clear();
+        indexedLanes.forEach((lane, i) => {
+          for (const b of lane.blocks) if (inHand.has(b.id) && !laneById.has(b.id)) laneById.set(b.id, i);
+        });
+      }
       const shift = groupOpens != null
         ? { ok: true, delta: 0, moves: [] as { id: string; trackIndex: number }[] }
         : grouped
         ? groupLaneShift([
           { id: block.id, laneIndex: homeLaneIndex, startMs: out.startMs, endMs: out.endMs, sound: isSound(block) },
-          ...crowd.map((b) => {
-            const mv = out.moves.find((x) => x.id === b.id);
+          ...crowd.map((b, i) => {
+            const mv = out.moves[i]!; // applyDrag translates the companions in order.
             return {
               id: b.id,
-              laneIndex: latest.current.lanes.findIndex((lane) => lane.blocks.some((x) => x.id === b.id)),
-              startMs: mv?.startMs ?? b.startMs,
-              endMs: mv?.endMs ?? b.endMs,
+              laneIndex: laneById.get(b.id) ?? -1,
+              startMs: mv.startMs,
+              endMs: mv.endMs,
               sound: isSound(b),
             };
           }),
@@ -492,7 +536,7 @@ export function useBlockDrag(opts: {
        */
       const destLane = drop.action === 'move' ? singleLanes.find((l) => l.docIndex === drop.trackIndex) : singleLanes[homeLaneIndex];
       const flush = !beforeStart && !grouped && snapping && drop.action !== 'insert'
-        ? flushShiftMs({ startMs: out.startMs, endMs: out.endMs }, destLane?.occupied ?? [], SNAP_THRESHOLD_PX / pxPerMs)
+        ? flushShiftMs({ startMs: out.startMs, endMs: out.endMs }, destLane?.occupied ?? [], MOVE_SNAP_PX / pxPerMs)
         : null;
       /* a copy (⌥ at the press, often still held) is always put down: ⌥ inserts only a move */
       const editMode: MoveMode = insertAtMs != null ? 'insert' : copy || explicit ? 'place' : moveEditMode(altNow);
@@ -504,7 +548,7 @@ export function useBlockDrag(opts: {
       if (drop.action === 'move') to.set(block.clipId!, drop.trackIndex);
       if (drop.action === 'insert') to.set(block.clipId!, { insert: drop.at });
       for (const mv of shift.ok ? shift.moves : []) {
-        const b = mv.id === block.id ? block : crowd.find((x) => x.id === mv.id);
+        const b = mv.id === block.id ? block : blockById.get(mv.id);
         if (b?.clipId) to.set(b.clipId, mv.trackIndex);
       }
       if (groupOpens != null) for (const b of [block, ...crowd]) if (b.clipId) to.set(b.clipId, { insert: groupOpens });
@@ -592,6 +636,12 @@ export function useBlockDrag(opts: {
         edgeRaf = 0;
         return;
       }
+      /* Pulling the hand back against the scroll, or pushing past a hard limit, must not keep scrolling the view
+         (and with it the cut point) away from the clip; release then lands where the hand let go without a jump. */
+      if ((step > 0 && handDx < 0) || (step < 0 && handDx > 0) || (step > 0 && endLimitStop)) {
+        edgeRaf = 0;
+        return;
+      }
       const next = Math.max(0, Math.min(el.scrollWidth - el.clientWidth, el.scrollLeft + step));
       if (next === el.scrollLeft) {
         edgeRaf = 0;
@@ -606,6 +656,9 @@ export function useBlockDrag(opts: {
 
     const move = (ev: PointerEvent): void => {
       if (ev.pointerId !== pointerId) return;
+      const handMoveX = ev.clientX - lastHandX;
+      lastHandX = ev.clientX;
+      if (handMoveX !== 0) handDx = handMoveX;
       const dx = ev.clientX - startX;
       const dy = ev.clientY - startY;
       if (!dragging) {
@@ -690,7 +743,7 @@ export function useBlockDrag(opts: {
       pendingSaves.current += 1;
       setSaving(true);
       setPreview(held);
-      const label = copy ? `history.stepDuplicated|${block.clipId}` : stepOf(mode, ripple, block.clipId!);
+      const label = copy ? `history.stepDuplicated|${block.clipId}` : stepOf(mode, ripple, block.clipId!, trimAlong.map((b) => b.clipId!));
       void Promise.resolve().then(() => commit(ops, label)).catch((err: unknown) => (
         err instanceof Error ? err.message : String(err)
       )).then((err) => {
@@ -714,10 +767,12 @@ export function useBlockDrag(opts: {
   const dismissError = React.useCallback(() => setError(null), []);
   const cancel = React.useCallback(() => cancelGesture.current?.(), []);
 
+  const moved = React.useMemo(() => preview?.moves.length
+    ? new Map(preview.moves.map((m) => [m.id, m])) : null, [preview?.moves]);
   const placedOf = React.useCallback((id: string) => {
     if (!preview) return null;
     if (preview.id === id) return { startMs: preview.startMs, endMs: preview.endMs };
-    const m = preview.moves.find((x) => x.id === id);
+    const m = moved?.get(id);
     if (m) return { startMs: m.startMs, endMs: m.endMs };
     const following = !preview.landed && preview.following?.get(id);
     if (following) return following;
@@ -725,7 +780,7 @@ export function useBlockDrag(opts: {
     if (!preview.ghosts.has(id)) return null;
     const ghost = preview.ghosts.get(id);
     return ghost ? { startMs: ghost.startMs, endMs: ghost.endMs } : { startMs: 0, endMs: 0, gone: true };
-  }, [preview]);
+  }, [preview, moved]);
 
   /* memoized: the timeline lists this object among what decides whether its clips redraw (see Timeline rows); a
      new literal every render would redraw every clip on every render */

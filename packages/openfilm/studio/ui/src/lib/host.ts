@@ -1,8 +1,36 @@
 import React from 'react';
 import { DESKTOP_TITLEBAR_HEIGHT } from './workspaces.ts';
 import type { Reference, ReferenceSelection } from './references.ts';
+import type { HeldFile } from './held-files.ts';
+import type { CreatorPlatform } from '../components/library/social/model.ts';
 
 export type { Reference, ReferenceCard, ReferenceImage, ReferenceSelection } from './references.ts';
+
+/** A page of the web as it stood once it had drawn itself: what src/page-finds.mjs reads there (`PageSeen`) and finds in it. */
+export interface HostWebPage {
+  url: string; base?: string; title: string; meta: Record<string, string>; data: string[];
+  pictures: { at: string; set?: string; w?: number; h?: number; box?: number; name?: string; link?: string }[];
+  videos: { at?: string; poster?: string; length?: number; box?: number }[];
+}
+
+/**
+ * A video taken apart (studio/server/watched.mjs): its shots in ms, a picture of each of the first `stills`
+ * (`/api/watched/<id>/<n>.jpg`), its colours; `file`, where it is on this computer; one of the web until when, and
+ * whether only its beginning was to be had.
+ */
+export interface HostWatched {
+  id: string; title: string; page?: string; site?: string; by?: string;
+  length: number; w: number; h: number; sound: boolean; shots: { at: number; for: number }[]; stills: number; colors: string[]; file: string; until?: number; part?: boolean;
+}
+/**
+ * How far the playing of one is: what its page says of it, that something else is shown before it, how much of it was
+ * seen (ms) with a small picture of now and then, that it is being taken apart.
+ */
+export type HostWatching =
+  | { do: 'seen'; page: { url: string; title: string; site?: string; by?: string; cover?: string; length?: number } }
+  | { do: 'before' | 'learning' } | { do: 'watching'; at: number; length: number; still?: string };
+/** Why nothing came of it: no video there, one copy protected, one with no end, one its site did not play on, a page that did not come, given up. */
+export type HostWatchWhy = 'none' | 'locked' | 'endless' | 'stopped' | 'away' | 'left';
 
 /**
  * What Studio answers the app's chat about references (StudioHost `serve`): the reference each link names, as the
@@ -23,6 +51,12 @@ export interface StudioReferences {
  * editor in, served with `startStudio({ editorDir })`); Studio then leaves out what only makes sense in a browser,
  * such as the button that introduces the desktop app.
  */
+/**
+ * A workbench of a project in a window of its own (`windows` below): `projectId`, the project of the main window's tab;
+ * `page`, the project its page shows (one of that project's timelines, or the project itself).
+ */
+export interface HostWorkbenchWindow { projectId: string; page: string; workbench: string }
+
 /** A tab of the app's window (`tabs` below): a project's, its title as Studio shows it. */
 export interface HostTab { id: string; projectId: string; title: string; active: boolean; working: boolean; asking: boolean; exporting: number | null; exportStage?: string }
 
@@ -30,8 +64,9 @@ export interface HostTab { id: string; projectId: string; title: string; active:
 export interface HostConversationList {
   current: string | null;
   /** `archived`: put away (the project's Archived page shows it); `state`: an agent working in it, or one waiting on the
-      person's answer (a question, a permission); `unread`: answered since it was last read */
-  sessions: { id: string; title: string; pinned?: boolean; unread?: boolean; archived?: boolean; state?: 'running' | 'waiting'; updatedAt?: string }[];
+      person's answer (a question, a permission); `unread`: answered since it was last read.
+      A session with `hasDraft` has unsent text. If `draftOnly`, it has no history to edit or move yet. */
+  sessions: { id: string; title: string; pinned?: boolean; unread?: boolean; archived?: boolean; hasDraft?: boolean; draftOnly?: boolean; state?: 'running' | 'waiting'; updatedAt?: string }[];
 }
 export interface HostProjectConversations extends HostConversationList { projectId: string }
 /**
@@ -48,12 +83,47 @@ export interface HostDeveloper { logs: boolean; changes: boolean }
 /** The project identity and current folder shared with an embedded chat. */
 export interface HostProject { id: string; name: string; path: string }
 export type HostWritingModel = { agent: HostAgentId; options: Record<string, string | number | boolean> };
+/**
+ * The chat's agents to write with, as a menu lists them (StudioHost `canvasWriting.menu`): the agent in effect and its
+ * model's and effort's names; the agents switched on, each ready one with its models (the one in effect for it); the
+ * agent in effect's other choices (its reasoning effort, its speed); and the choice each pick makes, to be kept (null:
+ * that agent can't be used now).
+ */
+export interface HostWritingMenu {
+  agent: HostAgentId;
+  model: string | null;
+  effort: string | null;
+  agents: Array<{ id: HostAgentId; name: string; ready: boolean; checking: boolean; model: string | null; models: Array<{ value: string; name: string; disabled?: boolean }> }>;
+  rows: Array<{ id: string; kind: 'effort' | 'speed' | 'other'; name: string; value: string | number | boolean | null; choices: Array<{ value: string | number | boolean; name: string; disabled?: boolean }> }>;
+  pick: (agent: HostAgentId, model: string) => HostWritingModel | null;
+  set: (row: string, value: string | number | boolean) => HostWritingModel | null;
+}
 
 /** A connector as the app has it: signed in or not (run out: `expired`), a sign-in under way, what failed, its tools. */
 export interface HostConnector {
   id: string; connected: boolean; signingIn: boolean; expired: boolean; error?: string; server?: string; connectedAt?: number;
   tools: Array<{ name: string; title: string; description: string; readOnly: boolean }>;
+  /** on this computer (an app's own MCP server, run by the app): `signingIn` is its setting up, `version` its app's,
+      `running` its program now, `download` where to get what it lacks */
+  local?: true; version?: string; running?: boolean; download?: string;
+  /** connected by what the person puts in (a key the service gives), not a sign-in in the browser: what it asks for */
+  key?: true; asks?: HostConnectorAsk[];
+  /** asks for no sign-in: connected without one (before it is, as its plugin says) */
+  open?: true;
+  /** an app's own server on this computer, answering while the app is open (Figma's) */
+  here?: true;
+  /** with `error`, what kind it is: the service would not let OpenFilm sign in, or the app here does not answer */
+  turnedAway?: true; away?: true;
 }
+
+/** One value a connector asks the person for (openfilm/user-config): its words in each language, where to get it. */
+export interface HostConnectorAsk {
+  name: string; title: Record<string, string>; description?: Record<string, string>; url?: string; sensitive: boolean; required: boolean;
+}
+
+/** What connecting a connector came to: a key it needs (`needsKey`, with what it asks) is asked of the person on its page. */
+export type HostConnectResult = { ok: true }
+  | { ok: false; error: string; cancelled?: boolean; download?: string; refused?: true; turnedAway?: true; away?: true; needsKey?: true; title?: string; asks?: HostConnectorAsk[] };
 
 /**
  * One the desktop app read before adding it to the person's own (apps/desktop/src/skills-ipc.mjs), from an address or
@@ -66,16 +136,124 @@ export type HostSkillLook =
 /** Kept: each one now the person's own, by its uid. */
 export type HostSkillKept = { ok: true; skills: Array<{ uid: string; name: string }> } | { ok: false; error: string };
 
+/** A skill named in a message: one not installed is in no list, so its words come with it. */
+export interface NamedSkill { name: string; description: string; title?: string }
+
+/**
+ * A new conversation's first message: what it says, the skills named in it (the pills of its text), the things it points
+ * at, and the files and folders of this computer it brings, each by its path (these after its words, as pills).
+ */
+export interface FirstMessage { text: string; skills?: NamedSkill[]; refs?: Reference[]; paths?: string[] }
+
+/** What is written in the app's composer (`composer`): as a conversation is sent it, and its words alone. */
+export interface HostDraft { text: string; words: string; skills: NamedSkill[]; refs?: Reference[] | undefined }
+export type AddMode = 'copy' | 'link';
+export interface HostComposerProps {
+  /** what it says as it is first drawn, and each time that changes */
+  draft: HostDraft;
+  onDraft: (draft: HostDraft) => void;
+  placeholder: string;
+  /** its name, and its send button's */
+  label: string;
+  sendLabel: string;
+  /** what was written is being sent */
+  busy: boolean;
+  /** it holds what can be sent with no words (`children`) */
+  wordless?: boolean;
+  /** it is one line high while what it says is, its buttons at both ends of that line */
+  slim?: boolean;
+  /** beside the add button: what is to choose for what it is written for */
+  tools?: React.ReactNode;
+  /** A picker for existing media beside the add button, before there is a project. */
+  assets?: React.ReactNode;
+  onFiles: (files: File[], mode?: AddMode) => void;
+  onFolder: (path: string, mode?: AddMode) => void;
+  onAssets: (files: readonly HeldFile[]) => void;
+  onSend: () => void;
+  /** put the caret in it; say words in place of what it says */
+  control?: React.Ref<{ focus: () => void; say: (words: string) => void }>;
+  /** over the words, in the same card: what is held for the message */
+  children?: React.ReactNode;
+}
+
+/** A completed primary video export. The desktop checks its own receipt before granting access. */
+export type HostSocialInfo = {
+  bytes: number; modified: number; duration: number; width?: number; height?: number; codec?: string; stamp?: string;
+};
+export type HostSocialVideo = HostSocialInfo & { path: string; name: string };
+export type HostSocialDerive = {
+  source: HostSocialVideo; frame: '9:16' | '16:9' | '4:5' | '1:1' | '3:4';
+  fill: 'contain' | 'cover'; requestId: string;
+};
+export type HostSocialExport = { projectId: string; jobId: string; path: string; name: string; finishedAt: number };
+
+// The original Bilibili channel carries the other creator sites. IDs must stay as strings.
+type CreatorSite = Exclude<CreatorPlatform, 'bilibili'>;
+export type CreatorPost = { bvid: string; postId?: never } | { postId: string; bvid?: never };
+/** A work without a visible permalink. The temporary key expires with the manager page. */
+export type CreatorCard = { key: string; title: string; publishedAt: string; pending: boolean };
+
+type CreatorCommand =
+  | { op: 'leave'; owner: string }
+  | { op: 'login' | 'clear' | 'focus'; owner: string; accountId: string }
+  | { op: 'review'; owner: string; accountId: string; draftId: string }
+  | { op: 'list'; owner: string; accountId: string; requestId: string }
+  | { op: 'stop'; owner: string; accountId: string; requestId: string }
+  | { op: 'prepare' | 'report'; batchId?: string; owner: string; accountId: string; requestId: string; draftId: string; revision: number };
+
+export type CreatorRequest =
+  | { op: 'approveBatch'; owner: string; draftId: string; revision: number; targets: { accountId: string; platform: CreatorPlatform }[]; platform?: never; accountId?: never; requestId?: never }
+  | { op: 'endBatch'; owner: string; batchId: string; platform?: never; accountId?: never; requestId?: never }
+  | (CreatorCommand & { platform?: CreatorSite })
+  | ({ op: 'lookup'; owner: string; accountId: string; requestId: string } &
+      ({ platform?: never; bvid: string } | { platform: CreatorSite; postId: string; cardKey?: never }
+       | { platform: CreatorSite; cardKey: string; postId?: never }));
+
+export type CreatorResult =
+  | { status: 'approved'; batchId: string }
+  | { status: 'manual' }
+  | { status: 'listed'; posts: (CreatorPost & { title: string })[]; cards?: CreatorCard[] }
+  | ({ status: 'read'; observedAt: number; values: Record<string, number>; cardKey?: string } & CreatorPost)
+  | { status: 'partial' | 'prepared'; fields: Record<string, string> }
+  | { status: 'cancelled' | 'busy' | 'changed' | 'unavailable' | 'unverified' | 'closed' | 'opened' | 'cleared' };
+
+/** The desktop app's connection when downloading skills and projects from GitHub or GitLab. */
+export type RepositoryProxy = { mode: 'system' | 'direct' } | { mode: 'manual'; url: string };
+
 export interface StudioHost {
   /** the version of this interface the app speaks */
   version: 1;
+  /** its page may ask its own Studio for as many things at a time as it likes, where a browser keeps six connections
+      to one place (apps/desktop/src/main.mjs `ignore-connections-limit`; lib/media-queue goes by it) */
+  manyConnections?: true;
+  /** Local video preparation in Creator Studio. An export receipt or the system picker grants access to one file. */
+  social?: {
+    bilibili: (request: CreatorRequest) => Promise<CreatorResult>;
+    load: (owner: string) => Promise<Record<string, string>>;
+    save: (owner: string, key: string, previous: number, json: string | null) => Promise<boolean>;
+    open: (url: string) => Promise<void>;
+    fromExport: (source: HostSocialExport) => Promise<void>;
+    recent: (projectId: string) => Promise<HostSocialExport[]>;
+    authorizeExport: (source: HostSocialExport) => Promise<HostSocialExport | null>;
+    derive: (options: HostSocialDerive) => Promise<HostSocialVideo | null>;
+    cancelDerive: (requestId: string) => Promise<void>;
+    pickVideo: () => Promise<string | null>;
+    /** Modification time in milliseconds, video duration in seconds. */
+    inspect: (path: string) => Promise<HostSocialInfo | null>;
+    /** A JPEG data URL, or null if the file changed or the frame could not be decoded. */
+    frame: (path: string, seconds: number) => Promise<string | null>;
+    reveal: (path: string) => Promise<void>;
+    dragVideo: (source: string | HostSocialVideo) => void;
+    dragCover: (dataURL: string) => void;
+  };
   /** The desktop chat supplies its current title control and the projects' conversations. */
   conversations?: {
     get: () => HostProjectConversations | null;
     subscribe: (listener: () => void) => () => void;
     list: (projectId: string) => Promise<HostConversationList>;
     listMany?: (projectIds: string[]) => Promise<Record<string, HostConversationList>>;
-    open: (projectId: string, sessionId: string | null) => Promise<unknown>;
+    /** show a conversation of a project in its tab (null: a new one, `first` its first message, sent as it opens) */
+    open: (projectId: string, sessionId: string | null, first?: FirstMessage) => Promise<unknown>;
     /** change a conversation of any project (false: it could not be, as one archived or deleted while it works) */
     edit?: (projectId: string, sessionId: string, edit: HostConversationEdit) => Promise<boolean>;
     setTitleSlot: (element: HTMLElement | null) => void;
@@ -83,10 +261,28 @@ export interface StudioHost {
     /** another tab's chat changed a project's conversations (its list read again) */
     onChanged?: (listener: (projectId: string) => void) => () => void;
   };
-  /** The native Settings menu asks the current page to open General, including the launcher. */
-  settings?: { onOpen: (listener: () => void) => () => void };
+  /** The native Settings menu asks the current page to open Settings, including the launcher. */
+  settings?: { accountView?: boolean; onOpen: (listener: () => void) => () => void };
   /** Recognize a web address and open it in the current project's built-in browser. */
   browser?: { address: (text: string) => string | null; open: (url: string) => Promise<string | null> };
+  /**
+   * What is kept of a page in the app's browser goes into the Library past Studio's own pages: there is more in it
+   * (`onChanged`), and the person asks to see these files of it (`onShow`), or to make a film like the video of a page
+   * (`onFollow`).
+   */
+  library?: { onChanged: (listener: () => void) => () => void; onShow: (listener: (paths: string[]) => void) => () => void; onFollow?: (listener: (address: string) => void) => () => void };
+  /** The person's own browsers they let in, whose extension keeps what they see there in the Library: `part` cuts one off. */
+  extension?: { list: () => Promise<{ id: string; name: string; since: number }[]>; part: (id: string) => Promise<void>; onChange: (listener: () => void) => () => void };
+  /**
+   * A page of the web looked at out of sight, as who is signed in there in the app's browser sees it: `look`, what it
+   * shows once it has drawn itself and was gone through to its foot (null: it could not be opened); `picture`, one of
+   * its pictures, which its site may give to its own visitors only; `watch`, its video played through once, unseen and
+   * unheard, and taken apart, for a film like it.
+   */
+  web?: {
+    look: (address: string, signal?: AbortSignal) => Promise<HostWebPage | null>; picture: (address: string, page: string) => Promise<Blob | null>;
+    watch?: (address: string, told: (now: HostWatching) => void, signal?: AbortSignal) => Promise<HostWatched | { failed: HostWatchWhy }>;
+  };
   /** the app's name, for the person */
   name?: string;
   /** A successful rename, here or in another page: the chat keeps its identity but uses the new name and folder. */
@@ -95,10 +291,11 @@ export interface StudioHost {
   workbenchChanged?: (state: HostWorkbench) => void;
   /**
    * The window has no title bar of its own: Studio's top bar is where the window is dragged, and `inset` pixels at its
-   * left (macOS) and `insetRight` at its right (Windows) are left free for the window's controls. `onChange` tells of a
-   * new left inset (a full-screen window has no controls to make room for).
+   * left (macOS) and `insetRight` at its right (Windows) are left free for the window's controls, in the page's px.
+   * `onChange` tells of a new left inset (a full-screen window has no controls to make room for), and of a new right one
+   * when it gives one (the page zoomed: its px smaller or larger on screen).
    */
-  titlebar?: { inset: number; insetRight?: number; onChange?: (listener: (inset: number) => void) => void };
+  titlebar?: { inset: number; insetRight?: number; onChange?: (listener: (inset: number, insetRight?: number) => void) => void };
   /**
    * The app has a chat: whatever the person points at becomes a reference in the message being written. Studio calls
    * this from "Reference in chat" on its menus (clips, layers, tracks, media), from ⌘L (what is selected; the range
@@ -115,10 +312,19 @@ export interface StudioHost {
   ask?: (request: { text: string; refs: Reference[] }) => void;
   /**
    * A picture of part of the window as it is on screen (`rect` in the page's pixels: the viewer's picture, as a cover
-   * starts from it), a JPEG as a data URL; null when it cannot be taken. Overlays marked `data-capture-hide` step aside
-   * meanwhile.
+   * starts from it), a JPEG as a data URL at the screen's pixels, a PNG with `lossless` (a picture kept as a cover's, drawn
+   * again pixel for pixel); null when it cannot be taken. Overlays marked `data-capture-hide` step aside
+   * meanwhile. The window takes whole pixels of its own: `taken` is told the part of the page the picture is of (`rect`,
+   * its edges moved to those; in the page's px), for a picture to be laid back where it was taken from.
    */
-  capture?: (rect: { x: number; y: number; width: number; height: number }) => Promise<string | null>;
+  capture?: (rect: { x: number; y: number; width: number; height: number }, how?: {
+    lossless?: boolean; taken?: (rect: { x: number; y: number; width: number; height: number }) => void;
+  }) => Promise<string | null>;
+  /**
+   * One of the app's windows has the focus: the page's window blurred for another part of the app (its Browser, another
+   * of its windows), not for another app (lib/focus-left.ts).
+   */
+  appFocused?: () => Promise<boolean>;
   /**
    * What Studio answers the app's chat about references, given once as Studio starts: `describe`, the reference each
    * link names (null: none), for the links an agent writes and the pills kept in a conversation; `frame`, where a
@@ -126,10 +332,29 @@ export interface StudioHost {
    * when it is not on screen.
    */
   serve?: (studio: StudioReferences) => void;
-  /** The desktop composer's model picker and the options to use for the next canvas writing request. */
+  /**
+   * The app's composer, where a film is begun with a sentence before there is a project (components/chat-home): its
+   * buttons and its menus are those of a project's conversation.
+   */
+  composer?: React.ComponentType<HostComposerProps>;
+  /**
+   * The app shows someone new round as it first opens (lib/first-time), with the agent its chat works with read and
+   * chosen there. Without this nothing of the kind is shown.
+   */
+  firstTime?: { agent: () => HostAgentId; pick: (id: HostAgentId) => void };
+  /**
+   * The desktop composer's model picker and the options to use for the next canvas writing request; and `menu`, the
+   * chat's agents and their models read for a menu Studio draws (Settings › Services › Translation): `read` for a
+   * choice kept (null: the chat's agent), `subscribe` to its changes, `load` once shown and as it opens (its agent).
+   */
   canvasWriting?: {
     Picker: React.ComponentType<{ triggerClassName?: string; isolated?: boolean; onSelection?: (model: HostWritingModel | null) => void; initial?: HostWritingModel | null }>;
     selection: () => HostWritingModel | null;
+    menu?: {
+      read: (chosen: HostWritingModel | null) => HostWritingMenu;
+      subscribe: (listener: () => void) => () => void;
+      load: (opening?: HostAgentId) => void;
+    };
   };
   /**
    * What is selected in the project shown and where the playhead is, each time either changes (the time a few times
@@ -179,7 +404,8 @@ export interface StudioHost {
    * The app's chat names a skill in the message being written: the library's skills call this for one tried there,
    * `newConversation` true (Try now: a new conversation with it named).
    */
-  useSkill?: (skill: { name: string; description: string; title?: string; newConversation?: boolean }) => void;
+  /** a skill named in the conversation's message (`newConversation`: a new one); `say`: words to say to it put after it, not sent */
+  useSkill?: (skill: { name: string; description: string; title?: string; newConversation?: boolean; say?: string }) => void;
   /** The person's own skills, where the app keeps them: one added, the app's own way (from a link, a folder, or made
       with the agent). */
   skills?: {
@@ -208,9 +434,12 @@ export interface StudioHost {
    */
   connectors?: {
     list: () => Promise<HostConnector[]>;
-    connect: (id: string) => Promise<{ ok: true } | { ok: false; error: string; cancelled?: boolean }>;
+    /** `values`: what one connected by its key was given (an older app takes none) */
+    connect: (id: string, values?: Record<string, string>) => Promise<HostConnectResult>;
     cancel: (id: string) => Promise<unknown>;
     disconnect: (id: string) => Promise<unknown>;
+    /** one of the person's own, by its MCP server's address (and a name, else its host's): its id, to sign in to (an older app has none) */
+    add?: (url: string, title?: string, key?: boolean) => Promise<{ id: string }>;
     onChange: (listener: (connectors: HostConnector[]) => void) => () => void;
   };
   agents?: {
@@ -230,7 +459,8 @@ export interface StudioHost {
     usage?: (id: HostAgentId, fresh?: boolean) => Promise<HostAgentUsage | null>;
     setShown: (id: HostAgentId, shown: boolean) => Promise<unknown>;
     saveOpenFilmModels?: (config: { order: string[]; hidden: string[] }) => Promise<{ ok: boolean; error?: string }>;
-    locate?: (id: HostAgentId, words?: { title?: string; button?: string; kind?: 'file' | 'folder' }) => Promise<{ ok: boolean; error?: string; path?: string; version?: string; code?: 'not-a-program' | 'did-not-start' | 'app' | 'not-cursor-agent' | string }>;
+    locate?: (id: HostAgentId, words?: { title?: string; button?: string; kind?: 'file' | 'folder' }) => Promise<{ ok: boolean; error?: string; path?: string; version?: string; code?: 'not-a-program' | 'did-not-start' | 'app' | 'not-cursor-agent' | 'not-doubao-cli' | string }>;
+    stopInstallCheck?: (id: HostAgentId) => Promise<unknown>;
     install?: (id: HostAgentId) => Promise<{ ok: boolean; error?: string }>;
     useAutomatic?: (id: HostAgentId) => Promise<unknown>;
     diagnose?: (id: HostAgentId) => Promise<HostAgentDiagnosis | null>;
@@ -250,6 +480,10 @@ export interface StudioHost {
      */
     saveOwnModel: (config: HostOwnModelConfig) => Promise<{ ok: true; id: string } | { ok: false; error: string; code?: string; url?: string; status?: number; reason?: string }>;
     removeOwnModel: (id: string) => Promise<unknown>;
+    /** The model services running on this computer (Ollama, LM Studio, vLLM, llama.cpp), each with its models. */
+    localServices?: () => Promise<Array<{ name: string; baseUrl: string; models: string[] }>>;
+    /** The models at an address on the person's own machines, `pictures: false` where the service says it reads none; null elsewhere. */
+    modelsAt?: (format: HostByokFormat, baseUrl: string) => Promise<Array<{ id: string; pictures?: false }> | null>;
     /**
      * The MCP servers the person added to an agent themselves (its maker's not among them), each let into the app or
      * not: hidden there until let in. `filtered` false: the agent cannot be told, and has them all.
@@ -262,12 +496,12 @@ export interface StudioHost {
     onChange: (listener: (agents: HostAgent[]) => void) => () => void;
   };
   /**
-   * Questions an agent's `openfilm get` asks the person before it spends (a video clip), and what it tells them (a
+   * Questions an agent's `openfilm media get` asks the person before it spends (a video clip), and what it tells them (a
    * provider with no balance left: "Manage" opens its page), for an app with a chat to show where the person talks to
    * the agent, above its composer, instead of Studio's own card: the agent's command waits for a question's answer. Studio calls `show` with every question waiting in the project shown (an
    * empty list when none is left), worded in the language shown; `answer` gives the person's answer.
    */
-  asks?: { show: (asks: HostAsk[], answer: (id: string, allow: boolean) => void) => void };
+  asks?: { show: (asks: HostAsk[], answer: (id: string, allow: boolean, feedback?: string) => void) => void };
   /**
    * The app's own updates, shown in Studio's top bar beside the projects button: a new version downloaded and ready,
    * and Restart to install it. `onChange` gives the state now and on every change (null: nothing to show), and returns
@@ -291,11 +525,26 @@ export interface StudioHost {
     set: (next: Partial<HostDeveloper>) => Promise<unknown>;
     onChange: (listener: (prefs: HostDeveloper) => void) => () => void;
   };
+  /** The desktop owns validation and persistence. Testing a proposed address leaves the current setting alone. */
+  repositoryProxy?: {
+    get(): Promise<RepositoryProxy>;
+    set(value: RepositoryProxy): Promise<RepositoryProxy | null>;
+    test(value: RepositoryProxy): Promise<'ok' | 'invalid' | 'failed'>;
+    onChange(listener: (value: RepositoryProxy) => void): () => void;
+  };
   /**
    * The app's notifications, for Settings → Advanced: the system's notification of a chat's turn done, stopped by an
    * error, or waiting for an answer, while the window is not in front (off until enabled).
    */
   notifications?: {
+    get: () => Promise<boolean>;
+    set: (on: boolean) => Promise<unknown>;
+    onChange: (listener: (on: boolean) => void) => () => void;
+  };
+  /** macOS: a notification when a live background export finishes. */
+  exportNotifications?: StudioHost['notifications'];
+  /** Windows: whether × puts the window in the notification area (on until turned off), for Settings › General. */
+  tray?: {
     get: () => Promise<boolean>;
     set: (on: boolean) => Promise<unknown>;
     onChange: (listener: (on: boolean) => void) => () => void;
@@ -311,15 +560,18 @@ export interface StudioHost {
    * asking for the projects window (a new tab from its menu).
    */
   tabs?: {
-    list: () => Promise<{ self: string | null; tabs: HostTab[] }>;
-    onChange: (listener: (tabs: HostTab[]) => void) => () => void;
+    list: () => Promise<{ self: string | null; tabs: HostTab[]; offSidebar: string[] }>;
+    onChange: (listener: (tabs: HostTab[], offSidebar: string[]) => void) => () => void;
     show: (id: string) => void;
     close: (id?: string) => void;
+    /** Close the project if open and hide it from the sidebar until reopened. It stays in Projects. */
+    removeFromSidebar: (projectId: string) => void;
     /** a project's tab: shown, opened when it is not */
     open: (projectId: string) => void;
+    openWithoutPreview?: (projectId: string) => void;
     move: (id: string, index: number) => void;
-    report: (state: { title?: string; exporting?: number | null; exportStage?: string | null; generating?: boolean; gone?: boolean }) => void;
-    /** projects this page deleted: their tabs close together, none of them to be opened again */
+    report: (state: { title?: string; exporting?: number | null; exportStage?: string | null; generating?: boolean; gone?: boolean; toProjects?: boolean }) => void;
+    /** projects this page deleted or took off the list: their tabs close together, none of them to be opened again */
     gone?: (projectIds: string[]) => Promise<unknown>;
     /** another tab's title, its project renamed from this page's tabs (its page may be gone, and cannot say it) */
     retitle?: (id: string, title: string) => Promise<unknown>;
@@ -327,22 +579,50 @@ export interface StudioHost {
     onPick: (listener: () => void) => () => void;
     /** another page shown in front of this one (a tab it opened, ready): what it showed meanwhile can go */
     onCovered?: (listener: () => void) => () => void;
+    /** projects deleted or taken off the list, in any page (or their folders gone): this page's lists leave them out at once */
+    onGone?: (listener: (projectIds: string[]) => void) => () => void;
+  };
+
+  /**
+   * The app shows a project's workbench alone in a window of its own, beside its main window or on another screen
+   * (an editor taken out of its tabs, to cut with the chat on one side and the editor on the other). `self`: this
+   * page's own (it is such a window: that workbench alone, no chat; null: the main window's page). `list`: those open
+   * now, whose workbenches have no tab in the main window meanwhile; `subscribe` to their changes. `can`: whether a
+   * workbench can go into one. `open` one (`at`: where its tab was dropped, in the screen's px), `show` it in front.
+   * From such a window: `dock` puts it back (its tab in front in the main window), `raise` brings it up, `setTitle`
+   * names the window, `toMain` has the main window open a link another workbench shows.
+   */
+  windows?: {
+    self: { projectId: string; workbench: string } | null;
+    list: () => readonly HostWorkbenchWindow[];
+    subscribe: (listener: () => void) => () => void;
+    open: (request: { projectId: string; page: string; workbench: string; at?: { x: number; y: number } | null }) => void;
+    show: (projectId: string, workbench: string) => void;
+    dock: () => void;
+    raise: () => void;
+    setTitle: (title: string) => void;
+    toMain: (command: { type: 'open'; link: string }) => void;
   };
 
   /**
    * The app picks folders, and knows where a dropped one is: the Projects list gets "Open…", which asks the app for a
    * folder to open as a project (`pick`: null when the person cancelled), and opens a folder dropped on it (`pathOf`:
    * its full path, '' when the app cannot tell). The export's "Save to" asks with its own words and the folder it
-   * starts in (`title`, `button`, `at`).
+   * starts in (`title`, `button`, `at`). `pickFiles`: files picked for Import (none when cancelled), in the app's own
+   * dialog, which opens at once where Studio's (a script bringing Finder forward) takes a second or more.
    */
   folders?: {
     pick: (options?: { title?: string; button?: string; at?: string }) => Promise<string | null>;
+    pickFiles?: (options?: { title?: string; button?: string }) => Promise<string[]>;
     pathOf: (file: File) => string;
   };
 }
 
 /** A question about spending, worded for the person (see `asks`). */
-export interface HostAsk { id: string; title: string; body: string | null; allowLabel: string; denyLabel: string }
+export interface HostAsk {
+  id: string; title: string; body: string | null; allowLabel: string; denyLabel: string;
+  feedback?: { label: string; placeholder: string; submitLabel: string };
+}
 
 /**
  * Where the app's update is: `off` (this build never updates) · idle · checking · current · available · downloading
@@ -358,13 +638,19 @@ export interface HostUpdateState {
   progress: number;
   checkedAt: number | null;
   error: string | null;
+  manual?: boolean;
 }
 
-/** An update of the app, ready to install or installing; `waiting`: why the last Restart did not go ahead. */
-export type HostUpdate = { status: 'ready' | 'installing'; version: string; waiting?: 'agent-busy' | 'exporting' | 'install-failed' | null };
+/** An update of the app, available for manual download, ready to install, or installing; `waiting`: why the last Restart did not go ahead. */
+export type HostUpdate = {
+  status: 'available' | 'ready' | 'installing';
+  version: string;
+  manual?: boolean;
+  waiting?: 'agent-busy' | 'exporting' | 'install-failed' | null;
+};
 
 export type HostAgentId = 'openfilm' | 'codex' | 'claude' | 'antigravity' | 'copilot' | 'cursor' | 'opencode' | 'codebuddy' | 'qwen' | 'kimi' | 'minimax' | 'deepseek'
-  | 'qoder' | 'grok' | 'kiro' | 'mimo' | 'devin' | 'muse' | 'hermes' | 'byok';
+  | 'qoder' | 'grok' | 'kiro' | 'mimo' | 'devin' | 'muse' | 'hermes' | 'doubao' | 'byok';
 /**
  * What was searched for an agent (`agents.diagnose`): the report to copy, the program's name, where it was found, and
  * when it was not, why: chosen-missing (the program chosen is gone) · wsl (only inside WSL, which the app cannot use) ·
@@ -373,7 +659,7 @@ export type HostAgentId = 'openfilm' | 'codex' | 'claude' | 'antigravity' | 'cop
 export interface HostAgentDiagnosis { found: string | null; program?: string; hint: 'chosen-missing' | 'wsl' | 'unusable' | 'none' | null; text: string }
 
 export interface HostAgentUpdate {
-  status: 'unchecked' | 'checking' | 'current' | 'available' | 'unknown' | 'managed' | 'queued' | 'updating' | 'error';
+  status: 'unchecked' | 'checking' | 'current' | 'available' | 'unknown' | 'unconfirmed' | 'managed' | 'queued' | 'updating' | 'error';
   version?: string | null;
   latestVersion?: string | null;
   checkedAt?: number;
@@ -402,6 +688,7 @@ export interface HostAgent {
   app?: string | null;
   installer?: string | null;
   /** Its installer is running in a terminal window: it is looked for again until it is there. */
+  installIssue?: 'timeout' | 'failed' | 'closed' | 'notFound';
   installing?: boolean;
   /** The program used (the person's own agents), and the one the person chose for it, if they did. */
   path?: string | null;
@@ -492,16 +779,19 @@ export interface StudioRefImage { src?: string; viewer?: boolean; crop?: StageBo
  * a plugin's things are references its plugin makes, the film's by the film library):
  *
  *   · file     a file of the project (the media pane): its path, kind, and length / size when known; when a service
- *              made it (studio/server/media-made.mjs), how (`made`: the words it was asked with, who made it, the model)
+ *              made it (studio/server/media-made.mjs), how (`made`: the words it was asked with, who made it, the model);
+ *              a stretch of it (`start`–`end`, its seconds), when only that is meant (the part marked in Cut's source viewer)
+ *   · folder   a folder in the project, including a linked folder, named by its project path
  *   · example  an example (the Community's), or a part of it (`start`–`end`, a `segment` it names): where it comes
  *              from (`url`), and its folder on this computer to read how it is made (`folder`: fetched by the app when
  *              the message is sent, if not yet); `files`, the files of it a plugin keeps beside the rest (its board…)
  *   · voice    a voice of the library (the assets drawer's Voices) to speak a voice-over in: its service (`provider`,
- *              named `service`), its `id` there, and how the agent speaks in it now (`via`: the provider `openfilm get tts`
+ *              named `service`), its `id` there, and how the agent speaks in it now (`via`: the provider `openfilm media get tts`
  *              runs, `models`: those it may name; none: not connected yet)
  */
 export type StudioRef = (
-  | { kind: 'file'; path: string; fileKind: string; duration?: number; w?: number; h?: number; made?: { prompt?: string; by?: string; model?: string } }
+  | { kind: 'folder'; path: string }
+  | { kind: 'file'; path: string; fileKind: string; duration?: number; w?: number; h?: number; made?: { prompt?: string; by?: string; model?: string }; start?: number; end?: number }
   | { kind: 'example'; id: string; title: string; url: string; folder?: string; start?: number; end?: number; segment?: string; description?: string; files?: Array<{ path: string; plugin: string }> }
   | { kind: 'voice'; provider: string; service: string; id: string; name: string; via: string | null; models: string[]; language?: string | null; description?: string | null }
 ) & { image?: StudioRefImage };
@@ -524,6 +814,7 @@ export type StudioCommand =
   | { type: 'show-workbench'; projectId: string; workbench: string }
   | { type: 'set-editor-hidden'; projectId: string; hidden: boolean }
   | { type: 'show-file'; path: string }
+  | { type: 'show-folder'; path: string }
   /* a link to a thing of the project (lib/links): the workbench that shows its file shown, and showing it */
   | { type: 'open'; link: string }
   | { type: 'show-reference'; reference: Reference }
@@ -551,7 +842,9 @@ export interface HostWorkbench {
  */
 export type CommunityItem = { kind: 'skill'; name: string } | { kind: 'example'; id: string } | { kind: 'discover' } | { kind: 'plugins' } | { kind: 'examples' }
   /* the Community's plugins or skills: what the person has of them, then what there is to add */
-  | { kind: 'community'; tab: 'plugins' | 'skills' };
+  | { kind: 'community'; tab: 'plugins' | 'skills' }
+  /* the person's own skills (lib/plugins-window openYourSkills): the Library's 插件和技能 › 技能, not the Community */
+  | { kind: 'your-skills' };
 
 /**
  * Embedded in a page: the app shows Studio in an iframe, cross-origin, so it cannot set `window.openfilmHost`
@@ -580,14 +873,15 @@ export function applyStudioHost(root: HTMLElement = document.documentElement) {
   studioHost = hostOfPage();
   const titlebar = studioHost?.titlebar;
   if (!titlebar) return;
-  const set = (inset: unknown) => {
+  /* in the page's px: the page zoomed out, the controls take more of them (the app tells each change) */
+  const set = (inset: unknown, insetRight?: unknown) => {
+    if (typeof insetRight === 'number' && Number.isFinite(insetRight) && insetRight > 0) root.style.setProperty('--titlebar-right-x', `${Math.min(insetRight, 300)}px`);
     if (typeof inset !== 'number' || !Number.isFinite(inset) || inset < 0) return;
     root.style.setProperty('--titlebar-logo-x', `${Math.min(inset, 200)}px`);
     root.dataset.hostTitlebarInset = inset === 0 ? 'none' : 'controls';
   };
   root.dataset.hostTitlebar = '';
-  if (typeof titlebar.insetRight === 'number' && titlebar.insetRight > 0) root.style.setProperty('--titlebar-right-x', `${Math.min(titlebar.insetRight, 240)}px`);
-  set(titlebar.inset);
+  set(titlebar.inset, titlebar.insetRight);
   titlebar.onChange?.(set);
 }
 
@@ -619,14 +913,29 @@ export type HostPanel = {
  */
 export const HOME_CHAT = 'openfilm:home-chat';
 
-/**
- * The panel's width as --host-panel-width on the page, set the moment the app tells it: what sits beside the panel
- * reads it from there, so while the panel's seam is dragged the two move in the same frame, before Studio renders.
- */
 export const workspaceOrigin = () => ({ left: 0, top: DESKTOP_TITLEBAR_HEIGHT });
-export const HOST_PANEL_WIDTH = 'var(--host-panel-width, 0px)';
+
+/**
+ * The panel's width as --host-panel-width, set the moment the app tells it: what sits beside the panel reads it, so
+ * while the panel's seam is dragged the two move in the same frame, before Studio renders. It is set on the elements
+ * that read it (`data-host-panel`) and on nothing else, and is not inherited: set on the page's root, as it was, each
+ * step of a drag had the style of every element of the page worked out again (all of them inherit a custom property),
+ * a frame's whole time with the library's tiles in the page (2026-12-11, a library of many pages). An element drawn
+ * since the last change reads the width React drew it with (hostPanelWidth's fallback) until the next.
+ */
+export const HOST_PANEL = 'data-host-panel';
+let panelPx = 0;
+/** The panel's width for a style, of an element that carries `data-host-panel`. */
+export const hostPanelWidth = () => `var(--host-panel-width, ${panelPx}px)`;
+try {
+  /* no initial value (any syntax), so an element it is not set on takes the fallback */
+  if (typeof CSS !== 'undefined' && 'registerProperty' in CSS) CSS.registerProperty({ name: '--host-panel-width', syntax: '*', inherits: false });
+} catch { /* registered already (the module loaded again) */ }
 function keepPanelWidth({ open, width }: { open: boolean; width: number }) {
-  document.documentElement.style.setProperty('--host-panel-width', `${open ? width : 0}px`);
+  const px = open ? width : 0;
+  if (px === panelPx) return;
+  panelPx = px;
+  for (const el of document.querySelectorAll<HTMLElement>(`[${HOST_PANEL}]`)) el.style.setProperty('--host-panel-width', `${px}px`);
 }
 
 export function useHostPanel(): HostPanel | null {

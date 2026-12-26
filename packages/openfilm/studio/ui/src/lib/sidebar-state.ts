@@ -7,6 +7,8 @@
  * not the page's.
  */
 import * as React from 'react';
+import type { HostConversationList } from './host.ts';
+import { frameQueue } from './frame-queue.ts';
 import { PROJECT_SIDEBAR_WIDTH } from './hover-open.ts';
 
 const OPEN_KEY = 'openfilm.sidebar.open';
@@ -45,7 +47,8 @@ export function parseWidth(raw: string | null): number | null {
   return Number.isFinite(width) ? clampSidebarWidth(width) : null;
 }
 
-function kept<T>(key: string, parse: (raw: string | null) => T, write: (value: T) => string) {
+/** A value kept in browser storage under `key`: every tab of the app reads the same, and hears the others change it. */
+export function kept<T>(key: string, parse: (raw: string | null) => T, write: (value: T) => string) {
   const read = (): T => {
     try { return parse(localStorage.getItem(key)); } catch { return parse(null); }
   };
@@ -70,9 +73,12 @@ function kept<T>(key: string, parse: (raw: string | null) => T, write: (value: T
 
 const openStore = kept(OPEN_KEY, parseOpen, (list) => JSON.stringify(list));
 const widthStore = kept(WIDTH_KEY, parseWidth, (width) => String(width));
-const collapsedSectionsStore = kept(COLLAPSED_SECTIONS_KEY,
-  (raw) => (raw ?? '').split(',').filter((name): name is SidebarSection => name === 'pinned' || name === 'projects'),
-  (list) => list.join(','));
+const collapsedSectionsStore = kept(COLLAPSED_SECTIONS_KEY, (raw): SidebarSection[] => {
+  const names = new Set((raw ?? '').split(','));
+  /* Preserve a folded project list from builds that called it "Recent". */
+  if (names.has('recent')) names.add('projects');
+  return (['pinned', 'projects'] as const).filter(name => names.has(name));
+}, list => list.join(','));
 
 export function useCollapsedSidebarSections(): [readonly SidebarSection[], (section: SidebarSection, collapsed: boolean) => void] {
   const collapsed = React.useSyncExternalStore(collapsedSectionsStore.subscribe, collapsedSectionsStore.get);
@@ -84,10 +90,127 @@ export function useCollapsedSidebarSections(): [readonly SidebarSection[], (sect
   return [collapsed, set];
 }
 
+/** A project resumes its conversation. An open tab may hold an unsent draft absent from the list.
+ * The host puts pinned conversations first, so use the date when the last conversation is gone. */
+export function recentSession({ current, sessions }: HostConversationList, open: boolean): string | null {
+  const last = sessions.find(session => session.id === current);
+  if (current && (last ? !last.archived : open)) return current;
+  let latest: (typeof sessions)[number] | undefined;
+  for (const session of sessions) {
+    if (!session.archived && (!latest || (session.updatedAt ?? '') > (latest.updatedAt ?? ''))) latest = session;
+  }
+  return latest?.id ?? null;
+}
+
+/**
+ * The order the person dragged the tree into: the projects, the pinned conversations (`project\nconversation`), and each
+ * project's own conversations. What was never dragged keeps the order it comes in.
+ */
+export type SidebarOrder = { projects?: readonly string[]; pinned?: readonly string[]; chats?: Readonly<Record<string, readonly string[]>> };
+const ORDER_KEY = 'openfilm.sidebar.order';
+const ids = (value: unknown): string[] | undefined =>
+  Array.isArray(value) ? value.filter((id): id is string => typeof id === 'string') : undefined;
+
+/** The order as storage holds it (anything else: none). */
+export function parseOrder(raw: string | null): SidebarOrder {
+  try {
+    const kept: unknown = raw ? JSON.parse(raw) : null;
+    if (!kept || typeof kept !== 'object' || Array.isArray(kept)) return {};
+    const { projects, pinned, chats } = kept as Record<string, unknown>;
+    const order: { projects?: string[]; pinned?: string[]; chats?: Record<string, string[]> } = {};
+    if (ids(projects)) order.projects = ids(projects);
+    if (ids(pinned)) order.pinned = ids(pinned);
+    if (chats && typeof chats === 'object' && !Array.isArray(chats)) {
+      order.chats = {};
+      for (const [project, list] of Object.entries(chats)) { const listed = ids(list); if (listed) order.chats[project] = listed; }
+    }
+    return order;
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * `items` in the order dragged: those never placed first, as they come (a new project, a new conversation: on top), then
+ * the placed ones in their order.
+ */
+export function inOrder<T>(items: readonly T[], key: (item: T) => string, order: readonly string[] | undefined): T[] {
+  if (!order?.length) return [...items];
+  const at = new Map(order.map((id, index) => [id, index]));
+  const placed = items.filter(item => at.has(key(item))).sort((a, b) => at.get(key(a))! - at.get(key(b))!);
+  return [...items.filter(item => !at.has(key(item))), ...placed];
+}
+
+/** Both modes share a fixed project list. New projects go above the saved order. Even when two
+ * creation times tie or are missing, the API's last-opened order cannot move a row. */
+export function sidebarProjects<T extends { id: string; createdAt?: number }>(rows: readonly T[], order?: readonly string[]): T[] {
+  const newest = [...rows].sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0) || a.id.localeCompare(b.id));
+  return inOrder(newest, row => row.id, order);
+}
+
+/**
+ * `list` with `id` put before or after `target` (null, or one not in it: at the top); `id` need not be in it yet. Dropped
+ * on itself, nothing moves.
+ */
+export function moveInList(list: readonly string[], id: string, target: string | null, edge: 'before' | 'after'): string[] {
+  if (target === id && list.includes(id)) return [...list];
+  const rest = list.filter(item => item !== id);
+  const at = target === null ? -1 : rest.indexOf(target);
+  if (at < 0) return [id, ...rest];
+  rest.splice(edge === 'after' ? at + 1 : at, 0, id);
+  return rest;
+}
+
+const orderStore = kept(ORDER_KEY, parseOrder, (order) => JSON.stringify(order));
+const noOrder: SidebarOrder = {};
+/** The order dragged, and a change to it (the parts given replace theirs; a project's conversations, that project's). */
+export function useSidebarOrder(): [SidebarOrder, (change: SidebarOrder) => void] {
+  const order = React.useSyncExternalStore(orderStore.subscribe, orderStore.get, () => noOrder);
+  const set = React.useCallback((change: SidebarOrder) => {
+    const now = orderStore.get();
+    orderStore.set({ ...now, ...change, ...(change.chats ? { chats: { ...now.chats, ...change.chats } } : {}) });
+  }, []);
+  return [order, set];
+}
+
 /** The width the sidebar's edge was dragged to; null while it never was. */
 export const useSidebarWidth = (): number | null => React.useSyncExternalStore(widthStore.subscribe, widthStore.get, () => null);
 /** `keep` false while the edge is being dragged (every tab told once, at its release). */
 export const setSidebarWidth = (width: number, keep = true): void => widthStore.set(clampSidebarWidth(width), keep);
+
+/**
+ * A list of the sidebar scrolled as the other tabs' pages have it (each draws its own sidebar, so going to another
+ * project never moves the list under the pointer): told by the page in front, taken up by the others. `apart`: this
+ * page's alone for now (searched: a short list of what was found must not change where the other tabs are scrolled).
+ */
+export function useSharedScroll(list: React.RefObject<HTMLElement | null>, key: string, apart = false): void {
+  React.useLayoutEffect(() => {
+    const el = list.current;
+    if (!el || apart) return undefined;
+    const take = () => {
+      try {
+        const at = Number(localStorage.getItem(key));
+        if (Number.isFinite(at) && Math.abs(el.scrollTop - at) >= 1) el.scrollTop = at;
+      } catch { /* this page's own, then */ }
+    };
+    take();
+    const tell = () => {
+      if (document.visibilityState !== 'visible') return;
+      frameQueue.put(tell, 'paint', () => { try { localStorage.setItem(key, String(Math.round(el.scrollTop))); } catch { /* this page's own */ } });
+    };
+    const told = (event: StorageEvent) => { if (event.key === key) take(); };
+    const shown = () => { if (document.visibilityState === 'visible') take(); };
+    el.addEventListener('scroll', tell, { passive: true });
+    window.addEventListener('storage', told);
+    document.addEventListener('visibilitychange', shown);
+    return () => {
+      frameQueue.cancel(tell);
+      el.removeEventListener('scroll', tell);
+      window.removeEventListener('storage', told);
+      document.removeEventListener('visibilitychange', shown);
+    };
+  }, [list, key, apart]);
+}
 
 /**
  * The projects open in the tree, and how to open or fold one. `current` (the page's project) is opened when the page

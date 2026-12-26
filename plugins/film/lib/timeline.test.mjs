@@ -5,6 +5,7 @@ import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { crc32 } from 'node:zlib';
 import { FilmPage, FrameError, launch, serve, VideoNotShown } from './host.mjs';
 import { open } from './shared.mjs';
 import { filmHead, filmHtml } from './film-doc.mjs';
@@ -85,6 +86,81 @@ test('a film in a film: its picture is a page\'s, and its sound is heard where t
     assert.equal(await s.film.page.evaluate(() => document.querySelector('#intro').style.visibility), 'visible');
   } finally {
     await s.close();
+  }
+});
+
+test('a film in a film at a speed: its sounds that much faster, placed, faded and leveled in this film\'s seconds', { timeout: 60_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'of-nested-speed-'));
+  writeFileSync(join(dir, 'title.html'), page('title', 4));
+  writeFileSync(join(dir, 'hum.wav'), silence(4));
+  mkdirSync(join(dir, 'parts', 'intro'), { recursive: true });
+  writeFileSync(join(dir, 'parts', 'intro', 'film.html'), filmHtml({ stage: { w: 320, h: 180 }, tracks: [
+    { clips: [{ id: 'title', src: '../../title.html' }] },
+    { clips: [{ id: 'hum', src: '../../hum.wav', at: 1, time: [0, 3], volume: 0.5, overrides: [{ fade: [0.5, 0.5], volume: [[1, 1], [2, 0.5]] }] }] },
+  ] }));
+  /* all 4 s of it in 2 here, from 2 on this film */
+  writeFileSync(join(dir, 'film.html'), filmHtml({ stage: { w: 320, h: 180 }, tracks: [
+    { clips: [{ id: 'intro', src: 'parts/intro/film.html', at: 2, speed: 2 }] },
+  ] }));
+  const s = await open(dir);
+  try {
+    assert.equal(s.film.meta.duration, 4);
+    const sounds = await s.film.page.evaluate(() => window.__filmSounds());
+    assert.deepEqual(sounds.map(({ clip, at, from, to, speed, fade, levels }) => ({ clip, at, from, to, speed, fade, levels })), [
+      /* its 1 to 4 there: 2.5 to 4 here, the file's 0 to 3 twice as fast, its fades and volume line half as long */
+      { clip: 'intro/hum', at: 2.5, from: 0, to: 3, speed: 2, fade: [0.25, 0.25], levels: [[0.5, 1], [1, 0.5]] },
+    ]);
+  } finally {
+    await s.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a film in a film from where one of its sounds ends has none of that sound: rounding leaves no piece of it', { timeout: 60_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'of-nested-edge-'));
+  writeFileSync(join(dir, 'title.html'), page('title', 4));
+  writeFileSync(join(dir, 'hum.wav'), silence(4));
+  mkdirSync(join(dir, 'parts', 'intro'), { recursive: true });
+  /* its first sound ends at 0.1 + 0.2 of it, which is 0.30000000000000004; its second starts at 0.3 */
+  writeFileSync(join(dir, 'parts', 'intro', 'film.html'), filmHtml({ stage: { w: 320, h: 180 }, tracks: [
+    { clips: [{ id: 'title', src: '../../title.html' }] },
+    { clips: [{ id: 'first', src: '../../hum.wav', at: 0.1, time: [0, 0.2] }] },
+    { clips: [{ id: 'second', src: '../../hum.wav', at: 0.3, time: [0, 1] }] },
+  ] }));
+  /* the clip plays it from 0.3 */
+  writeFileSync(join(dir, 'film.html'), filmHtml({ stage: { w: 320, h: 180 }, tracks: [
+    { clips: [{ id: 'intro', src: 'parts/intro/film.html', time: [0.3, 2.3] }] },
+  ] }));
+  const s = await open(dir);
+  try {
+    const sounds = await s.film.page.evaluate(() => window.__filmSounds());
+    assert.deepEqual(sounds.map(({ clip, at, from, to }) => ({ clip, at, from, to })), [{ clip: 'intro/second', at: 0, from: 0, to: 1 }]);
+  } finally {
+    await s.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a page at a speed is asked for its seconds that much faster, from its in point', { timeout: 60_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'of-page-speed-'));
+  writeFileSync(join(dir, 'title.html'), page('title', 4));
+  writeFileSync(join(dir, 'film.html'), filmHtml({
+    stage: { w: 320, h: 180 },
+    tracks: [{ clips: [{ id: 't', src: 'title.html', time: [0.5, 4], at: 1, speed: 2, overrides: [{ at: 'p', style: { animation: 't--e1--translate 2s linear both' } }] }] }],
+    keyframes: { 't--e1--translate': '0% { translate: 0px 0px } 100% { translate: 100px 0px }' },
+  }));
+  const s = await open(dir);
+  const moved = () => s.film.page.evaluate(() => getComputedStyle(document.querySelector('#t').contentDocument.querySelector('p')).translate);
+  try {
+    assert.equal(s.film.meta.duration, 2.75, '3.5 s of it in 1.75');
+    /* 1.25 s into the film is 0.5 + 0.25 × 2 = 1 s into the page: half way */
+    await s.film.seek(1.25);
+    assert.equal(await moved(), '50px');
+    await s.film.seek(1.5);
+    assert.equal(await moved(), '75px');
+  } finally {
+    await s.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -212,7 +288,7 @@ test('the film\'s sounds are its sound clips: what a page lists in window.film.a
   ] }));
   const s = await open(dir);
   try {
-    assert.deepEqual(s.film.meta.sounds, [{ clip: 'hum', src: '/hum.wav', at: 0.5, from: 0.25, to: 1.5, volume: 0.5, speed: 1 }]);
+    assert.deepEqual(s.film.meta.sounds, [{ clip: 'hum', src: '/hum.wav', audioOnly: true, at: 0.5, from: 0.25, to: 1.5, volume: 0.5, speed: 1 }]);
   } finally {
     await s.close();
   }
@@ -401,9 +477,10 @@ test('an editor\'s preview asks for a video clip\'s file with the part the clip 
   writeFileSync(join(dir, 'film.html'), filmHtml(value));
   /** @type {(string | null)[]} the part each request for the video's picture said */
   const asked = [];
-  const site = await serve(dir, { swap: (file, query) => {
+  // Count real picture requests. Mac also consults swap for a copy's packet clock.
+  const site = await serve(dir, { prepare: (file, query) => {
     if (file.endsWith('clip.mp4') && !query?.has('sound')) asked.push(query?.get('of-time') ?? null);
-    return null;
+    return undefined;
   } });
   const browser = await launch();
   try {
@@ -438,6 +515,37 @@ test('an editor\'s preview asks for a video clip\'s file with the part the clip 
   }
 });
 
+test('video export can skip timed audio in a nested film without relaxing picture or duration checks', { timeout: 60_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'of-nested-audio-'));
+  const stage = { w: 320, h: 180 };
+  const part = join(dir, 'parts', 'intro');
+  mkdirSync(part, { recursive: true });
+  writeFileSync(join(dir, 'film.html'), filmHtml({ stage, tracks: [
+    { clips: [{ id: 'intro', src: 'parts/intro/film.html' }] },
+  ] }));
+  const writePart = (src, time) => writeFileSync(join(part, 'film.html'), filmHtml({ stage, tracks: [
+    { clips: [{ id: 'clip', src, time }] },
+  ] }));
+  const browser = await launch();
+  const opts = { browser, skipMissingAudio: true };
+  try {
+    writePart('gone.mp3', [4, 7]);
+    await assert.rejects(open(dir, { browser }), /gone\.mp3: there is no such file/);
+    const session = await open(dir, opts);
+    try {
+      assert.equal(session.film.meta.duration, 3);
+      assert.deepEqual(await session.film.page.evaluate(() => window.__filmSounds()), []);
+    } finally { await session.close(); }
+    writePart('gone.mp3');
+    await assert.rejects(open(dir, opts), /gone\.mp3: there is no such file/);
+    writePart('gone.html', [4, 7]);
+    await assert.rejects(open(dir, opts), /gone\.html: there is no such file/);
+  } finally {
+    await browser.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('a missing file stops a film, said by its name; an editor\'s preview (film-missing=skip) plays on past it', { timeout: 60_000 }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'of-missing-'));
   writeFileSync(join(dir, 'here.html'), page('here', 2));
@@ -466,6 +574,95 @@ test('a missing file stops a film, said by its name; an editor\'s preview (film-
   } finally {
     await browser.close();
     await site.close();
+  }
+});
+
+test('an offline compound track with no out point does not hide the other tracks in the editor', { timeout: 30_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'of-compound-offline-'));
+  const stage = { w: 320, h: 180 };
+  mkdirSync(join(dir, 'part'));
+  writeFileSync(join(dir, 'part', 'card.html'), page('Here', 3));
+  writeFileSync(join(dir, 'part', 'film.html'), filmHtml({ stage, tracks: [
+    { clips: [{ id: 'music', src: 'gone.mp3', time: [1] }] },
+    { clips: [{ id: 'video', src: 'gone.mp4' }] },
+    { clips: [{ id: 'picture', src: 'card.html' }] },
+  ] }));
+  writeFileSync(join(dir, 'film.html'), filmHtml({ stage, tracks: [{ clips: [{ id: 'part', src: 'part/film.html', time: [0, 3] }] }] }));
+  const site = await serve(dir);
+  const browser = await launch();
+  try {
+    await assert.rejects(open(dir, { browser }), /gone.mp3/);
+    const preview = await browser.newPage();
+    await preview.goto(`${site.url}/film.html?film-missing=skip`);
+    await preview.waitForFunction(() => Boolean(window.film));
+    assert.deepEqual(await preview.evaluate(async () => {
+      await window.film.ready;
+      await window.film.frame(1);
+      const part = document.getElementById('part').contentWindow;
+      const card = part.document.getElementById('picture');
+      return [card.style.visibility, new URL(card.src).search, window.__filmSounds(), part.__filmSpans()[1].native];
+    }), ['visible', '', [], null]);
+  } finally {
+    await browser.close(); await site.close(); rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('an invalid media trim is local to the editor clip and the warning clears after a live repair', { timeout: 30_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'of-repair-trim-'));
+  writeFileSync(join(dir, 'voice.wav'), silence(1));
+  writeFileSync(join(dir, 'here.html'), page('Here', 3));
+  const value = { stage: { w: 320, h: 180 }, tracks: [
+    { clips: [{ id: 'voice', src: 'voice.wav', time: [2, 3] }] },
+    { clips: [{ id: 'here', src: 'here.html' }] },
+  ] };
+  writeFileSync(join(dir, 'film.html'), filmHtml(value));
+  const site = await serve(dir);
+  const browser = await launch();
+  try {
+    await assert.rejects(open(dir, { browser }), /voice.*starts past/);
+    const preview = await browser.newPage();
+    await preview.goto(`${site.url}/film.html?film-missing=skip`);
+    await preview.waitForFunction(() => Boolean(window.film));
+    await preview.evaluate(async () => { await window.film.ready; await window.film.frame(0.5); });
+    const state = () => preview.evaluate(() => [document.getElementById('here').style.visibility,
+      !!window.__filmSpans()[0].trimOutside, window.__filmSounds().length]);
+    assert.deepEqual(await state(), ['visible', true, 0]);
+    value.tracks[0].clips[0].time = [0, 1.012];
+    assert.ok(await preview.evaluate(value => window.__filmEditor.update(value), value));
+    assert.deepEqual(await state(), ['visible', false, 1]);
+  } finally {
+    await browser.close(); await site.close(); rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a missing page script fails a strict load by name, but only affected clips are skipped in preview, with or without out points', { timeout: 30_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'of-missing-script-'));
+  writeFileSync(join(dir, 'bad.html'), '<!doctype html><script src="lib/not-here.js"></script><script>window.film = makeFilm()</script>');
+  writeFileSync(join(dir, 'here.html'), page('here', 2).replace('<script>', '<script src="optional.js"></script><script>'));
+  writeFileSync(join(dir, 'film.html'), filmHtml({ stage: { w: 320, h: 180 }, tracks: [{ clips: [
+    { src: 'bad.html', id: 'bad', time: [0, 2] },
+    { src: 'here.html', id: 'here', at: 2 },
+  ] }, { clips: [{ src: 'bad.html', id: 'unknown' }] }] }));
+  const site = await serve(dir);
+  const browser = await launch();
+  try {
+    const strict = await browser.newPage();
+    await strict.goto(`${site.url}/film.html`);
+    await strict.waitForFunction(() => Boolean(window.film));
+    assert.match(await strict.evaluate(() => window.film.ready.then(() => '', (e) => e.message)), /bad\.html: missing script lib\/not-here\.js/);
+    const preview = await browser.newPage();
+    await preview.goto(`${site.url}/film.html?film-missing=skip`);
+    await preview.waitForFunction(() => Boolean(window.film));
+    await preview.evaluate(() => window.film.ready);
+    await preview.evaluate(() => window.film.frame(1));
+    assert.deepEqual(await preview.evaluate(() => window.__filmSpans().map((c) => [c.id, c.at, c.end, c.missingScript ?? null])),
+      [['bad', 0, 2, 'lib/not-here.js'], ['here', 2, 4, null], ['unknown', 0, 5, 'lib/not-here.js']]);
+    await preview.evaluate(() => window.film.frame(3));
+    assert.equal(await preview.locator('#here').evaluate((el) => el.style.visibility), 'visible');
+  } finally {
+    await browser.close();
+    await site.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -507,7 +704,7 @@ test('an editor\'s preview is up without opening a page whose time is its length
     await preview.goto(`${site.url}/film.html?film-missing=skip`);
     await preview.waitForFunction(() => Boolean(window.film));
     await preview.evaluate(() => {
-      window.learned = 0; window.__filmEditor.learned = () => { window.learned += 1; };
+      window.learned = []; window.__filmEditor.learned = (span) => window.learned.push(span);
       window.appeared = 0; window.__filmEditor.appeared = () => { window.appeared += 1; };
       return window.film.ready;
     });
@@ -520,7 +717,7 @@ test('an editor\'s preview is up without opening a page whose time is its length
     assert.deepEqual(await opened(preview), [true, true]);
     assert.deepEqual(await preview.evaluate(() => window.__filmSpans().map((c) => [c.id, c.at, c.end, c.native, c.w, c.h, Boolean(c.reflows)])),
       [['a', 0, 2, 2, 320, 180, false], ['b', 2, 5, 3, 320, 180, false]], 'opened: its own length and size');
-    assert.equal(await preview.evaluate(() => window.learned), 1, 'the editor told once');
+    assert.deepEqual(await preview.evaluate(() => window.learned), await preview.evaluate(() => [window.__filmSpans()[1]]), 'the editor told once, only of the opened page');
     assert.equal(await preview.evaluate(() => document.querySelectorAll('iframe')[1].style.visibility), 'visible');
     /* shown once drawn, and the editor told then too (its Layers panel lists the page only from now on) */
     assert.equal(await preview.evaluate(() => window.appeared), 1, 'the editor told of the page shown');
@@ -529,6 +726,105 @@ test('an editor\'s preview is up without opening a page whose time is its length
   } finally {
     await browser.close();
     await site.close();
+  }
+});
+
+test('a long preview creates frames only near the playhead and keeps the placement and edits of closed pages', { timeout: 60_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'of-long-preview-'));
+  writeFileSync(join(dir, 'card.html'), `<!doctype html><body style="margin:0"><b>card</b><p></p>
+<script>window.film={duration:1,frame(t){document.querySelector('p').textContent=t.toFixed(2)}}</script></body>`);
+  const clips = Array.from({ length: 72 }, (_, i) => ({ id: `p${i}`, src: 'card.html', at: i, time: [0, 1] }));
+  const value = { stage: { w: 320, h: 180 }, tracks: [{ clips }] };
+  const html = filmHtml(value);
+  writeFileSync(join(dir, 'film.html'), html);
+  const site = await serve(dir);
+  const browser = await launch();
+  try {
+    const tab = await browser.newPage();
+    const url = `${site.url}/film.html?film-missing=skip`;
+    await tab.goto(url);
+    await tab.waitForFunction(() => Boolean(window.film));
+    await tab.evaluate(() => window.film.ready);
+    assert.deepEqual(await tab.evaluate(() => [window.__filmSpans().length, window.frames.length]), [72, 0]);
+    const view = (t) => tab.evaluate(async (at) => {
+      await window.__filmEditor.watch(at);
+      const shown = [...document.querySelectorAll('iframe')].filter((el) => el.style.visibility === 'visible');
+      return shown.map((el) => [el.id, el.contentDocument.querySelector('b').textContent, el.contentDocument.querySelector('p').textContent, el.getBoundingClientRect().width, el.style.opacity]);
+    }, t);
+    assert.deepEqual(await view(0.25), [['p0', 'card', '0.25', 320, '']]);
+    for (let i = 1; i <= 32; i++) await view(i + 0.5);
+    assert.ok(await tab.evaluate(() => window.frames.length <= 24));
+    assert.equal(await tab.locator('iframe#p0').count(), 0);
+    clips[0] = { ...clips[0], box: { x: 3, y: 4, w: 160, h: 90 }, style: 'opacity: 0.6', overrides: [{ at: 'b', text: 'edited' }] };
+    assert.equal(await tab.evaluate((v) => window.__filmEditor.update(v), value), true);
+    assert.deepEqual(await view(0.75), [['p0', 'edited', '0.75', 160, '0.6']]);
+    const held = await tab.evaluate(() => {
+      window.__filmEditor.prepareSeekPages(71.5);
+      return document.querySelector('iframe#p0')?.contentWindow?.film != null;
+    });
+    assert.equal(held, true, 'the visible page survives a cold seek across a full cache');
+    assert.deepEqual(await view(71.5), [['p71', 'card', '0.50', 320, '']]);
+    assert.equal(await tab.locator('body > section > *').count(), 72);
+    assert.match(await (await fetch(site.url + '/film.html')).text(), /<iframe id="p0"/);
+    assert.equal(await (await fetch(url + '&film-host=0')).text(), html);
+    writeFileSync(join(dir, 'film.html'), html.replace('</head>', '<style>iframe:nth-of-type(2){opacity:.8}</style></head>'));
+    assert.match(await (await fetch(url)).text(), /<iframe id="p0"/, 'a stylesheet can depend on the tags of clips out of sight');
+  } finally {
+    await browser.close();
+    await site.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a preview replaces an evicted 3D page on demand and redraws a restored one in place', { timeout: 60_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'of-lost-page-'));
+  writeFileSync(join(dir, 'scene.html'), `<!doctype html><canvas></canvas><script>
+    window.film = { duration: 2, frame(t) { document.body.dataset.at = String(t) } }
+  </script>`);
+  writeFileSync(join(dir, 'late.html'), `<!doctype html><script>
+    // Simulate the main thread being busy with other scenes for 11 seconds.
+    (parent.filmHost ??= {}).now = () => parent.performance.now() + 11000;
+  </script><script src="late.js"></script>`);
+  writeFileSync(join(dir, 'late.js'), 'window.film = { duration: 1, frame() {} }');
+  writeFileSync(join(dir, 'film.html'), filmHtml({ stage: { w: 320, h: 180 }, tracks: [{ clips: [
+    { id: 'a', src: 'scene.html' }, { id: 'b', at: 2, src: 'scene.html' },
+    { id: 'late', at: 8, time: [0, 1], src: 'late.html' },
+  ] }] }));
+  const site = await serve(dir);
+  const browser = await launch();
+  try {
+    const p = await browser.newPage();
+    await p.goto(`${site.url}/film.html?film-missing=skip`);
+    await p.waitForFunction(() => Boolean(window.film));
+    await p.evaluate(async () => {
+      await window.film.ready;
+      window.redraws = 0;
+      window.__filmEditor.redraw = () => { window.redraws++; };
+      await window.__filmEditor.watch(0.5);
+      window.scene = id => document.getElementById(id).contentDocument;
+      window.loss = id => scene(id).querySelector('canvas').dispatchEvent(new Event('webglcontextlost'));
+      window.original = scene('a');
+      loss('a');
+      scene('a').querySelector('canvas').dispatchEvent(new Event('webglcontextrestored'));
+      loss('b');
+    });
+    await p.waitForFunction(() => !scene('b')?.querySelector('canvas'));
+    assert.deepEqual(await p.evaluate(() => [scene('a') === original, redraws]), [true, 1]);
+    assert.equal(await p.evaluate(() => window.__filmEditor.watch(3.25)), true);
+    assert.equal(await p.evaluate(() => scene('b').body.dataset.at), '1.25');
+    await p.evaluate(() => { window.previous = scene('b'); loss('b'); });
+    await p.waitForFunction(() => redraws === 2);
+    await p.evaluate(() => window.__filmEditor.watch(3.5));
+    assert.deepEqual(await p.evaluate(() => [scene('b') !== previous, scene('b').body.dataset.at]), [true, '1.5']);
+    await p.route('**/late.js', async route => {
+      await new Promise(resolve => setTimeout(resolve, 100));
+      await route.continue();
+    });
+    assert.equal(await p.evaluate(() => window.__filmEditor.watch(8.5)), true, 'an incoming script gets time to finish under graphics pressure');
+  } finally {
+    await browser.close();
+    await site.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -578,6 +874,108 @@ test('a film of many video clips is ready without loading their pictures; a fram
   }
 });
 
+test('a frame-accurate out point touching a millisecond start shows the incoming picture at the cut', { skip: !hasFfmpeg && 'no ffmpeg', timeout: 30_000 }, async () => {
+  const dir = footage('of-touching-cuts-');
+  const cut = 32 / 30;
+  const next = { id: 'in', src: 'b.mp4', at: 1.067, time: [2, 3] };
+  const doc = { stage: { w: 320, h: 180 }, tracks: [{ clips: [
+    { id: 'out', src: 'a.mp4', time: [0, cut] }, next,
+  ] }] };
+  writeFileSync(join(dir, 'film.html'), filmHtml(doc));
+  const s = await open(dir);
+  try {
+    const visible = async (time, preview = false) => {
+      await s.film.seek(time, { preview });
+      return (await videosNow(s.film)).filter(v => v.shown && v.ready).map(v => v.id);
+    };
+    assert.deepEqual(await visible(31 / 30), ['out']);
+    assert.deepEqual(await visible(cut), ['in']);
+    assert.deepEqual(await visible(cut, true), ['in']);
+    assert.deepEqual(await visible(33 / 30), ['in']);
+    // The authored time stays intact. A deliberate gap remains blank even after a live edit.
+    assert.equal(await s.film.page.evaluate(() => window.__filmSpans().find(c => c.id === 'in').at), next.at);
+    next.at = 1.068;
+    assert.equal(await s.film.page.evaluate(v => window.__filmEditor.update(v), doc), true);
+    assert.deepEqual(await visible(cut), []);
+    next.at = 1.1;
+    assert.equal(await s.film.page.evaluate(v => window.__filmEditor.update(v), doc), true);
+    assert.deepEqual(await visible(cut), []);
+    assert.deepEqual(await visible(1.1), ['in']);
+    next.at = 1.067;
+    assert.equal(await s.film.page.evaluate(v => window.__filmEditor.update(v), doc), true);
+    assert.deepEqual(await visible(cut, true), ['in']);
+    doc.tracks[0].clips.pop();
+    doc.tracks.push({ clips: [next] });
+    assert.equal(await s.film.page.evaluate(v => window.__filmEditor.update(v), doc), true);
+    assert.deepEqual(await visible(cut), [], 'a different track cannot pull a layer forward');
+  } finally {
+    await s.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a cut to a lower video track releases the upper picture at the shared timeline millisecond', { skip: !hasFfmpeg && 'no ffmpeg', timeout: 30_000 }, async () => {
+  const dir = footage('of-stacked-cut-');
+  // 00:01:08:12 at 30 fps. The last 166 frames starting at 62.867 end at 68.400333...
+  const at = 68.4;
+  const upper = { id: 'upper', src: 'a.mp4', at: 62.867, time: [0, 166 / 30] };
+  const lower = { id: 'lower', src: 'b.mp4', at, time: [0, 1] };
+  const doc = { stage: { w: 320, h: 180 }, tracks: [{ clips: [upper] }, { clips: [lower] }] };
+  writeFileSync(join(dir, 'film.html'), filmHtml(doc));
+  const s = await open(dir);
+  try {
+    const shown = async (t, preview = false) => {
+      await s.film.seek(t, { preview });
+      return (await videosNow(s.film)).filter(v => v.shown && v.ready).map(v => v.id);
+    };
+    assert.deepEqual(await shown(at - 1 / 30), ['upper']);
+    assert.deepEqual(await shown(at, true), ['lower']);
+    assert.deepEqual(await shown(at + 1 / 30), ['lower']);
+    assert.deepEqual(await shown(at), ['lower']);
+    const spans = await s.film.page.evaluate(() => window.__filmSpans());
+    assert.ok(spans[0].end > at, 'the source trim and authored end stay intact');
+    assert.equal(spans[1].at, at);
+    lower.disabled = true;
+    assert.equal(await s.film.page.evaluate(v => window.__filmEditor.update(v), doc), true);
+    assert.deepEqual(await shown(at), ['upper'], 'a disabled incoming clip cannot hide a picture');
+    delete lower.disabled;
+    upper.time = [0, 5.534];
+    assert.equal(await s.film.page.evaluate(v => window.__filmEditor.update(v), doc), true);
+    assert.deepEqual(await shown(at), ['upper', 'lower'], 'a deliberate millisecond of overlap stays intact');
+  } finally {
+    await s.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('on-demand exact frames load every active layer and release previous decoders at the cut', { skip: !hasFfmpeg && 'no ffmpeg', timeout: 30_000 }, async () => {
+  const dir = footage('of-active-video-');
+  const film = manyCuts();
+  film.tracks.push({ clips: [{ id: 'overlay', src: 'b.mp4', at: 0.5, time: [2, 3] }] });
+  writeFileSync(join(dir, 'film.html'), filmHtml(film));
+  const s = await open(dir);
+  try {
+    const enabled = await s.film.page.evaluate(() => {
+      const enabled = window.filmHost.videoOnDemand;
+      window.filmHost.videoOnDemand = true;
+      return enabled;
+    });
+    assert.equal(enabled, process.platform === 'win32');
+    for (const [time, expected] of [[0, ['v0']], [0.5, ['v1', 'overlay']], [1, ['v2', 'overlay']], [1.5, ['v3']], [0, ['v0']]]) {
+      await s.film.seek(time, { preview: time === 0 });
+      const held = (await videosNow(s.film)).filter(v => v.file);
+      assert.deepEqual(held.map(v => v.id), expected, `attached at ${time} s`);
+      assert.ok(held.every(v => v.ready && v.shown));
+    }
+    // Studio can still cue the next cut while playing.
+    await s.film.page.evaluate(() => window.__filmEditor.watch(0, { now: 0, rate: 1 }));
+    assert.ok((await videosNow(s.film)).some(v => v.id === 'v1' && v.file && !v.shown));
+  } finally {
+    await s.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('a video loaded only when its frame is asked draws the same picture as one long loaded: exact for export', { skip: !hasFfmpeg && 'no ffmpeg', timeout: 120_000 }, async () => {
   const dir = footage('of-lazy-exact-');
   writeFileSync(join(dir, 'film.html'), filmHtml(manyCuts()));
@@ -599,6 +997,597 @@ test('a video loaded only when its frame is asked draws the same picture as one 
   } finally {
     await s.close();
   }
+});
+
+test('Mac exact seeks respect a rational frame boundary at 24 and 30 fps', { skip: process.platform !== 'darwin' || !hasFfmpeg, timeout: 30_000 }, async () => {
+  for (const [rate, scale, n] of [[24, 12288, 25], [30, 15360, 62]]) {
+    const dir = mkdtempSync(join(tmpdir(), 'of-exact-edge-'));
+    execFileSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', `testsrc2=s=96x54:r=${rate}:d=3`,
+      '-c:v', 'libx264', '-g', String(rate), '-bf', '0', '-pix_fmt', 'yuv420p', '-video_track_timescale', String(scale), join(dir, 'a.mp4')]);
+    writeFileSync(join(dir, 'film.html'), filmHtml({ stage: { w: 96, h: 54 }, tracks: [{ clips: [{ id: 'v', src: 'a.mp4', time: [0, 3] }] }] }));
+    const s = await open(dir);
+    try {
+      const at = n / rate;
+      for (const [when, index] of [[at - 8e-6, n - 1], [at, n], [at + 8e-6, n]]) {
+        await s.film.seek(0.5);
+        await s.film.seek(when);
+        const held = await s.film.page.evaluate(() => {
+          const frame = new VideoFrame(document.querySelector('video'));
+          const stamp = frame.timestamp;
+          frame.close();
+          return stamp;
+        });
+        assert.equal(held, Math.round(index / rate * 1e6), `frame at ${when} seconds`);
+      }
+    } finally {
+      await s.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('Mac exact seek resubmits the first advancing cut inside its held frame and restores its source time', { skip: process.platform !== 'darwin' || !hasFfmpeg, timeout: 30_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'of-native-frame-plane-'));
+  try {
+    execFileSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=96x54:r=24:d=3',
+      '-c:v', 'libx264', '-g', '24', '-bf', '0', '-pix_fmt', 'yuv420p', '-video_track_timescale', '12288', join(dir, 'a.mp4')]);
+    writeFileSync(join(dir, 'film.html'), filmHtml({ stage: { w: 96, h: 54 }, tracks: [{ clips: [
+      { id: 'lead', src: 'a.mp4', time: [0, 2] }, { id: 'cut', src: 'a.mp4', time: [1, 2], at: 2 }
+    ] }] }));
+    const session = await open(dir);
+    try {
+      await session.film.seek(2);
+      await session.film.page.evaluate(() => {
+        const v = document.getElementById('cut'), descriptor = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'currentTime');
+        window.recordedSourceSeeks = [];
+        Object.defineProperty(v, 'currentTime', { configurable: true, get() { return descriptor.get.call(this); },
+          set(time) { window.recordedSourceSeeks.push(time); descriptor.set.call(this, time); } });
+      });
+      await session.film.seek(2 + 1 / 24);
+      const sample = await session.film.page.evaluate(() => {
+        const video = document.getElementById('cut'), image = new VideoFrame(video);
+        const stamp = image.timestamp; image.close();
+        return { seeks: [...window.recordedSourceSeeks], time: video.currentTime, stamp };
+      });
+      assert.equal(sample.stamp, 1041667);
+      assert.ok(sample.seeks.some(t => t > 1.06 && t < 1.065), 'resubmits within the measured source picture');
+      assert.ok(Math.abs(sample.time - 25 / 24) < 0.000004, 'returns to the source clock at the cut');
+      await session.film.page.evaluate(() => { window.recordedSourceSeeks.length = 0; });
+      await session.film.seek(2 + 2 / 24);
+      const later = await session.film.page.evaluate(() => window.recordedSourceSeeks);
+      assert.ok(later.every(t => Math.abs(t - 26 / 24) < 0.001), 'ordinary progression does not add an interior seek');
+    } finally { await session.close(); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('Mac exact seek resubmits an expired picture mid-clip without passing the trim or disturbing its neighbors', { skip: process.platform !== 'darwin' || !hasFfmpeg, timeout: 30_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'of-mid-clip-edge-'));
+  try {
+    execFileSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=96x54:r=30:d=3',
+      '-c:v', 'libx264', '-g', '30', '-bf', '0', '-pix_fmt', 'yuv420p', '-video_track_timescale', '15360', join(dir, 'a.mp4')]);
+    const trim = 2.074;
+    writeFileSync(join(dir, 'film.html'), filmHtml({ stage: { w: 96, h: 54 }, tracks: [{ clips: [{ id: 'v', src: 'a.mp4', time: [0, trim] }] }] }));
+    const session = await open(dir);
+    try {
+      for (const i of [58, 59, 60]) await session.film.seek(i / 30);
+      await session.film.page.evaluate(() => {
+        const v = document.querySelector('video'), d = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'currentTime');
+        window.sourceSeeks = [];
+        Object.defineProperty(v, 'currentTime', { configurable: true, get() { return d.get.call(this); },
+          set(t) { window.sourceSeeks.push(t); d.set.call(this, t); } });
+      });
+      const sample = async (i) => {
+        await session.film.seek(i / 30);
+        return session.film.page.evaluate(() => {
+          const v = document.querySelector('video'), image = new VideoFrame(v);
+          const stamp = image.timestamp; image.close();
+          return { stamp, time: v.currentTime, seeks: window.sourceSeeks.splice(0) };
+        });
+      };
+      const prior = await sample(61);
+      assert.equal(prior.stamp, 2033333);
+      assert.ok(prior.seeks.every(t => Math.abs(t - 61 / 30) < 0.001));
+      const edge = await sample(62);
+      assert.equal(edge.stamp, 2066667);
+      assert.ok(edge.seeks.every(t => t < trim));
+      assert.ok(edge.seeks.some(t => t > 62 / 30 + 0.001));
+      assert.ok(Math.abs(edge.time - 62 / 30) < 4e-6);
+      assert.deepEqual((await sample(62)).seeks, [], 'requesting the held picture again needs no seek');
+    } finally { await session.close(); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('Mac exact seek rejects a repeated presentation of the frame whose end triggered correction', { skip: process.platform !== 'darwin' || !hasFfmpeg, timeout: 30_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'of-expired-edge-'));
+  try {
+    execFileSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=96x54:r=24:d=2',
+      '-c:v', 'libx264', '-g', '24', '-bf', '0', '-pix_fmt', 'yuv420p', '-video_track_timescale', '12288', join(dir, 'a.mp4')]);
+    writeFileSync(join(dir, 'film.html'), filmHtml({ stage: { w: 96, h: 54 }, tracks: [{ clips: [{ id: 'v', src: 'a.mp4', time: [0, 2] }] }] }));
+    const s = await open(dir);
+    try {
+      await s.film.seek(1);
+      const seen = await s.film.page.evaluate(async () => {
+        const v = document.querySelector('video'), wanted = 25 / 24;
+        const native = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'currentTime');
+        const held = () => { const f = new VideoFrame(v); const timestamp = f.timestamp; f.close(); return timestamp; };
+        // Present a real decoded old frame twice. After the correction, make the new real frame available later.
+        const callbacks = new Map();
+        let id = 0, tries = 0;
+        v.requestVideoFrameCallback = (cb) => { callbacks.set(++id, cb); return id; };
+        v.cancelVideoFrameCallback = (handle) => callbacks.delete(handle);
+        v.addEventListener('seeked', () => setTimeout(() => {
+          const stamp = held(), pending = [...callbacks.values()]; callbacks.clear();
+          for (const cb of pending) cb(0, { mediaTime: stamp / 1e6 });
+        }, 0));
+        Object.defineProperty(v, 'currentTime', {
+          configurable: true,
+          get() { return tries === 1 ? 1.041666 : native.get.call(v); },
+          set(time) {
+            if (Math.abs(time - wanted) > 0.0000011) { native.set.call(v, time); return; }
+            tries++;
+            native.set.call(v, 1 + tries * 0.0002);
+            if (tries === 2) setTimeout(() => native.set.call(v, wanted + 0.00001), 85);
+          },
+        });
+        await window.film.frame(wanted);
+        return { tries, held: held() };
+      });
+      assert.deepEqual(seen, { tries: 2, held: 1041667 });
+    } finally { await s.close(); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('Mac exact seeks wait for the decoded neighbor when the old frame callback comes before seeked', { skip: process.platform !== 'darwin' || !hasFfmpeg, timeout: 30_000 }, async () => {
+  const dir = footage('of-exact-neighbor-');
+  writeFileSync(join(dir, 'film.html'), filmHtml({ stage: { w: 320, h: 180 }, tracks: [{ clips: [{ id: 'v', src: 'a.mp4', time: [0, 4] }] }] }));
+  const s = await open(dir);
+  try {
+    await s.film.seek(1);
+    const seen = await s.film.page.evaluate(async () => {
+      const v = document.querySelector('video');
+      // The decoder processes real seeks. Deliver the previous presentation early, then its replacement after seeked.
+      let early = true, lastPresented = 1, id = 0;
+      const pending = new Map(), before = window.__filmVideos();
+      v.requestVideoFrameCallback = (callback) => {
+        if (early) {
+          early = false;
+          queueMicrotask(() => callback(0, { mediaTime: 1 }));
+        } else pending.set(++id, callback);
+        return id;
+      };
+      v.cancelVideoFrameCallback = (handle) => pending.delete(handle);
+      v.addEventListener('seeked', () => setTimeout(() => {
+        if (!pending.size) return;
+        const frame = new VideoFrame(v);
+        lastPresented = frame.timestamp / 1e6;
+        frame.close();
+        const callbacks = [...pending.values()];
+        pending.clear();
+        for (const cb of callbacks) cb(0, { mediaTime: lastPresented });
+      }, 20), { once: true });
+      await window.film.frame(1.1);
+      return { lastPresented, shown: window.__filmVideos().shown - before.shown };
+    });
+    assert.deepEqual(seen, { lastPresented: 1.1, shown: 1 });
+  } finally {
+    await s.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Windows exact seeks reuse a decoded cut only when its first frame was also presented', { skip: process.platform !== 'win32' || !hasFfmpeg, timeout: 30_000 }, async () => {
+  const dir = footage('of-wake-frame-');
+  const clips = [10, 20, 30, 40, 50].map((at) => ({ id: `v${at}`, src: 'a.mp4', at, time: [at < 40 ? 1 : 1.025, 2] }));
+  writeFileSync(join(dir, 'film.html'), filmHtml({ stage: { w: 320, h: 180 }, tracks: [{ clips }] }));
+  const s = await open(dir);
+  try {
+    const seen = await s.film.page.evaluate(async (cuts) => {
+      const results = [];
+      for (const [i, { id, at }] of cuts.entries()) {
+        const v = document.getElementById(id);
+        // Keep real Windows seeks and decoding. Control which pictures the compositor reports.
+        const pending = new Map();
+        let handle = 0;
+        v.requestVideoFrameCallback = (cb) => { pending.set(++handle, cb); return handle; };
+        v.cancelVideoFrameCallback = (key) => pending.delete(key);
+        const present = (mediaTime) => {
+          const callbacks = [...pending.values()];
+          pending.clear();
+          for (const cb of callbacks) cb(0, { mediaTime });
+        };
+        const loaded = new Promise((done) => v.addEventListener('loadeddata', done, { once: true }));
+        // A live preview can preload this cut before the exact frame asks for it.
+        await window.__filmEditor.watch(at - 0.25);
+        await loaded;
+        if (v.seeking) await new Promise((done) => v.addEventListener('seeked', done, { once: true }));
+        const frame = new VideoFrame(v);
+        const decoded = frame.timestamp;
+        frame.close();
+        const first = [1, null, 0.9, 1, 0.9][i];
+        if (first != null) present(first);
+        // A redundant seek has no callback. Only the retry gets a fresh presentation.
+        const clock = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'currentTime');
+        let seeks = 0;
+        Object.defineProperty(v, 'currentTime', { configurable: true, get: clock.get, set(value) {
+          clock.set.call(this, value);
+          if (++seeks === 2) queueMicrotask(() => present(1));
+        } });
+        const before = window.__filmVideos().shown;
+        await window.film.frame(at);
+        results.push({ first, decoded, seeks, shown: window.__filmVideos().shown - before });
+      }
+      return results;
+    }, clips);
+    assert.deepEqual(seen, [
+      { first: 1, decoded: 1_000_000, seeks: 0, shown: 1 },
+      { first: null, decoded: 1_000_000, seeks: 2, shown: 1 },
+      { first: 0.9, decoded: 1_000_000, seeks: 2, shown: 1 },
+      // Both trims start inside a packet. Only the first has actually shown that packet.
+      { first: 1, decoded: 1_000_000, seeks: 0, shown: 1 },
+      { first: 0.9, decoded: 1_000_000, seeks: 2, shown: 1 },
+    ]);
+  } finally {
+    await s.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Windows immediate screenshots use a fresh video presentation only for settled layers and keep every pixel', {
+  skip: process.platform !== 'win32' || !hasFfmpeg || !!process.env.PLAYWRIGHT_LEGACY_SCREENSHOT, timeout: 30_000,
+}, async () => {
+  const dir = footage('of-video-capture-');
+  writeFileSync(join(dir, 'film.html'), filmHtml({ stage: { w: 320, h: 180 }, tracks: [
+    { clips: [{ id: 'badge', at: 0.5, src: 'badge.html', time: [0, 3] }] },
+    { clips: [{ id: 'v', src: 'a.mp4', time: [0, 4] }] },
+  ] }));
+  writeFileSync(join(dir, 'badge.html'), `<i style="display:block;background:#fff8;width:18px;height:18px"></i>
+    <script>window.film={width:320,height:180,duration:3,frame(t){
+      const badge=document.querySelector('i');
+      badge.style.transform='translateX('+Math.round(t*70)+'px)';
+      badge.style.filter=t===1?'blur(3px)':'none';
+      if(t>=1.5) requestAnimationFrame(()=>requestAnimationFrame(()=>{badge.style.opacity='.5'}));
+    }}</script>`);
+  const times = [0.2, 0.5, 0.7, 0.8, 1, 1.25, 1.5, 1.75, 2];
+  const waits = await compareCaptures(dir, times, (t) => ({ preview: t === 0.8, samples: t === 1 ? 2 : 1 }));
+  assert.deepEqual(waits, [1, 2, 1, 2, 2, 1, 2, 1, 2]);
+});
+
+test('Windows screenshots keep timed captions, static SVG shadows, colour filters and hidden animations exact', {
+  skip: process.platform !== 'win32' || !hasFfmpeg || !!process.env.PLAYWRIGHT_LEGACY_SCREENSHOT, timeout: 30_000,
+}, async () => {
+  const dir = footage('of-capture-layers-');
+  execFileSync('ffmpeg', ['-v', 'error', '-i', join(dir, 'b.mp4'), '-frames:v', '1', join(dir, 'photo.jpg')]);
+  execFileSync('ffmpeg', ['-v', 'error', '-i', join(dir, 'a.mp4'), '-frames:v', '1', join(dir, 'label.png')]);
+  writeFileSync(join(dir, 'film.html'), `<!doctype html><meta name="viewport" content="width=320,height=180">
+    <style>@keyframes pop {from {opacity:0} to {opacity:1}}</style>
+    <section><track kind="captions" src="text.vtt"></section>
+    <section><iframe id="card" src="card.html#t=0,4"></iframe></section>
+    <section><img id="later" src="photo.jpg#t=0,0.4" at="1" style="width:40px;animation:pop .4s both"></section>
+    <section><img id="photo" src="photo.jpg#t=0,4" style="width:44px;left:90px"></section>
+    <section><video id="v" src="a.mp4#t=0,4" style="filter:brightness(.9) contrast(1.05) saturate(1.1)"></video></section>`);
+  writeFileSync(join(dir, 'text.vtt'), `WEBVTT
+
+STYLE
+::cue(:future) { opacity:0.2; }
+
+00:00:00.000 --> 00:00:00.950
+First <00:00:00.500>second
+`);
+  writeFileSync(join(dir, 'card.html'), `<svg width="120" height="40">
+    <defs><filter id="shadow"><feDropShadow dx="2" dy="2" stdDeviation="1"/></filter></defs>
+    <text x="5" y="24" fill="white" filter="url(#shadow)"></text></svg>
+    <i style="display:block;filter:drop-shadow(0 2px 1px #999)">Test<img width="30" src="label.png"></i>
+    <script>window.film={width:320,height:180,duration:4,frame(t){
+      document.querySelector('text').textContent=t<.3?'A':'B';
+      document.querySelector('i').style.transform=t>=1.8?'rotateX(45deg)':'none';
+    }}</script>`);
+  // Repeated text is stable, a new glyph, a word turning, a moving picture or 3D still needs two waits.
+  const times = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 1, 1.2, 1.5, 1.6, 1.7, 1.8, 1.9, 0.2, 0.1];
+  const waits = await compareCaptures(dir, times);
+  assert.deepEqual(waits, [2, 0, 2, 0, 2, 2, 0, 2, 2, 2, 0, 0, 2, 2, 2, 0]);
+});
+
+test('Windows video-only captures retain every pixel through a dense SVG card, edits and reverse seeks', {
+  skip: process.platform !== 'win32' || !hasFfmpeg || !!process.env.PLAYWRIGHT_LEGACY_SCREENSHOT, timeout: 30_000,
+}, async () => {
+  const dir = footage('of-video-card-');
+  writeFileSync(join(dir, 'film.html'), filmHtml({ stage: { w: 320, h: 180 }, tracks: [
+    { clips: [{ id: 'card', src: 'card.html', time: [0, 4] }] },
+    { clips: [{ id: 'v', src: 'b.mp4', time: [0, 4] }] },
+  ] }));
+  writeFileSync(join(dir, 'card.html'), `<svg width="180" height="36">
+    ${Array.from({ length: 70 }, (_, i) => `<circle cx="${2 * i}" cy="12" r="2" fill="white"/>`).join('')}
+    <g></g></svg>
+    <script>window.film={width:320,height:180,duration:4,frame(t){
+      document.querySelector('svg').style.opacity=t<.3?'1':'.5';
+      document.querySelector('g').innerHTML=t>=.5?'<circle cx="40" cy="22" r="5"/>'.repeat(40):'';
+    }}</script>`);
+  const waits = await compareCaptures(dir, [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.4, 0.3, 0.2, 0.1]);
+  assert.deepEqual(waits, [2, 0, 2, 0, 2, 2, 2, 0, 2, 0]);
+});
+
+test('Windows page PNG checks reject APNG and a first buffer without image data, without another source read', {
+  skip: process.platform !== 'win32' || !hasFfmpeg || !!process.env.PLAYWRIGHT_LEGACY_SCREENSHOT, timeout: 30_000,
+}, async () => {
+  const dir = footage('of-png-capture-');
+  const image = execFileSync('ffmpeg', ['-v', 'error', '-i', join(dir, 'b.mp4'), '-frames:v', '1', '-c:v', 'png', '-f', 'image2pipe', '-']);
+  writeFileSync(join(dir, 'plain.png'), image);
+  const text = Buffer.alloc(72 * 1024, 97);
+  text.writeUInt32BE(text.length - 12);
+  text.write('tEXtComment\0', 4);
+  text.writeUInt32BE(crc32(text.subarray(4, -4)), text.length - 4);
+  writeFileSync(join(dir, 'long.png'), Buffer.concat([image.subarray(0, 33), text, image.subarray(33)]));
+  execFileSync('ffmpeg', ['-v', 'error', '-i', join(dir, 'a.mp4'), '-frames:v', '2', '-f', 'apng', join(dir, 'animated.png')]);
+  writeFileSync(join(dir, 'film.html'), filmHtml({ stage: { w: 320, h: 180 }, tracks: [
+    { clips: [{ id: 'card', src: 'card.html', time: [0, 4] }] },
+    { clips: [{ id: 'v', src: 'a.mp4', time: [0, 4] }] },
+  ] }));
+  writeFileSync(join(dir, 'card.html'), `<img src="plain.png"><img src="animated.png"><img src="long.png">
+    <script>window.film={width:320,height:180,duration:4,frame(){}}</script>`);
+  const s = await open(dir);
+  try {
+    const { film } = s;
+    await film.seek(0);
+    await film.capture();
+    await film.seek(0.1, { captureNext: true });
+    await film.capture();
+    await film.seek(0.2, { captureNext: true });
+    const names = film.stillPictures();
+    assert.deepEqual(names, [s.site.url + '/plain.png']);
+    const checks = await film.page.evaluate((pngs) => {
+      const doc = document.querySelector('iframe').contentDocument;
+      return { reads: doc.defaultView.performance.getEntriesByType('resource').filter((r) => r.name.endsWith('.png')).length,
+        loaded: [...doc.images].every((img) => img.complete && img.naturalWidth), fast: window.__filmPresentedVideo(pngs) };
+    }, names);
+    assert.deepEqual(checks, { reads: 3, loaded: true, fast: false });
+  } finally {
+    await s.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+async function compareCaptures(dir, times, options = () => ({})) {
+  const s = await open(dir);
+  try {
+    const { film } = s;
+    const expected = [];
+    await film.seek(0);
+    await film.capture();
+    for (const t of times) {
+      await film.seek(t);
+      expected.push(await film.capture());
+    }
+    // A page that requested an animation frame stays on the conservative path. Open a fresh tab for the comparison.
+    const fresh = await FilmPage.open(s.browser, s.site.url, 'film.html');
+    try {
+      await fresh.seek(0);
+      await fresh.capture();
+      await fresh.page.evaluate(() => {
+        const raf = window.requestAnimationFrame;
+        window.waits = 0;
+        window.requestAnimationFrame = (cb) => { window.waits++; return raf(cb); };
+      });
+      const counts = [];
+      for (const [i, t] of times.entries()) {
+        await fresh.seek(t, { captureNext: true, ...options(t) });
+        const picture = await fresh.capture();
+        assert.ok(picture.equals(expected[i]), `picture at ${t}`);
+        counts.push(await fresh.page.evaluate(() => { const n = window.waits; window.waits = 0; return n; }));
+      }
+      return counts;
+    } finally { await fresh.close(); }
+  } finally {
+    await s.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test('Windows exact seeks release decoder waits and a repeated sample keeps the same presented picture', { skip: process.platform !== 'win32' || !hasFfmpeg, timeout: 30_000 }, async () => {
+  const dir = footage('of-repeat-frame-');
+  writeFileSync(join(dir, 'film.html'), filmHtml({ stage: { w: 320, h: 180 }, tracks: [{ clips: [{ id: 'v', src: 'a.mp4', time: [0, 4] }] }] }));
+  const s = await open(dir);
+  try {
+    await s.film.seek(0);
+    const seen = await s.film.page.evaluate(async () => {
+      const v = document.querySelector('video');
+      const listeners = new Set(), timers = new Set();
+      let seeks = 0;
+      v.addEventListener('seeking', () => seeks++);
+      const add = v.addEventListener, remove = v.removeEventListener;
+      v.addEventListener = function (type, fn, ...args) {
+        if (type === 'loadeddata') listeners.add(fn);
+        add.call(this, type, fn, ...args);
+      };
+      v.removeEventListener = function (type, fn, ...args) {
+        if (type === 'loadeddata') listeners.delete(fn);
+        remove.call(this, type, fn, ...args);
+      };
+      const timer = window.setTimeout, clear = window.clearTimeout;
+      window.setTimeout = (fn, ms, ...args) => {
+        const key = timer(fn, ms, ...args);
+        if (ms === 10000) timers.add(key);
+        return key;
+      };
+      window.clearTimeout = (key) => { timers.delete(key); clear(key); };
+      const frames = [];
+      for (const t of [1.025, 1.025, 1.125, 1.125]) {
+        await window.film.frame(t);
+        const frame = new VideoFrame(v);
+        frames.push([frame.timestamp, seeks]);
+        frame.close();
+      }
+      return { frames, listeners: listeners.size, timers: timers.size };
+    });
+    assert.deepEqual(seen, { frames: [[1_000_000, 1], [1_000_000, 1], [1_100_000, 2], [1_100_000, 2]], listeners: 0, timers: 0 });
+  } finally { await s.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('Windows slow seeks accept only a matching picture presented on this attempt after the timeout', { skip: process.platform !== 'win32' || !hasFfmpeg, timeout: 30_000 }, async () => {
+  const dir = footage('of-slow-seek-');
+  writeFileSync(join(dir, 'film.html'), filmHtml({ stage: { w: 320, h: 180 }, tracks: [{ clips: [{ id: 'v', src: 'a.mp4', time: [0, 5] }] }] }));
+  const s = await open(dir);
+  try {
+    await s.film.seek(0.5);
+    const seen = await s.film.page.evaluate(async () => {
+      const v = document.getElementById('v');
+      const clock = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'currentTime');
+      const pending = new Map(), results = [];
+      let handle = 0, tries = 0, mode, target;
+      v.requestVideoFrameCallback = (cb) => { pending.set(++handle, cb); return handle; };
+      v.cancelVideoFrameCallback = (id) => pending.delete(id);
+      // Expire the presentation wait before Chromium finishes its real seek. No wall-clock race.
+      const timer = window.setTimeout;
+      window.setTimeout = (cb, ms, ...args) => {
+        if (ms === 1000 && pending.size && (!tries || (mode === 'previous' && tries === 1))) {
+          queueMicrotask(cb);
+          return 0;
+        }
+        return timer(cb, ms, ...args);
+      };
+      Object.defineProperty(v, 'currentTime', { configurable: true, get: clock.get, set(value) {
+        const stale = ++tries === 1 && (mode === 'expired' || mode === 'previous');
+        clock.set.call(this, stale ? value - 0.1 : value);
+      } });
+      v.addEventListener('seeked', () => {
+        if (mode === 'previous' && tries === 2) return;
+        const frame = new VideoFrame(v);
+        let mediaTime = frame.timestamp / 1e6;
+        frame.close();
+        if (tries === 1 && mode === 'mismatch') mediaTime -= 0.1;
+        if (tries === 1 && mode === 'previous') mediaTime = target;
+        const callbacks = [...pending.values()];
+        pending.clear();
+        for (const cb of callbacks) cb(0, { mediaTime });
+      });
+      for ([mode, target] of [['match', 1], ['mismatch', 2], ['expired', 3], ['previous', 4]]) {
+        tries = 0;
+        const before = window.__filmVideos().shown;
+        await window.film.frame(target);
+        const frame = new VideoFrame(v);
+        results.push([mode, tries, frame.timestamp, window.__filmVideos().shown - before]);
+        frame.close();
+      }
+      return results;
+    });
+    assert.deepEqual(seen, [
+      ['match', 1, 1_000_000, 1],
+      ['mismatch', 2, 2_000_000, 1],
+      ['expired', 2, 3_000_000, 1],
+      ['previous', 3, 4_000_000, 1],
+    ]);
+  } finally {
+    await s.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Windows exact seeks show the active 30000/1001 source picture at 30 fps and on its own boundaries', {
+  skip: process.platform !== 'win32' || !hasFfmpeg, timeout: 30_000,
+}, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'of-ntsc-browser-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=160x90:r=30000/1001:d=2',
+    '-c:v', 'libx264', '-threads', '1', '-g', '30', '-video_track_timescale', '30000', join(dir, 'a.mp4')]);
+  writeFileSync(join(dir, 'film.html'), filmHtml({ stage: { w: 160, h: 90 }, tracks: [{ clips: [{ id: 'v', src: 'a.mp4', time: [0, 2] }] }] }));
+  const s = await open(dir);
+  try {
+    const times = [1 / 30, 1001 / 30000, 2 / 30, 0.5, 1, 1.001, 31 / 30, 1 / 30];
+    const seen = await s.film.page.evaluate(async (times) => {
+      const v = document.getElementById('v'), stamps = [];
+      for (const time of times) {
+        await window.film.frame(time);
+        const frame = new VideoFrame(v);
+        stamps.push(frame.timestamp);
+        frame.close();
+      }
+      return stamps;
+    }, times);
+    assert.deepEqual(seen.map(us => Math.round(us * 30000 / 1001e6)), [0, 1, 1, 14, 29, 30, 30, 0]);
+  } finally { await s.close(); }
+});
+
+test('Windows presentation retries stay on frame 9 of a 25 fps trim of 60000/1001 footage', { skip: process.platform !== 'win32' || !hasFfmpeg, timeout: 30_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'of-retry-edge-'));
+  try {
+    execFileSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=96x54:r=60000/1001:d=4.3',
+      '-c:v', 'libx264', '-threads', '1', '-g', '30', '-bf', '0', '-pix_fmt', 'yuv420p', '-video_track_timescale', '60000', join(dir, 'a.mp4')]);
+    writeFileSync(join(dir, 'film.html'), filmHtml({ stage: { w: 96, h: 54 }, tracks: [
+      { clips: [{ id: 's2-v1', src: 'a.mp4', time: [3.566, 4.266], muted: true }] },
+    ] }));
+    const s = await open(dir);
+    try {
+      await s.film.seek(7 / 25);
+      const seen = await s.film.page.evaluate(async () => {
+        const v = document.getElementById('s2-v1');
+        const pending = new Map(), pictures = [];
+        let handle = 0;
+        // Only the last attempt gets a presentation callback. Keep the real seek,
+        // host offset and decoded packet on all three attempts.
+        v.requestVideoFrameCallback = (cb) => { pending.set(++handle, cb); return handle; };
+        v.cancelVideoFrameCallback = (id) => pending.delete(id);
+        v.addEventListener('seeked', () => {
+          const frame = new VideoFrame(v);
+          const stamp = frame.timestamp;
+          frame.close();
+          pictures.push([v.currentTime, stamp]);
+          if (pictures.length === 3) {
+            const callbacks = [...pending.values()];
+            pending.clear();
+            for (const cb of callbacks) cb(0, { mediaTime: stamp / 1e6 });
+          }
+        });
+        const before = window.__filmVideos().shown;
+        await window.film.frame(8 / 25);
+        return { pictures, shown: window.__filmVideos().shown - before };
+      });
+      // 3.566 + 8/25 is just 1.217 ms before the next picture.
+      assert.deepEqual(seen.pictures.map(([, stamp]) => stamp), [3870533, 3870533, 3870533]);
+      assert.equal(new Set(seen.pictures.map(([time]) => time)).size, 3);
+      assert.equal(seen.shown, 1);
+    } finally { await s.close(); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('Windows strip samples release distant decoders and reuse only a presented picture covering the requested time', { skip: process.platform !== 'win32' || !hasFfmpeg, timeout: 30_000 }, async () => {
+  const dir = footage('of-strip-sample-');
+  const clips = [10, 11, 12].map((at) => ({ id: `v${at}`, src: 'a.mp4', at, time: [1.025, 1.925] }));
+  writeFileSync(join(dir, 'film.html'), filmHtml({ stage: { w: 320, h: 180 }, tracks: [{ clips }] }));
+  const s = await open(dir);
+  try {
+    const seen = await s.film.page.evaluate(async (cuts) => {
+      window.filmHost.stillFrames = true;
+      const clock = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'currentTime');
+      const results = [];
+      for (const { id, at } of cuts) {
+        const v = document.getElementById(id);
+        let seeks = 0, key = 0;
+        const waiting = new Map();
+        const present = (mediaTime) => {
+          const callbacks = [...waiting.values()];
+          waiting.clear();
+          for (const cb of callbacks) cb(0, { mediaTime });
+        };
+        v.requestVideoFrameCallback = (cb) => { waiting.set(++key, cb); return key; };
+        v.cancelVideoFrameCallback = (key) => waiting.delete(key);
+        // The middle cut reports the wrong frame until explicitly sought again.
+        v.addEventListener('loadeddata', () => present(at === 11 ? 0.9 : 1), { once: true });
+        Object.defineProperty(v, 'currentTime', { configurable: true, get: clock.get, set(value) {
+          clock.set.call(this, value);
+          if (++seeks >= 2) queueMicrotask(() => present(1));
+        } });
+        await window.film.frame(at);
+        const frame = new VideoFrame(v);
+        results.push({ attached: [...document.querySelectorAll('video[src]')].map((e) => e.id), seeks, decoded: frame.timestamp });
+        frame.close();
+      }
+      return results;
+    }, clips);
+    assert.deepEqual(seen, [
+      { attached: ['v10'], seeks: 1, decoded: 1_000_000 },
+      { attached: ['v11'], seeks: 2, decoded: 1_000_000 },
+      { attached: ['v12'], seeks: 1, decoded: 1_000_000 },
+    ]);
+  } finally { await s.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('an exact frame of a video sought there waits for its own frame on screen, not one presented before the seek was done', { skip: !hasFfmpeg && 'no ffmpeg', timeout: 60_000 }, async () => {
@@ -702,6 +1691,7 @@ test('a browser that never shows a film\'s video frames: after a few, the film i
     const film = await FilmPage.open(browser, site.url, 'film.html', { onVideoNotShown: async () => { asked++; return true; } });
     await film.page.evaluate(() => { HTMLVideoElement.prototype.requestVideoFrameCallback = () => 0; });
     await film.seek(0.5);
+    assert.deepEqual(await film.page.evaluate(() => window.__filmVideos()), { shown: 0, unshown: 1 });
     await film.seek(1.5);
     await assert.rejects(film.seek(2.5), (e) => e instanceof VideoNotShown && /never showed the film's video frames \(3 sought\)/.test(e.message));
     assert.equal(asked, 1);
@@ -716,6 +1706,66 @@ test('a browser that never shows a film\'s video frames: after a few, the film i
   } finally {
     await browser.close();
     await site.close();
+  }
+});
+
+/**
+ * A folder with a video whose frames do not all last alike, as a phone's screen recording has them: 30 a second, but
+ * the one at 0.5 s held a second (a still screen), so they last 44 ms on average, as ffprobe says.
+ */
+function heldFootage(prefix) {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc=size=320x180:rate=30:duration=4', '-vf', 'select=lt(n\\,16)+gte(n\\,45)',
+    '-fps_mode', 'passthrough', '-pix_fmt', 'yuv420p', '-g', '30', join(dir, 'held.mp4')]);
+  return dir;
+}
+
+test('a video whose frames do not all last alike (a phone\'s screen recording): a frame held a second is the one shown there at once, not five seconds a frame and counted never shown', { skip: !hasFfmpeg && 'no ffmpeg', timeout: 120_000 }, async () => {
+  const dir = heldFootage('of-held-frame-');
+  writeFileSync(join(dir, 'film.html'), filmHtml({ stage: { w: 320, h: 180 }, tracks: [{ clips: [{ id: 'v', src: 'held.mp4', time: [0, 4] }] }] }));
+  const s = await open(dir);
+  /* the frame last presented on screen, as the frame callback says it */
+  const onScreen = () => s.film.page.evaluate(() => window.__presented);
+  try {
+    await s.film.seek(0.25);
+    await s.film.page.evaluate(() => {
+      const v = document.querySelector('video');
+      const watch = () => v.requestVideoFrameCallback((_now, meta) => { window.__presented = meta.mediaTime; watch(); });
+      watch();
+    });
+    await s.film.seek(0.5);
+    assert.equal(await onScreen(), 0.5);
+    const ms = [];
+    let picture = null;
+    for (const t of [0.9, 1, 1.1, 1.2, 1.3]) {
+      const t0 = Date.now();
+      await s.film.seek(t);
+      ms.push(Date.now() - t0);
+      assert.equal(await onScreen(), 0.5, `at ${t}: the frame from 0.5 s`);
+      const now = await s.film.capture({ format: 'png' });
+      assert.ok(!picture || now.equals(picture), `at ${t}: the same picture`);
+      picture = now;
+    }
+    assert.deepEqual(await s.film.page.evaluate(() => window.__filmVideos()), { shown: 7, unshown: 0 });
+    assert.ok(Math.max(...ms) < 900, `${ms} ms`);
+    /* past the held frame, the next one: still told from the frame before */
+    await s.film.seek(1.55);
+    assert.ok(Math.abs(await onScreen() - 1.5333) < 0.001, `at 1.55: the frame from 1.533 s, not ${await onScreen()}`);
+    /* watched: a moment in the held frame is not sought again and again for a frame already on screen */
+    const seeks = await s.film.page.evaluate(async () => {
+      const v = document.querySelector('video');
+      await window.__filmEditor.watch(0.6);
+      await new Promise((r) => setTimeout(r, 500));
+      const sought = [];
+      v.addEventListener('seeking', () => sought.push(v.currentTime));
+      await window.__filmEditor.watch(1.25);
+      await new Promise((r) => setTimeout(r, 2500));
+      return sought;
+    });
+    assert.equal(seeks.length, 1, `sought once: ${seeks}`);
+  } finally {
+    await s.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -799,6 +1849,39 @@ test('a video coming on is drawn visible before it is sought: a frame made curre
   const s = await open(dir);
   try {
     const seen = await s.film.page.evaluate(async () => {
+      const v = document.getElementById('v');
+      await window.film.frame(0.5);
+      /* before the clip: its video is woken at its first frame, hidden */
+      await window.film.frame(1.5);
+      let drawn = 0;
+      let on = true;
+      const count = () => { drawn++; if (on) requestAnimationFrame(count); };
+      requestAnimationFrame(count);
+      let shown = null;
+      new MutationObserver(() => { if (shown == null && v.style.visibility === 'visible') shown = drawn; }).observe(v, { attributeFilter: ['style'] });
+      const seeks = [];
+      v.addEventListener('seeking', () => seeks.push({ drawn: drawn - shown, visible: v.style.visibility }));
+      await window.film.frame(2.75);
+      on = false;
+      return seeks;
+    });
+    assert.equal(seen.length, 1, JSON.stringify(seen));
+    assert.equal(seen[0].visible, 'visible');
+    assert.ok(seen[0].drawn >= 2, `drawn visible ${seen[0].drawn} times before the seek`);
+  } finally {
+    await s.close();
+  }
+});
+
+test('on-demand exact frames: a video coming on is drawn visible before it is sought', { skip: !hasFfmpeg && 'no ffmpeg', timeout: 60_000 }, async () => {
+  const dir = footage('of-coming-on-demand-');
+  writeFileSync(join(dir, 'film.html'), filmHtml({ stage: { w: 320, h: 180 }, tracks: [{ clips: [
+    { id: 'u', src: 'a.mp4', time: [0, 1] }, { id: 'v', src: 'a.mp4', at: 2, time: [0, 4] },
+  ] }] }));
+  const s = await open(dir);
+  try {
+    const seen = await s.film.page.evaluate(async () => {
+      window.filmHost.videoOnDemand = true;
       const v = document.getElementById('v');
       await window.film.frame(0.5);
       /* before the clip: its video is woken at its first frame, hidden */
@@ -956,6 +2039,9 @@ test('a film of many pages keeps only a few open: one far from the playhead is c
     pages = await now();
     assert.equal(pages[0], 'p0 0.25|own');
     assert.ok(pages.filter(Boolean).length <= 8, `${pages}`);
+    const retained = await s.film.page.evaluate(() => window.__filmEditor.stage.clips()
+      .filter((c) => !c.awake && (c.weighed || c.primed || c.child || c.win)).map((c) => c.id));
+    assert.deepEqual(retained, [], 'closing the page also releases its document from the weight and warm-up caches');
     await s.film.seek(11.75);
     assert.equal((await now())[11], 'p11 0.75|tweaked', 'closed and opened again: the same page');
   } finally {
@@ -1074,12 +2160,17 @@ test('a drag\'s moment is drawn at once with what is there: a page not open is l
     const [pass] = shut;
     /* a drag passes over a page not open: drawn at once, without it; what is under it shows, and with that picture
        in the frame the page before it goes */
-    const passed = await s.film.page.evaluate(async (t) => {
+    const passed = await s.film.page.evaluate(async ({ t, pass }) => {
+      /* the film's asks to draw again, counted from the drag on (a small page can open before the test could look
+         again: on the Mac runner one opened between two round trips, and an ask counted only from then never came):
+         those made once the page is open */
+      window.askedOpen = 0;
+      window.__filmEditor.redraw = () => { if (document.querySelectorAll('iframe')[pass].contentWindow?.film) window.askedOpen += 1; };
       const whole = window.__filmEditor.canScrub(t);
       const t0 = performance.now();
       const drawn = await window.__filmEditor.watch(t, null, { scrub: true });
       return { whole, drawn, quick: performance.now() - t0 < 100 };
-    }, pass + 0.5);
+    }, { t: pass + 0.5, pass });
     /* drawn, and said to be without a page: whoever asked may have the whole picture of the moment to show */
     assert.deepEqual(passed, { whole: false, drawn: 'partial', quick: true });
     let now = await state();
@@ -1087,13 +2178,11 @@ test('a drag\'s moment is drawn at once with what is there: a page not open is l
     /* the page begins to open at that frame, with no wait for the drag to slow: the film says to draw again once it
        is open, and the next frame has it */
     const opened = await s.film.page.evaluate(async (at) => {
-      let again = 0;
-      window.__filmEditor.redraw = () => { again += 1; };
       const clock = window.filmHost?.now ?? performance.now.bind(performance);
       const t0 = clock();
-      while (!again && clock() - t0 < 5000) await new Promise((r) => setTimeout(r, 20));
+      while (!window.askedOpen && clock() - t0 < 5000) await new Promise((r) => setTimeout(r, 20));
       await window.__filmEditor.watch(at + 0.5, null, { scrub: true });
-      return again;
+      return window.askedOpen;
     }, pass);
     assert.ok(opened >= 1, 'the film asks for the moment to be drawn again once the page is open');
     now = await state();
@@ -1384,6 +2473,35 @@ async function middleColour(film) {
   }, png);
 }
 
+test('the first exact frame of a trimmed page shows the video frame its own seek awaited', { skip: !hasFfmpeg && 'no ffmpeg', timeout: 120_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'of-first-page-seek-'));
+  try {
+    execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'color=red:s=320x180:r=24:d=1',
+      '-f', 'lavfi', '-i', 'color=blue:s=320x180:r=24:d=1', '-filter_complex', '[0:v][1:v]concat=n=2:v=1:a=0',
+      '-c:v', 'libx264', '-g', '48', '-sc_threshold', '0', '-pix_fmt', 'yuv420p', join(dir, 'source.mp4')]);
+    writeFileSync(join(dir, 'page.html'), `<!doctype html><body style="margin:0">
+      <video id="v" muted preload="auto" src="source.mp4" style="width:320px;height:180px"></video>
+      <script>const v=document.querySelector('video'); window.film={width:320,height:180,duration:2,
+        ready:v.readyState>=2?Promise.resolve():new Promise(r=>v.addEventListener('loadeddata',r,{once:true})),
+        async frame(t){const target=(Math.floor(t*24)+0.5)/24;
+          if(Math.abs(v.currentTime-target)<0.00001)return;
+          const landed=new Promise(r=>v.addEventListener('seeked',r,{once:true}));v.currentTime=target;await landed;}};</script>`);
+    const clips = Array.from({ length: 6 }, (_, i) => {
+      const from = i % 2 ? 0.25 : 1.5;
+      return { id: 'page-' + i, src: 'page.html', at: i * 0.25, time: [from, from + 0.25] };
+    });
+    writeFileSync(join(dir, 'film.html'), filmHtml({ stage: { w: 320, h: 180 }, tracks: [{ clips }] }));
+    const s = await open(dir);
+    try {
+      for (let i = 0; i < clips.length; i++) {
+        await s.film.seek(i * 0.25);
+        const [red, , blue] = await middleColour(s.film);
+        assert.ok(i % 2 ? red - blue > 140 : blue - red > 140, `first frame of page ${i} has red ${red}, blue ${blue}`);
+      }
+    } finally { await s.close(); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('an edit that puts a new video on at the moment shown has its frame ready before the edit shows: the picture is never black for it', { skip: !hasFfmpeg && 'no ffmpeg', timeout: 120_000 }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'of-cue-'));
   execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'color=c=red:size=320x180:rate=10:duration=4', '-pix_fmt', 'yuv420p', join(dir, 'red.mp4')]);
@@ -1484,15 +2602,16 @@ window.seen.push(look());await new Promise((r)=>setTimeout(r,150));window.seen.p
 
 /**
  * Play the film in its page as Studio's preview does (src/../studio/server/bridge.js): a frame each refresh, on the
- * film's frame grid, for `seconds`, from film second 0. Says how long each frame took to draw (ms).
+ * film's frame grid, for `seconds` (or until `frames` were drawn, if sooner), from film second 0. Says how long each
+ * frame took to draw (ms).
  */
-async function playFor(film, seconds, fps = 30) {
-  return film.page.evaluate(async ([seconds, fps]) => {
+async function playFor(film, seconds, fps = 30, frames = 0) {
+  return film.page.evaluate(async ([seconds, fps, frames]) => {
     const clock = window.filmHost?.now ?? performance.now.bind(performance);
     const t0 = clock();
     const took = [];
     let last = -1;
-    while (clock() - t0 < seconds * 1000) {
+    while (clock() - t0 < seconds * 1000 && (!frames || took.length < frames)) {
       await new Promise((r) => requestAnimationFrame(r));
       const now = (clock() - t0) / 1000;
       const t = Math.floor((now + 1 / 60) * fps + 1e-6) / fps;
@@ -1503,7 +2622,7 @@ async function playFor(film, seconds, fps = 30) {
       took.push(clock() - s);
     }
     return took;
-  }, [seconds, fps]);
+  }, [seconds, fps, frames]);
 }
 
 test('fast clips play, preroll and scrub at the correct source time even beyond the browser rate limit', { skip: !hasFfmpeg && 'no ffmpeg', timeout: 120_000 }, async () => {
@@ -1607,6 +2726,123 @@ test('playing, a video plays by itself on the film\'s clock, not sought frame by
   }
 });
 
+test('playing into a trimmed end never displays an earlier source frame', { skip: !hasFfmpeg && 'no ffmpeg', timeout: 60_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'of-roll-trim-order-'));
+  execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc=size=160x90:rate=60000/1001:duration=4', '-pix_fmt', 'yuv420p', '-g', '15', join(dir, 'clip.mp4')]);
+  writeFileSync(join(dir, 'film.html'), filmHtml({ stage: { w: 160, h: 90 }, tracks: [{ clips: [
+    { id: 'clip', src: 'clip.mp4', time: [1, 3] },
+  ] }] }));
+  const s = await open(dir);
+  try {
+    await s.film.page.evaluate(async () => {
+      await window.__filmEditor.watch(0);
+      const v = document.getElementById('clip');
+      const clock = window.filmHost.now;
+      const started = clock();
+      window.trimOrder = { recording: true, frames: [] };
+      const note = (_now, meta) => {
+        if (window.trimOrder.recording) window.trimOrder.frames.push({ film: (clock() - started) / 1000, media: meta.mediaTime, paused: v.paused });
+        v.requestVideoFrameCallback(note);
+      };
+      v.requestVideoFrameCallback(note);
+    });
+    await playFor(s.film, 1.96, 60000 / 1001);
+    const frames = await s.film.page.evaluate(() => {
+      window.trimOrder.recording = false;
+      document.getElementById('clip').pause();
+      return window.trimOrder.frames;
+    });
+    assert.ok(frames.length >= 60, `expected real playback, got only ${frames.length} presented frames`);
+    const period = 1001 / 60000;
+    const backwards = [];
+    for (let i = 1; i < frames.length; i++) {
+      const delta = frames[i].media - frames[i - 1].media;
+      if (frames[i].film > 1.5 && delta < -period * 0.1) backwards.push({ before: frames[i - 1], after: frames[i], deltaFrames: delta / period });
+    }
+    assert.deepEqual(backwards, [], 'forward 1x playback must not step back at the continuous-to-trimmed handoff');
+  } finally {
+    await s.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+for (const speed of [1, 0.25]) {
+  test(`a short loop at a trimmed end returns to its first picture at ${speed}×`, { skip: !hasFfmpeg && 'no ffmpeg', timeout: 60_000 }, async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'of-roll-trim-loop-'));
+    execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc=size=160x90:rate=60:duration=4', '-pix_fmt', 'yuv420p', '-g', '15', join(dir, 'clip.mp4')]);
+    writeFileSync(join(dir, 'film.html'), filmHtml({ stage: { w: 160, h: 90 }, tracks: [{ clips: [
+      { id: 'clip', src: 'clip.mp4', time: [1, 3], speed },
+    ] }] }));
+    const s = await open(dir);
+    try {
+      const frames = await s.film.page.evaluate(async speed => {
+        const v = document.getElementById('clip');
+        const { watch } = window.__filmEditor;
+        // The bridge asks for the next display tick while the clock is one tick behind.
+        // Looping starts a new playback line without a stopped seek in between.
+        const ticks = speed === 1 ? [116, 117] : [475, 476, 477, 478, 479];
+        await watch(ticks[0] / 60);
+        const frames = [];
+        for (const tick of [...ticks, ...ticks]) {
+          await watch(tick / 60, { rate: 1, now: (tick - 1) / 60 });
+          if (v.seeking) await new Promise(done => v.addEventListener('seeked', done, { once: true }));
+          const frame = new VideoFrame(v);
+          frames.push(Math.round(frame.timestamp * 60 / 1e6));
+          frame.close();
+        }
+        return frames;
+      }, speed);
+      const expected = speed === 1 ? [176, 177] : [178, 179, 179, 179, 179];
+      assert.deepEqual(frames, [...expected, ...expected]);
+    } finally {
+      await s.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
+test('a short preview keeps the two-frame lead already shown at a cut until the timeline catches up', { skip: !hasFfmpeg && 'no ffmpeg', timeout: 60_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'of-roll-lead-'));
+  execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=160x90:rate=30:duration=3', '-g', '10', join(dir, 'clip.mp4')]);
+  writeFileSync(join(dir, 'film.html'), filmHtml({ stage: { w: 160, h: 90 }, tracks: [{ clips: [
+    { id: 'before', src: 'clip.mp4', time: [0, 1] },
+    { id: 'after', src: 'clip.mp4', at: 1, time: [2, 3] },
+  ] }] }));
+  const s = await open(dir);
+  try {
+    const result = await s.film.page.evaluate(async () => {
+      const v = document.getElementById('before');
+      const next = document.getElementById('after');
+      const { watch } = window.__filmEditor;
+      const sought = el => el.seeking ? new Promise(done => el.addEventListener('seeked', done, { once: true })) : Promise.resolve();
+      const frame = el => {
+        const image = new VideoFrame(el);
+        try { return Math.round(image.timestamp * 30 / 1e6); } finally { image.close(); }
+      };
+      await watch(0.7);
+      await watch(0.7, { rate: 1, now: 0.7 });
+      await Promise.all([v.play(), sought(next)]);
+      // Simulate a rolling decoder two pictures ahead of the first guarded draw.
+      v.currentTime = 0.94;
+      await sought(v);
+      const frames = [frame(v)];
+      for (const tick of [26, 27, 28, 29]) {
+        await watch(tick / 30, { rate: 1, now: tick / 30 });
+        await sought(v);
+        frames.push(frame(v));
+      }
+      await watch(1, { rate: 1, now: 1 });
+      return { frames, incoming: frame(next), visible: [v.style.visibility, next.style.visibility] };
+    });
+    assert.deepEqual(result.frames, [28, 28, 28, 28, 29]);
+    assert.equal(result.incoming, 60);
+    assert.deepEqual(result.visible, ['hidden', 'visible']);
+  } finally {
+    await s.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('playback skips the removed frames between two cuts of the same video', { skip: !hasFfmpeg && 'no ffmpeg', timeout: 60_000 }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'of-roll-trim-'));
   execFileSync('ffmpeg', ['-v', 'error',
@@ -1631,8 +2867,12 @@ test('playback skips the removed frames between two cuts of the same video', { s
         return [...ctx.getImageData(80, 45, 1, 1).data].slice(0, 3);
       };
       await window.__filmEditor.watch(0.8);
+      // Exercise steady playback with a presented frame and two closely spaced draws.
+      // A slow first frame would otherwise keep the conservative trim guard by accident.
+      const presented = new Promise((done) => before.requestVideoFrameCallback(done));
       await watch(0.8);
-      await Promise.all([before.play(), sought(after)]);
+      await Promise.all([before.play(), presented, sought(after)]);
+      await watch(0.83);
       /* A small lead doesn't justify a normal drift seek, but would let the red frames reach the screen early. */
       before.currentTime = 0.95;
       await sought(before);
@@ -1725,7 +2965,9 @@ window.film = {
       window.seeks = 0;
       v.addEventListener('seeking', () => { window.seeks += 1; });
     });
-    const took = await playFor(s.film, 2);
+    /* forty frames and more, however fast this machine draws them: the Mac runner drew 35 to 39 in the two seconds this
+       played for before (its animation frames slower, the video's first frames longer to come) */
+    const took = await playFor(s.film, 3.5, 30, 45);
     const playing = await s.film.page.evaluate(() => {
       const page = document.getElementById('page').contentWindow;
       const v = page.document.getElementById('v');
@@ -1789,6 +3031,42 @@ window.film = {
     for (let i = 16; i < 30; i++) assert.ok(pictures[i].equals(pictures[15]), `frame ${15 + i}, held, is frame 30's picture`);
   } finally {
     await s.close();
+  }
+});
+
+test('an advancing preview parks covered video and hands back a running source before the end', {
+  skip: !hasFfmpeg && 'no ffmpeg', timeout: 60_000,
+}, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'of-render-handover-'));
+  execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=320x180:r=30:d=5',
+    '-g', '15', '-pix_fmt', 'yuv420p', join(dir, 'source.mp4')]);
+  writeFileSync(join(dir, 'film.html'), filmHtml({ stage: { w: 320, h: 180 },
+    tracks: [{ clips: [{ id: 'shot', src: 'source.mp4', time: [0, 5] }] }] }));
+  const s = await open(dir);
+  try {
+    const result = await s.film.page.evaluate(async () => {
+      const editor = window.__filmEditor;
+      const source = document.getElementById('shot');
+      await editor.watch(.05);
+      editor.renders([{ a: 0, b: 3.5, src: 'source.mp4' }]);
+      const now = window.filmHost.now, start = now();
+      let parked = 0, warmed = 0, live = 0;
+      while (now()-start < 3900) {
+        await new Promise(done => requestAnimationFrame(done));
+        const t = .05+(now()-start)/1000;
+        await editor.watch(t, { rate: 1, now: t });
+        if (t > .5 && t < 2.5 && editor.rendering() && source.paused) parked++;
+        if (t > 3.2 && t < 3.5 && editor.rendering() && !source.paused) warmed++;
+        if (t > 3.6 && !editor.rendering() && !source.paused && Math.abs(source.currentTime-t)<.2) live++;
+      }
+      await editor.watch(1.25);
+      return { parked, warmed, live, paused: source.paused, time: source.currentTime };
+    });
+    assert.ok(result.parked && result.warmed && result.live, JSON.stringify(result));
+    assert.ok(result.paused && Math.abs(result.time-1.25)<.04, JSON.stringify(result));
+  } finally {
+    await s.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -1988,10 +3266,56 @@ c2
     assert.equal(two.pop.translate, '0px 18px', 'its animation 0.1 s in, from its timestamp');
     assert.equal((await at(3.5))[0].ana.opacity, '1');
     assert.deepEqual(await at(4.5), [], 'after its end');
+    assert.equal((await at(1.9))[0].id, 'c1', 'a jump back from a gap');
+    assert.equal((await at(2))[0].id, 'c2', 'the next cue starts exactly where the previous one ended');
     assert.equal(s.film.meta.duration, 6, 'a caption track is not the film\'s length');
   } finally {
     await s.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a caption background covers every wrapped line and stays narrow for short text', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'of-caption-wrap-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(join(dir, 'bg.html'), page('bg', 4));
+  writeFileSync(join(dir, 'text.vtt'), `WEBVTT
+
+STYLE
+::cue { --box: #ff0; --box-pad: 2px 8px; --size: 18px; }
+
+00:00:00.000 --> 00:00:01.000 size:60%
+These words need more than one line
+
+00:00:01.000 --> 00:00:02.000 size:60%
+First line
+Second line
+
+00:00:02.000 --> 00:00:03.000 size:60%
+oneLongWordWithoutAnySpaces
+
+00:00:03.000 --> 00:00:04.000 size:60%
+Short
+`);
+  const timeline = filmHtml({ stage: { w: 320, h: 180 }, tracks: [
+    { clips: [], captions: { src: 'text.vtt' } }, { clips: [{ id: 'bg', src: 'bg.html' }] },
+  ] });
+  const { film, close } = await open(dir, { timeline });
+  t.after(() => close());
+  for (const time of [0.5, 1.5, 2.5, 3.5]) {
+    await film.seek(time);
+    const { cue, bg, words, color } = await film.page.locator('.cue-text').evaluate(el => ({
+      cue: el.parentElement.getBoundingClientRect().toJSON(),
+      bg: el.getBoundingClientRect().toJSON(),
+      words: el.querySelector('.cue-words').getBoundingClientRect().toJSON(),
+      color: getComputedStyle(el).backgroundColor,
+    }));
+    assert.equal(color, 'rgb(255, 255, 0)');
+    assert.equal(words.height > 30, time < 3, 'the first three cues wrap');
+    assert.ok(bg.top <= words.top - 2 && bg.bottom >= words.bottom + 2, 'the background covers all lines and their padding');
+    assert.ok(bg.left >= cue.left && bg.right <= cue.right, 'padding fits inside the cue width');
+    assert.equal(bg.width, words.width + 16, 'the background follows the words');
+    if (time > 3) assert.ok(bg.width < cue.width, 'short text keeps a compact background');
   }
 });
 
@@ -2013,6 +3337,31 @@ test('a clip that is not on draws none of its filter (Chromium paints a hidden e
     await s.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('an animated AVIF uses the clip clock for forward and backward seeks', { timeout: 60_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'of-avif-'));
+  try {
+    /* Two 32×32 pictures encoded at 5 fps, red then blue. */
+    cpSync(new URL('../test/animation/two-frames.avif', import.meta.url), join(dir, 'two.avif'));
+    writeFileSync(join(dir, 'film.html'), filmHtml({ stage: { w: 32, h: 32 }, tracks: [
+      { clips: [{ id: 'picture', src: 'two.avif', time: [0, 1] }] },
+    ] }));
+    const s = await open(dir);
+    try {
+      for (const [time, red] of [[0.01, true], [0.25, false], [0.42, true], [0.25, false]]) {
+        await s.film.seek(time);
+        const sample = await s.film.page.locator('#picture').evaluate((el) => {
+          const canvas = document.createElement('canvas');
+          const context = canvas.getContext('2d');
+          context.drawImage(el, 0, 0);
+          const [r, , b] = context.getImageData(16, 16, 1, 1).data;
+          return { locked: el.src.startsWith('blob:'), red: r > b };
+        });
+        assert.deepEqual(sample, { locked: true, red });
+      }
+    } finally { await s.close(); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('a moving picture (a GIF) shows the frame its own timing has at the clip\'s time, looping as the file says: the same t, the same frame', { skip: !hasFfmpeg && 'no ffmpeg', timeout: 60_000 }, async () => {
@@ -2099,5 +3448,233 @@ test('a module without a network buffer is retried with the page; a permanent fa
     await browser.close();
     await site.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('an exact frame reports a broken visible remote image after letting the page draw its fallback', { timeout: 30000 }, async (t) => {
+  const server = createServer((_req, res) => { res.writeHead(404); res.end(); });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const dir = mkdtempSync(join(tmpdir(), 'of-network-image-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const photo = 'http://127.0.0.1:' + server.address().port + '/photo.png?token=private-test';
+  writeFileSync(join(dir, 'scene.html'), `<body style="margin:0"><img id="photo" style="width:120px;height:65px" src="${photo}"><div id="cover" style="position:absolute;inset:0;background:teal"></div>
+    <script>window.film={duration:2,width:320,height:180,frame(t){photo.hidden=t<0.5;cover.hidden=t<0.5||t>=1}}</script></body>`);
+  writeFileSync(join(dir, 'film.html'), filmHtml({ stage: { w: 320, h: 180 }, tracks: [
+    { clips: [{ id: 'online-title', src: 'scene.html', time: [0, 2] }] },
+  ] }));
+  const opened = await open(dir);
+  try {
+    await opened.film.seek(0.25);
+    await opened.film.seek(0.75);
+    await assert.rejects(opened.film.seek(1.25), /online-title.*visible image could not load: http:\/\/127\.0\.0\.1:\d+\/photo\.png/);
+    await opened.film.seek(0.5);
+  } finally { await opened.close(); }
+});
+
+test('Mac WebM seeks use the stored timestamp for a nominal frame but preserve off-grid times and VFR holds', { skip: process.platform !== 'darwin' || !hasFfmpeg, timeout: 60_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'of-packet-rounding-'));
+  const source = join(dir, 'source.webm');
+  try {
+    execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=160x90:rate=24:duration=0.5',
+      '-c:v', 'libvpx-vp9', '-threads', '1', '-deadline', 'realtime', source]);
+    for (const held of [false, true]) {
+      const file = held ? 'held.webm' : 'source.webm';
+      if (held) {
+        const hold = "setts=pts='PTS+if(gte(N,7),83,0)':dts='DTS+if(gte(N,7),83,0)'";
+        execFileSync('ffmpeg', ['-v', 'error', '-i', source, '-map', '0:v:0', '-c', 'copy', '-bsf:v', hold, join(dir, file)]);
+      }
+      writeFileSync(join(dir, 'film.html'), filmHtml({ stage: { w: 160, h: 90 }, tracks: [{ clips: [{ id: 'v', src: file }] }] }));
+      const film = await open(dir);
+      try {
+        for (const [time, pts] of [[0, 0], [1 / 24, 42000], [0.0412, 0], [4 / 24, 167000], [7 / 24, held ? 250000 : 292000], [0.2912, 250000], [1 / 24, 42000]]) {
+          await film.film.seek(time);
+          const captured = await film.film.page.locator('#v').evaluate((video) => {
+            const frame = new VideoFrame(video);
+            try { return frame.timestamp; } finally { frame.close(); }
+          });
+          assert.equal(captured, pts, file + ' at ' + time);
+        }
+      } finally { await film.close(); }
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('Mac exact video retries keep the second half-speed frame after two missing presentation callbacks', { skip: process.platform !== 'darwin' || !hasFfmpeg, timeout: 30_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'of-retry-picture-'));
+  try {
+    execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=96x54:r=120000/1001:d=1',
+      '-c:v', 'libx264', '-threads', '1', '-bf', '0', '-pix_fmt', 'yuv420p', '-video_track_timescale', '120000', join(dir, 'a.mp4')]);
+    writeFileSync(join(dir, 'film.html'), filmHtml({ stage: { w: 96, h: 54 }, tracks: [{ clips: [
+      { id: 'cut', src: 'a.mp4', time: [0.25, 0.75], speed: 0.5 },
+    ] }] }));
+    const session = await open(dir);
+    try {
+      await session.film.seek(0);
+      await session.film.page.locator('#cut').evaluate((v) => {
+        const real = v.requestVideoFrameCallback.bind(v);
+        window.retrySeeks = [];
+        v.addEventListener('seeking', () => window.retrySeeks.push(v.currentTime));
+        // A separate observer may request the same presentation. Suppress both seek attempts by time of delivery.
+        v.requestVideoFrameCallback = (callback) => real((...args) => { if (window.retrySeeks.length >= 3) callback(...args); });
+      });
+      // The target is 258333 μs. A 500 μs retry crosses into picture 31 at 258592 μs.
+      await session.film.seek(1 / 60);
+      const { seeks, stamp } = await session.film.page.locator('#cut').evaluate((v) => {
+        const frame = new VideoFrame(v);
+        try { return { seeks: window.retrySeeks, stamp: frame.timestamp }; } finally { frame.close(); }
+      });
+      assert.equal(seeks.length, 3, 'both retries were exercised');
+      assert.equal(stamp, 250250, 'picture 30 after retries at ' + seeks);
+    } finally { await session.close(); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('Mac preview and export seek the stored WebM packet behind a MOV without moving an off-grid edit', {
+  skip: process.platform !== 'darwin' || !hasFfmpeg, timeout: 60_000,
+}, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'of-alpha-clock-'));
+  try {
+    const source = join(dir, 'source.mov');
+    const vp9 = join(dir, '.openfilm', 'cache', 'seek', '012345abcdef.webm');
+    mkdirSync(join(dir, '.openfilm', 'cache', 'seek'), { recursive: true });
+    execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=160x90:rate=24:duration=0.5',
+      '-c:v', 'libx264', '-threads', '1', '-video_track_timescale', '24000', source]);
+    execFileSync('ffmpeg', ['-v', 'error', '-i', source, '-c:v', 'libvpx-vp9', '-threads', '1', '-deadline', 'realtime', vp9]);
+    writeFileSync(join(dir, 'film.html'), filmHtml({ stage: { w: 160, h: 90 }, tracks: [{ clips: [{ id: 'v', src: 'source.mov' }] }] }));
+    const film = await open(dir, { swap: file => file === source ? vp9 : null });
+    try {
+      for (const preview of [false, true]) {
+        for (const [time, pts] of [[0, 0], [1 / 24, 42000], [0.0412, 0], [4 / 24, 167000], [7 / 24, 292000], [0.2912, 250000]]) {
+          if (preview) await film.film.page.evaluate(t => window.__filmEditor.watch(t), time);
+          else await film.film.seek(time);
+          const frame = await film.film.page.locator('#v').evaluate(v => {
+            const decoded = new VideoFrame(v);
+            try { return decoded.timestamp; } finally { decoded.close(); }
+          });
+          assert.equal(frame, pts, (preview ? 'preview' : 'export') + ' at ' + time);
+        }
+      }
+    } finally { await film.close(); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('Mac paused preview lets a nested timeline correct its expired picture at frame 32', { skip: process.platform !== 'darwin' || !hasFfmpeg, timeout: 30_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'of-nested-picture-'));
+  try {
+    const sub = join(dir, 'timelines', 'sub'), stage = { w: 96, h: 54 };
+    mkdirSync(sub, { recursive: true });
+    execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=96x54:r=30:d=4',
+      '-c:v', 'libx264', '-threads', '1', '-g', '30', '-bf', '0', '-pix_fmt', 'yuv420p', '-video_track_timescale', '15360', join(sub, 'clock.mp4')]);
+    writeFileSync(join(sub, 'film.html'), filmHtml({ stage, tracks: [{ clips: [
+      { id: 'first', src: 'clock.mp4', time: [1, 2.5] }, { id: 'last', src: 'clock.mp4', at: 1.5, time: [0, 0.5] },
+    ] }] }));
+    writeFileSync(join(dir, 'film.html'), filmHtml({ stage, tracks: [{ clips: [
+      { id: 'subfilm', src: 'timelines/sub/film.html', time: [0, 2] },
+    ] }] }));
+    const session = await open(dir);
+    try {
+      const pictures = await session.film.page.evaluate(async () => {
+        // A top-level film.seek() is an export draw. Only the live parent steers the child's media.
+        const watch = t => window.__filmEditor.watch(t);
+        await watch(30 / 30);
+        const child = document.getElementById('subfilm').contentWindow;
+        const video = child.document.getElementById('first');
+        const seeks = [], results = [];
+        video.addEventListener('seeking', () => seeks.push(video.currentTime));
+        for (const i of [31, 32, 33]) {
+          const before = child.__filmVideos();
+          const ready = await watch(i / 30);
+          const after = child.__filmVideos(), frame = new child.VideoFrame(video);
+          results.push({ ready, stamp: frame.timestamp, at: video.currentTime, seeks: seeks.splice(0),
+            shown: after.shown - before.shown, unshown: after.unshown - before.unshown });
+          frame.close();
+        }
+        return results;
+      });
+      assert.deepEqual(pictures.map(p => p.stamp), [2033333, 2066667, 2100000], JSON.stringify(pictures));
+      assert.ok(pictures.every(p => p.ready === true && p.shown === 1 && p.unshown === 0), JSON.stringify(pictures));
+      const edge = pictures[1];
+      assert.ok(edge.seeks.some(t => t > 62 / 30 + 0.001), 'the corrected picture was resubmitted: ' + edge.seeks);
+      assert.ok(edge.seeks.every(t => t < 63 / 30) && Math.abs(edge.at - 62 / 30) < 4e-6);
+    } finally { await session.close(); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('Mac nested preview never resubmits an obsolete correction after the parent cut', { skip: process.platform !== 'darwin' || !hasFfmpeg, timeout: 30_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'of-nested-picture-'));
+  try {
+    const sub = join(dir, 'timelines', 'sub'), stage = { w: 96, h: 54 };
+    mkdirSync(sub, { recursive: true });
+    execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=96x54:r=30:d=4',
+      '-c:v', 'libx264', '-threads', '1', '-g', '30', '-bf', '0', '-pix_fmt', 'yuv420p', '-video_track_timescale', '15360', join(sub, 'clock.mp4')]);
+    writeFileSync(join(sub, 'film.html'), filmHtml({ stage, tracks: [{ clips: [
+      { id: 'first', src: 'clock.mp4', time: [1, 2.5] }, { id: 'last', src: 'clock.mp4', at: 1.5, time: [0, 0.5] },
+    ] }] }));
+    writeFileSync(join(dir, 'title.html'), page('end', 1));
+    writeFileSync(join(dir, 'film.html'), filmHtml({ stage, tracks: [{ clips: [
+      { id: 'subfilm', src: 'timelines/sub/film.html', time: [0, 2] }, { id: 'end', src: 'title.html', at: 2 },
+    ] }] }));
+    const session = await open(dir);
+    try {
+      const result = await session.film.page.evaluate(async () => {
+        const watch = t => window.__filmEditor.watch(t);
+        await watch(31 / 30);
+        const child = document.getElementById('subfilm').contentWindow;
+        const video = child.document.getElementById('first');
+        let changed = null;
+        const lateWrites = [];
+        // Move the parent past the child exactly when the correction visits the middle of the packet.
+        // The old child no longer draws, so its own draw count stays unchanged.
+        video.addEventListener('seeking', () => {
+          if (changed) lateWrites.push(video.currentTime);
+          else if (video.currentTime > 62 / 30 + 0.001) changed = watch(2.25);
+        });
+        const old = await watch(32 / 30);
+        const current = await changed;
+        return { old, current, lateWrites };
+      });
+      assert.deepEqual(result, { old: false, current: true, lateWrites: [] });
+    } finally { await session.close(); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a failed remote decode identifies the visible resource without its signed query', { timeout: 60000 }, async (t) => {
+  const server = createServer((req, res) => {
+    const font = req.url.startsWith('/title.');
+    res.writeHead(req.url.startsWith('/missing.') ? 503 : 200, {
+      'access-control-allow-origin': '*', 'content-type': font ? 'font/woff2' : 'image/png',
+    });
+    res.end('invalid bytes');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const root = mkdtempSync(join(tmpdir(), 'of-page-decode-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const origin = 'http://127.0.0.1:' + server.address().port;
+  const site = await serve(root);
+  t.after(() => site.close());
+  const browser = await launch();
+  t.after(() => browser.close());
+  for (const [file, expected] of [['title.woff2', 'font-decode'], ['photo.png', 'visible image'], ['missing.png', '503']]) {
+    const src = origin + '/' + file + '?signature=private-example';
+    const draw = file === 'title.woff2'
+      ? `await new FontFace("Heading", 'url("${src}")').load()`
+      : `const image = document.querySelector('img'); image.src = '${src}'; await image.decode()`;
+    writeFileSync(join(root, 'scene.html'), `<body style="margin:0"><img width="140" height="80">
+      <script>window.film={duration:2,width:320,height:180,async frame(){${draw}}}</script></body>`);
+    writeFileSync(join(root, 'film.html'), filmHtml({ stage: { w: 320, h: 180 }, tracks: [
+      { clips: [{ id: 'caption', src: 'scene.html', time: [0, 2] }] },
+    ] }));
+    const movie = await FilmPage.open(browser, site.url, 'film.html');
+    try {
+      await assert.rejects(movie.seek(0.25), error => {
+        assert.deepEqual(error.pageFrameFailure, { clip: 'caption', source: 'scene.html', time: 0.25 });
+        assert.ok(error.message.includes(expected), error.message);
+        assert.ok(error.message.includes(origin + '/' + file), error.message);
+        assert.doesNotMatch(error.message, /signature|private-example/);
+        return true;
+      });
+    } finally { await movie.close(); }
   }
 });

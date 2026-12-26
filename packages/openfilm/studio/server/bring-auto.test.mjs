@@ -20,6 +20,17 @@ const file = (path, size) => { writeFileSync(path, Buffer.alloc(size, 7)); retur
 const noClone = async () => { throw Object.assign(new Error('no clones here'), { code: 'ENOTSUP' }); };
 const otherDisk = async () => { throw Object.assign(new Error('another disk'), { code: 'EXDEV' }); };
 
+test('a folder cannot be copied or linked into itself or a descendant', async () => {
+  const root = project();
+  try {
+    for (const mode of ['copy', 'link', 'auto']) {
+      for (const source of [root, join(root, 'assets')]) {
+        await assert.rejects(bringIn(root, 'assets', [source], mode), /inside itself/);
+      }
+    }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test('unasked, media comes in as a file of the project\'s own when that takes no room: a clone', async () => {
   const root = project();
   const from = file(join(outside(), 'clip.mp4'), 5000);
@@ -118,3 +129,6 @@ test('a folder cloned on a Mac\'s own disk is the project\'s own, without its hi
   assert.equal(lstatSync(join(root, 'assets', 'shoot', '.DS_Store'), { throwIfNoEntry: false }), undefined);
   assert.equal(lstatSync(join(root, 'assets', 'shoot', 'day1', '.hidden.mp4'), { throwIfNoEntry: false }), undefined);
 });
+
+/* media brought into a timeline, a part of its project as a plugin declares, is the product's test:
+   e2e/studio/server/bring-auto.test.mjs */

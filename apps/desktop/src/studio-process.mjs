@@ -19,21 +19,28 @@
  *   ← { type: 'released', id }                       they have
  *   ← { type: 'account:read', id }                   read the Services account for the built-in agent
  *   → { type: 'account', id, account | error }       credentials, only on this private process channel
+ *   → { type: 'account:changed' }                    invalidate the desktop account view on every switch
+ *   → { type: 'account:removed', id }                stop work using a removed credential
  *   → { type: 'secrets:read' }                       as it starts: Studio's own key and its keys' vault
- *   ← { type: 'secrets', key?, vault? }              (studio-secrets.mjs), on this channel only; none: keys plain
+ *   ← { type: 'ffmpeg:setup', error }                 the pending desktop installation ended; null on success
+ *   ← { type: 'secrets', preparingFfmpeg, key?, vault? }              (studio-secrets.mjs), on this channel only; none: keys plain
  *
  * With them, Studio's key lives in memory only (run.json names the agents' key: `keepKey`) and the person's service
  * keys are sealed in providers.json with the vault (the `openfilm` package's keys.mjs).
  */
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
+import { configureRepositoryProxy } from './repository-proxy.mjs';
+import { watchShellInstallation } from './installed-shell.mjs';
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { startStudio, vaultSealer } from 'openfilm/server';
-import { desktopAccount } from 'openfilm/desktop-account';
-import { launch } from 'openfilm/browser';
+import { desktopAccount, onDesktopAccountChanged, onDesktopAccountRemoved } from 'openfilm/desktop-account';
+import { beginHeadlessInstallation, launch } from 'openfilm/browser';
 import { recordProblem } from 'openfilm/problems';
+import { ffmpegInstallation, ffmpegOnPath, probeFfmpeg } from './ffmpeg-runtime.mjs';
 import { nodeProgram } from 'openfilm/node-program';
+import { watchExportActivity } from './keep-awake.mjs';
 
 process.on('uncaughtExceptionMonitor', (error, origin) => {
   recordProblem({ area: 'studio', step: origin, what: `${error?.name ?? 'Error'}: ${error?.message ?? String(error)}`, code: error?.code });
@@ -41,6 +48,14 @@ process.on('uncaughtExceptionMonitor', (error, origin) => {
 
 const parent = process.parentPort;
 const send = (message) => parent.postMessage(message);
+onDesktopAccountChanged(() => send({ type: 'account:changed' }));
+onDesktopAccountRemoved(id => send({ type: 'account:removed', id }));
+
+const installation = ffmpegInstallation(() => {
+  if (!ffmpegOnPath(process.env.PATH)) return false;
+  send({ type: 'ffmpeg', found: true });
+  return true;
+});
 
 /** Studio's own key and its keys' vault, from the main process (none: the keychain is not there, or did not open) */
 const secrets = new Promise((resolve) => {
@@ -65,13 +80,15 @@ const hearing = new Map();
 /** the folders being let go of before a rename, by id */
 const releasing = new Map();
 parent.on('message', ({ data }) => {
+  if (data?.type === 'repository-proxy') configureRepositoryProxy(data.value);
+  if (data?.type === 'ffmpeg:setup') installation.finish(data.error);
   if (data?.type === 'quit') void stop();
   if (data?.type === 'working' && Array.isArray(data.folders)) working = data.folders.filter((f) => typeof f === 'string');
   if (data?.type === 'answer-part' && typeof data.delta === 'string') hearing.get(data.id)?.(data.delta);
   if (data?.type === 'answer') asking.get(data.id)?.(data);
   if (data?.type === 'released') releasing.get(data.id)?.();
   if (data?.type === 'account:read') {
-    void desktopAccount({ fresh: data.fresh === true, strict: true }).then(
+    void desktopAccount({ fresh: data.fresh === true, overview: data.overview === true, strict: true }).then(
       (account) => send({ type: 'account', id: data.id, account }),
       () => send({ type: 'account', id: data.id, error: 'The OpenFilm account could not be read.' }),
     );
@@ -80,12 +97,14 @@ parent.on('message', ({ data }) => {
 
 /**
  * One question answered by the person's agent's own model (the main process picks the agent and asks it, with no
- * chat): Studio's own work that needs a model, such as translating subtitles.
+ * chat): Studio's own work that needs a model, such as translating subtitles. `light`: quick work, at the model's
+ * lightest thinking unless `model` names an effort.
  * @param {string} text @param {AbortSignal} [signal] @param {import('./studio.mjs').WritingModel} [model]
  * @param {import('./studio.mjs').WritingImage[]} [images] @param {(piece: string) => void} [onText] each piece as it comes
+ * @param {{ light?: boolean }} [how]
  * @returns {Promise<string>}
  */
-function askAgent(text, signal, model, images, onText) {
+function askAgent(text, signal, model, images, onText, { light = false } = {}) {
   const id = randomUUID();
   return new Promise((resolve, reject) => {
     const cancel = () => { asking.delete(id); hearing.delete(id); send({ type: 'ask-cancel', id }); reject(signal?.reason ?? new Error('stopped')); };
@@ -98,7 +117,7 @@ function askAgent(text, signal, model, images, onText) {
       else reject(Object.assign(new Error(String(answer.error ?? 'The agent did not answer.')), answer.code ? { code: answer.code } : {}));
     });
     signal?.addEventListener('abort', cancel, { once: true });
-    send({ type: 'ask', id, text, model, images, ...(onText ? { stream: true } : {}) });
+    send({ type: 'ask', id, text, model, images, ...(onText ? { stream: true } : {}), ...(light ? { light: true } : {}) });
   });
 }
 
@@ -118,17 +137,26 @@ function release(folder) {
 }
 const RELEASE_WAIT_MS = 5000;
 
+// An export can arrive while the first launch is still checking for a missing shell.
+// Register before Studio is reachable. The probe and installer share one deadline.
+const finish = process.platform === 'darwin' || process.platform === 'win32' ? beginHeadlessInstallation() : null;
 const port = Number(process.env.OPENFILM_STUDIO_PORT);
 try {
-  const { key, vault } = await secrets;
+  const { key, vault, preparingFfmpeg, repositoryProxy } = await secrets;
+  if (repositoryProxy) configureRepositoryProxy(repositoryProxy);
   studio = await startStudio({
     ...(key && vault ? { key, keepKey: true, sealer: vaultSealer(Buffer.from(vault, 'hex')) } : {}),
     port: Number.isInteger(port) ? port : 0,
     advertise: true,
+    ...(preparingFfmpeg ? { waitForFfmpeg: installation.wait } : {}),
     openBrowser: (url) => send({ type: 'open', url }),
     /* another app (or `openfilm open`) asked this Studio to stop: the window still needs it, so it stays and says so */
     stays: true,
     working: () => working,
+    onPluginEvent: watchExportActivity(
+      (active) => send({ type: 'exports-active', active }),
+      (project) => send({ type: 'export-completed', project }),
+    ),
     askAgent,
     /* the person's own Studio: it keeps the record of their media up to date (media-index.mjs) */
     indexMedia: true,
@@ -142,21 +170,42 @@ try {
   process.exit(1);
 }
 
-send({ type: 'ffmpeg', found: ['ffmpeg', 'ffprobe'].every((bin) => !spawnSync(bin, ['-version'], { stdio: 'ignore', windowsHide: true }).error) });
+const found = await probeFfmpeg(process.env.PATH);
+if (!stopping) send({ type: 'ffmpeg', found });
 
 /* Studio draws pages' pictures in Playwright's headless browser: download it once, the first time (about 100 MB) */
-try {
-  await (await launch()).close();
-  send({ type: 'browser', state: 'ready' });
+if (!stopping) try {
+  const browser = await launch();
+  finish?.(null);
+  // The verified launch already released the exports.
+  if (finish) void browser.close().catch(() => {});
+  else await browser.close();
+  if (!stopping) send({ type: 'browser', state: 'ready' });
 } catch (e) {
-  if (!/Executable doesn't exist/.test(e?.message ?? '')) send({ type: 'browser', state: 'failed', message: e?.message ?? String(e) });
-  else {
+  if (stopping) {
+    finish?.('Studio is closing');
+  } else if (!/Executable doesn't exist/.test(e?.message ?? '')) {
+    // An unrelated probe failure never starts an installer. Let exports try their own launch.
+    finish?.(null);
+    send({ type: 'browser', state: 'failed', message: e?.message ?? String(e) });
+  } else {
     send({ type: 'browser', state: 'downloading' });
-    const openfilm = dirname(createRequire(import.meta.url).resolve('openfilm/package.json'));
-    const cli = join(dirname(createRequire(join(openfilm, 'package.json')).resolve('playwright-core/package.json')), 'cli.js');
-    const node = nodeProgram();
-    const child = spawn(node.command, [node.file(cli), 'install', 'chromium-headless-shell'], { env: node.env, stdio: 'ignore', windowsHide: true });
-    child.once('exit', (code) => send(code === 0 ? { type: 'browser', state: 'ready' } : { type: 'browser', state: 'failed', message: `the download stopped (${code})` }));
-    child.once('error', (error) => send({ type: 'browser', state: 'failed', message: error.message }));
+    const report = (message) => {
+      finish?.(message);
+      if (!stopping) send(message === null ? { type: 'browser', state: 'ready' } : { type: 'browser', state: 'failed', message });
+    };
+    try {
+      const openfilm = dirname(createRequire(import.meta.url).resolve('openfilm/package.json'));
+      const cli = join(dirname(createRequire(join(openfilm, 'package.json')).resolve('playwright-core/package.json')), 'cli.js');
+      const node = nodeProgram();
+      const child = spawn(node.command, [node.file(cli), 'install', 'chromium-headless-shell'], {
+        env: node.env, stdio: finish ? ['ignore', 'pipe', 'ignore'] : 'ignore', windowsHide: true,
+      });
+      const probe = async () => stopping ? null : launch();
+      watchShellInstallation(child, finish ? probe : null, report);
+    } catch (error) {
+      if (!finish) throw error;
+      report(error?.message ?? String(error));
+    }
   }
 }

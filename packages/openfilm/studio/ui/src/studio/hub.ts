@@ -233,6 +233,14 @@ function holderOf(reference: Pick<Reference, 'owner' | 'link'>): Workbench | nul
   return name ? provided.get(name) ?? null : null;
 }
 
+/** The shell's: the name of the workbench a reference is a thing of (its own, else the one that shows its file); null: none here. */
+export function holderNameOf(reference: Pick<Reference, 'owner' | 'link'>): string | null {
+  const holder = holderOf(reference);
+  if (!holder) return null;
+  for (const [name, workbench] of provided) if (workbench === holder) return name;
+  return null;
+}
+
 /**
  * The shell's: the reference each link names, as the workbench that shows its file describes it (its `describe`);
  * a link no workbench there describes is a plain one (lib/references plainReference); null for what is not a link to
@@ -343,13 +351,15 @@ export const tellRestoredOf = (paths: readonly string[]): void => {
 
 /**
  * A button a workbench puts on the top bar, drawn by the shell as its own are: an icon (`icon`, a name as a plugin's
- * openfilm.json gives one) or a few words (`text`), with `label` as its tooltip and accessible name.
+ * openfilm.json gives one, or `export`, `close`) or a few words (`text`), with `label` as its tooltip and accessible
+ * name. `primary`: the one thing to do there, drawn filled.
  */
 export interface TopBarTool {
   id: string;
   label: string;
   icon?: string;
   text?: string;
+  primary?: boolean;
   pressed?: boolean;
   disabled?: boolean;
   onClick: () => void;

@@ -1,7 +1,7 @@
 // @ts-check
 /**
- * The film's look and render as commands run them (the film library's actions, actions.mjs): in the project around (or around what is looked at); a project Studio never showed is
- * shown first, so the person watches from the start; what the person changed in Studio meanwhile is said once first;
+ * Film look and render commands work in the current project or the one containing the target.
+ * In a terminal, a new project opens in Studio first. The command reports the person's edits once at the end.
  * ffmpeg is needed; the browser films are drawn in is fetched on the first run on a machine; a render runs below the
  * person's own apps. The answer is `{ ok, lines, usage? }`, as an action's is.
  */
@@ -11,6 +11,7 @@ import { dirname, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { nodeProgram } from 'openfilm/node-program';
+import { outerProject } from 'openfilm/kernel/project-folder';
 import { UsageError } from './shared.mjs';
 
 const FFMPEG_HELP = 'macOS: brew install ffmpeg · Debian/Ubuntu: sudo apt install ffmpeg · Windows: winget install ffmpeg';
@@ -27,7 +28,7 @@ function installChromium(say, run) {
 }
 
 /**
- * Run the film's `look` or `render` with a command's words and options, as `openfilm look` and `openfilm render` do.
+ * Run the film's `look` or `render` with a command's words and options, as `openfilm film look` and `openfilm film render` do.
  * @param {'look' | 'render'} cmd @param {string[]} args its words (what, times, a range)
  * @param {Record<string, unknown>} opts its options (count, full, loudness; out, fps, 4k, scale, blur, samples, shutter, alpha, workers, subtitles)
  * @param {{ run?: string, say?: (line: string) => void, cwd?: string }} [o]
@@ -37,33 +38,46 @@ export async function runFilmCommand(cmd, args, opts, { run = 'openfilm', say = 
   /* a project is made by `open`: look and render work in one (the one around here, or around what they look at) */
   const { lookProject } = await import('./plugin-look.mjs');
   const project = lookProject(args, cwd);
-  if (!project) return { ok: false, usage: true, lines: [`${run} ${cmd}: ${resolve(cwd)} is not in a project; \`${run} open\` makes one and shows it in Studio`] };
-  /* a project Studio has never shown (copied, cloned, forked): shown now, so the person watches from the start */
-  if (!existsSync(join(project, '.openfilm', 'opened'))) {
+  if (!project) return { ok: false, usage: true, lines: [`${run} film ${cmd}: ${resolve(cwd)} is not in a project; \`${run} open\` makes one and shows it in Studio`] };
+  /* A desktop conversation already has its project open. Its agent may preview or render temporary films.
+     Opening them here would switch the user's view and leave a missing project after cleanup. A terminal
+     still shows a new film with the project it is part of, including timelines/<name>/. */
+  const whole = outerProject(project);
+  if (!process.env.OPENFILM_AGENT?.startsWith('app:') && !existsSync(join(whole, '.openfilm', 'opened'))) {
     try {
       const { openInStudio } = await import('openfilm/plugin-command');
       const fallback = process.env.OPENFILM_NO_BROWSER ? 0 : 15;
-      const shown = await openInStudio(project, { fallback, now: false, say });
+      const shown = await openInStudio(whole, { fallback, now: false, say });
       if (shown.project) { mkdirSync(join(shown.project.path, '.openfilm'), { recursive: true }); writeFileSync(join(shown.project.path, '.openfilm', 'opened'), ''); }
       say(`Studio   ${shown.url}`);
-    } catch (e) { say(`${run} ${cmd}: carrying on without Studio (${/** @type {Error} */ (e).message})`); }
+    } catch (e) { say(`${run} film ${cmd}: carrying on without Studio (${/** @type {Error} */ (e).message})`); }
   }
-  /* what the person changed in Studio while the agent worked and Studio kept, said once before the answer */
+  const answer = await answerOf(cmd, args, opts, { run, say });
+  /* what the person changed in Studio while the agent worked (and what Studio wrote by itself), said once as the
+     answer's last line: an agent that cuts a command's output to its end (tail) still has it. The desktop app's own
+     agent has it in the result of its step instead (studio/client.mjs keptNote: none here) */
   const note = await (await import('openfilm/plugin-command')).keptNote(project).catch(() => null);
-  if (note) { say(note.line); await note.said(); }
-  if (noFfmpeg()) return { ok: false, usage: true, lines: [`${run} ${cmd}: needs ffmpeg and ffprobe on the PATH (${FFMPEG_HELP})`] };
+  if (!note) return answer;
+  await note.said();
+  return { ...answer, lines: [...answer.lines, note.line] };
+}
+
+/**
+ * The answer of `look` or `render` in a project (runFilmCommand).
+ * @param {'look' | 'render'} cmd @param {string[]} args @param {Record<string, unknown>} opts
+ * @param {{ run: string, say: (line: string) => void }} o @returns {Promise<{ ok?: boolean, lines: string[], usage?: boolean }>}
+ */
+async function answerOf(cmd, args, opts, { run, say }) {
+  if (noFfmpeg()) return { ok: false, usage: true, lines: [`${run} film ${cmd}: needs ffmpeg and ffprobe on the PATH (${FFMPEG_HELP})`] };
   const once = async () => {
     if (cmd === 'look') return (await import('./look.mjs')).look(args, opts);
     /* below the person's own apps, with every browser and encoder it starts: a render takes the computer whole only
        while nothing else wants it */
     try { setPriority(10); } catch { /* not allowed here: as it is */ }
-    const { render } = await import('./render.mjs');
-    try { return await render(args, opts); } catch (e) {
-      /* a film whose video this browser never showed is drawn once more, in browsers that show video another way */
-      if (!(e instanceof (await import('./host.mjs')).VideoNotShown)) throw e;
-      say(`${run}: ${/** @type {Error} */ (e).message}: drawn again`);
-      return render(args, opts);
-    }
+    const { memoryBack, render } = await import('./render.mjs');
+    const { keepRendering } = await import('./render-retry.mjs');
+    return keepRendering((start, onKept, onWorkerLimit) => render(args, { ...opts, ...start, onKept, onWorkerLimit }), { room: memoryBack,
+      onRetry: ({ memory, kept, error }) => say(`${run}: ${error.message.split('\n')[0]}: ${memory ? 'waiting for memory, then ' : ''}${kept ? `going on from the ${kept} frames finished` : 'drawn again'}`) });
   };
   try {
     try { return await once(); } catch (e) {
@@ -72,6 +86,6 @@ export async function runFilmCommand(cmd, args, opts, { run = 'openfilm', say = 
       return await once();
     }
   } catch (e) {
-    return { ok: false, usage: e instanceof UsageError, lines: [`${run} ${cmd}: ${/** @type {Error} */ (e).message}`] };
+    return { ok: false, usage: e instanceof UsageError, lines: [`${run} film ${cmd}: ${/** @type {Error} */ (e).message}`] };
   }
 }

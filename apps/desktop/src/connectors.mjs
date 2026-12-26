@@ -4,11 +4,21 @@
  * (its own Pi, Claude Code, Codex…) uses it from then on, none of them holding the person's credentials.
  *
  * Signing in is the MCP authorization flow (OAuth 2.1 with PKCE; OpenFilm registers itself with the service's
- * authorization server, RFC 7591, as the six official connectors' servers allow), with a loopback redirect on this
- * computer (RFC 8252): `connect` opens the service's page in the browser and waits for the answer. What it gets (the
- * client registered, the tokens, the tools the server offers) is kept per connector in `<dataDir>/connectors/<id>.json`,
- * sealed with the system's keychain (main.mjs seal). Tokens are refreshed when they run out; a refresh refused means
- * signing in again, said in `states`, never by opening the browser unasked.
+ * authorization server, RFC 7591, as most connectors' servers allow), with a loopback redirect on this computer
+ * (RFC 8252): `connect` opens the service's page in the browser and waits for the answer. An authorization server that
+ * lets no client register itself but reads a client's metadata document (CIMD) is given OpenFilm's
+ * (`CLIENT_DOCUMENT`, on openfilm.dev), whose address is then OpenFilm's client id; such a server checks the redirect
+ * against the document's own list, port and all, so that sign-in's answer comes back on one of `DOCUMENT_PORTS`. One
+ * that does both but does not register OpenFilm is given the document then, or at once where the connector's plugin
+ * says that is its way (`document`); one that will not register it and reads none has turned OpenFilm away
+ * (`turnedAway`), which nothing the person does puts right. What it gets (the client
+ * registered, the tokens, the tools the server offers) is kept per connector in `<dataDir>/connectors/<id>.json`, sealed
+ * with the system's keychain (main.mjs seal). Tokens are refreshed when they run out; a refresh refused means signing in
+ * again, said in `states`, never by opening the browser unasked.
+ *
+ * A server that names no authorization server and answers without a sign-in (Shutterstock's) is connected as it is
+ * (`open`): no browser, nothing of the person's sent. One that comes to ask for a sign-in is said as run out, to be
+ * connected again, and signed in to then.
  *
  * The door: a server on 127.0.0.1 that agents reach a connector through, `http://127.0.0.1:<port>/<secret>/<id>`, as a
  * Streamable HTTP MCP server. It forwards each request to the service with the person's token (refreshed, and once more
@@ -16,27 +26,108 @@
  * A call of a tool that may change something in the service (one its server does not mark read-only) waits here for the
  * person (`confirm`: allow once, always while the app runs, or not), whatever the agent's own permissions are (the app
  * runs Claude Code and Codex with theirs open), so no agent changes the person's Notion or Dropbox unasked.
+ *
+ * A connector whose server takes a key in place of a sign-in (its mcp.json's headers put `${user_config.<name>}`:
+ * openfilm/user-config, as GitHub's takes a personal access token and Epidemic Sound's its MCP key) is connected by the
+ * person pasting it on its page: `connect` with the values checks them by reading what the server offers, keeps them as
+ * a sign-in's tokens are (sealed, for that address alone), and the door sends them in its headers. One its service
+ * refuses is said in `states` as a sign-in run out (`expired`), to be put in again.
+ *
+ * An app's own server on this computer, at an address (`here`: Figma's, once the person turned it on in the app), asks
+ * for no sign-in either and answers only while its app is open: connecting reads what it offers, kept so an agent is told
+ * of its tools whether or not the app is open, and each call reaches it then. One that does not answer is said so
+ * (`away`): open the app, turn its server on.
+ *
+ * A connector on this computer (`local`: an app's own MCP server, a program, Blender's, DaVinci Resolve's;
+ * internal/plugin-spec.md §16.4) is at the same door. Connecting it is no sign-in: its app is looked for and checked
+ * (its version, what its server runs on), the person says yes once to what the agent may then do in it
+ * (`confirmLocal`), what readies it runs (its add-on put in), and its program is started once to read its tools. From
+ * then on its program is started when an agent first calls it and stopped when idle (local-programs.mjs); the door
+ * answers an agent's MCP requests itself, from what was kept and from the program, and asks the person before a tool
+ * that may change something as for any connector, but for those the yes covered (its `allow`). An app whose maker
+ * publishes its server to npm (剪映's) has it fetched here, that one version, after the same yes, and run on the app's
+ * own Node (npm-package.mjs): the person needs no Node.js. Another version its plugin names later is fetched when the
+ * program next starts.
  * Reads no Electron module (the browser, the seal and the plugins are passed in), so `node --test` can use it.
  */
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { McpClient, StreamableHttpTransport } from '@earendil-works/pi-mcp';
-import { McpOAuthProvider, OAuthCallbackServer, adaptOAuthProvider, authorizeMcp } from '@earendil-works/pi-mcp/oauth';
+import { McpOAuthProvider, OAuthCallbackServer, OAuthRegistrationError, adaptOAuthProvider, authorizeMcp, discoverOAuthServerInfo, parseWwwAuthenticate } from '@earendil-works/pi-mcp/oauth';
+import { headersWith, valuesFor } from 'openfilm/user-config';
+import { createPrograms, findApp, installNeed, runOf, setUp } from './local-programs.mjs';
+import { nodeRuntime } from './node-runtime.mjs';
+import { fetchPackage } from './npm-package.mjs';
 
 /**
- * @typedef {{ id: string, title?: string, url: string }} ConnectorDef  a connector and its server (its first remote one)
+ * @typedef {{ id: string, title?: string, url?: string, headers?: Record<string, string>,
+ *   asks?: Record<string, import('openfilm/user-config').Ask>, open?: true, scopes?: string[], document?: true, here?: true, local?: import('openfilm/connectors').Local }} ConnectorDef  a
+ *   connector and its server: its first remote one's address (what its requests carry, and what of that the person
+ *   gives: `asks`; `open`: its plugin says it asks for no sign-in; `scopes`: the permissions its sign-in asks for, all
+ *   its server offers when none are said; `document`: signed in to by OpenFilm's client document, though its service
+ *   registers clients too; `here`: an app's own on this computer), or its program (`local`)
  * @typedef {{ name: string, title: string, description: string, readOnly: boolean }} ConnectorTool
- * @typedef {{ id: string, connected: boolean, signingIn: boolean, expired: boolean, error?: string,
- *   server?: string, tools: ConnectorTool[], connectedAt?: number }} ConnectorState
+ * @typedef {{ name: string } & import('openfilm/user-config').Ask} ConnectorAsk
+ * @typedef {{ id: string, connected: boolean, signingIn: boolean, expired: boolean, error?: string, download?: string,
+ *   server?: string, tools: ConnectorTool[], connectedAt?: number, local?: true, version?: string, running?: boolean,
+ *   key?: true, asks?: ConnectorAsk[], open?: true, here?: true, turnedAway?: true, away?: true }} ConnectorState
+ *   `download`: where to get what a local one lacks; `version`: its app's; `running`: its program, now; `key`: one
+ *   connected by what the person puts in (`asks`), not a sign-in; `open`: one that asks for no sign-in (connected
+ *   without one; before it is, as its plugin says); `here`: an app's own server on this computer; with `error`, what
+ *   kind it is: `turnedAway` (the service would not register OpenFilm), `away` (the app does not answer)
  */
 
 /* how long the browser's answer is waited for */
 const SIGN_IN_MS = 5 * 60_000;
+/* how long a local program's tool is waited for (connector-cli waits as long) */
+const CALL_MS = 5 * 60_000;
+/* the MCP versions the door speaks for a local program */
+const VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 /* a token this close to running out is refreshed first */
 const EARLY_MS = 60_000;
+
+/**
+ * OpenFilm's OAuth client metadata document (CIMD, draft-ietf-oauth-client-id-metadata-document), which openfilm.dev
+ * serves (the private cloud repository's site Worker). Its address is OpenFilm's client id at an authorization server
+ * that reads it; the redirects it names are these ports on this computer, the first one free taken for a sign-in.
+ */
+export const CLIENT_DOCUMENT = 'https://openfilm.dev/oauth/client-metadata.json';
+export const DOCUMENT_PORTS = [47474, 47475, 47476];
+/** The redirects the document names, one for each port. */
+export const documentRedirects = () => DOCUMENT_PORTS.map((port) => `http://127.0.0.1:${port}/callback`);
+/**
+ * Whether an authorization server signs OpenFilm in by its document: it reads one and lets no client register itself.
+ * One that does both is registered with, as every other is, and signs OpenFilm in by the document only when that fails:
+ * what works stays as it is. A connector whose plugin says the document is the way in (`document`) goes by it at once.
+ * @param {{ client_id_metadata_document_supported?: boolean, registration_endpoint?: string } | undefined} metadata
+ */
+export const byDocument = (metadata) => metadata?.client_id_metadata_document_supported === true && !metadata.registration_endpoint;
+/* the permission to stay signed in, as authorization servers name it (OpenID Connect) */
+const STAY = 'offline_access';
+/**
+ * What a sign-in asks for: the permissions its plugin names, else all its server does; and to stay signed in, where
+ * the authorization server lists that (MCP: a server names none of its own for it, the client asks for it), without
+ * which some give nothing to refresh the sign-in with and it ends within the hour. None named anywhere: none asked, the
+ * service's own default. Undefined: nothing to ask for. `stay` false: only what is named, for a service that takes no
+ * more.
+ * @param {string[] | undefined} scopes
+ * @param {{ resourceMetadata?: { scopes_supported?: string[] }, authorizationServerMetadata?: { scopes_supported?: string[] } } | null | undefined} info
+ * @param {boolean} [stay]
+ */
+export const permissionsFor = (scopes, info, stay = true) => {
+  const named = scopes?.length ? scopes : info?.resourceMetadata?.scopes_supported ?? [];
+  if (!named.length) return undefined;
+  return (stay && info?.authorizationServerMetadata?.scopes_supported?.includes(STAY) && !named.includes(STAY) ? [...named, STAY] : named).join(' ');
+};
+/**
+ * Whether a service would not register OpenFilm: its own no (an app it does not know, a redirect it does not take), not
+ * a moment's trouble (its server's fault, too many asking at once).
+ * @param {unknown} e
+ */
+const wouldNotRegister = (e) => e instanceof OAuthRegistrationError && e.status >= 400 && e.status < 500 && ![408, 425, 429].includes(e.status);
 
 /**
  * Whether a service's sign-in page may be opened in the person's browser: a web page over https, or over http on this
@@ -46,10 +137,29 @@ const EARLY_MS = 60_000;
  * @param {URL} url
  */
 export const signInPage = (url) => url.protocol === 'https:' || (url.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname));
+
+/* where an authorization server describes itself (RFC 8414, OpenID Connect) */
+const DESCRIBES = /\/\.well-known\/(oauth-authorization-server|openid-configuration)(\/|$)/;
+/**
+ * `fetch`, for finding out how a server signs people in: an authorization server that describes itself without
+ * `response_types_supported`, which the standard wants said and pi-mcp takes no description without (Tencent
+ * Meeting's says all the rest), is read as one that gives a code, the only way an MCP server signs anyone in. One that
+ * says what it gives is read as it says; everything else passes as it came.
+ * @param {typeof fetch} doFetch @returns {typeof fetch}
+ */
+export const describing = (doFetch) => async (input, init) => {
+  const answer = await doFetch(input, init);
+  const at = new URL(typeof input === 'string' ? input : 'url' in input ? input.url : input.href);
+  if (!answer.ok || !DESCRIBES.test(at.pathname)) return answer;
+  const said = await answer.clone().json().catch(() => null);
+  if (!said || typeof said !== 'object' || Array.isArray(said) || (said.response_types_supported ?? null) !== null) return answer;
+  return new Response(JSON.stringify({ ...said, response_types_supported: ['code'] }), { status: answer.status, headers: { 'content-type': 'application/json' } });
+};
 /* what a request to the service carries on from the agent, and what its answer carries back */
 const ASKED = ['accept', 'content-type', 'mcp-session-id', 'mcp-protocol-version', 'last-event-id'];
 const ANSWERED = ['content-type', 'mcp-session-id', 'mcp-protocol-version', 'cache-control'];
-const ID = /^[a-z][a-z0-9-]{0,31}$/;
+/* a connector's id (openfilm/connectors connectorId): OpenFilm's by its name, anyone else's `owner--name` */
+const ID = /^[a-z0-9][a-z0-9_-]{0,129}$/;
 
 /** The page the browser shows once it has answered: plain words in the app's style, to close and go back. */
 function callbackPage(page) {
@@ -59,10 +169,27 @@ function callbackPage(page) {
 }
 
 /**
+ * The tools a server offers an agent: not those it keeps for its own cards' buttons (MCP Apps: `_meta.ui.visibility`
+ * without `model`), which no card here presses.
+ * @param {any[]} tools
+ */
+const forAgents = (tools) => tools.filter((t) => !Array.isArray(t._meta?.ui?.visibility) || t._meta.ui.visibility.includes('model'));
+
+/** A tool as a connector's page lists it. @param {any} t @returns {ConnectorTool} */
+const toolOf = (t) => ({ name: t.name, title: t.title ?? t.annotations?.title ?? t.name, description: (t.description ?? '').slice(0, 400),
+  readOnly: t.annotations?.readOnlyHint === true });
+
+/**
+ * `env`: what a local connector's program runs with (the login shell's, as a terminal's); `confirmLocal`: the person's
+ * yes to a local connector (its app, what the agent may do in it, its command), none: never connected; `idleMs`: how
+ * long a program is kept with no call; `platform`: the system's (tests); `node`: the Node an npm package's program runs
+ * on, the app's own unless given.
  * @param {{ dataDir: string, seal: (text: string) => Buffer, unseal: (data: Buffer) => string,
- *   openExternal: (url: string) => void | Promise<void>, defs: () => ConnectorDef[] | Promise<ConnectorDef[]>,
+ *   openExternal: (url: string) => void | Promise<void>, defs: (o?: { fresh?: boolean }) => ConnectorDef[] | Promise<ConnectorDef[]>,
  *   onChange?: () => void, log?: (line: string) => void, fetch?: typeof fetch, callbackHost?: string,
- *   confirm?: (ask: { id: string, title: string, tool: string, toolTitle: string, input: unknown }) => Promise<'once' | 'always' | 'no'> }} o
+ *   confirm?: (ask: { id: string, title: string, tool: string, toolTitle: string, input: unknown }) => Promise<'once' | 'always' | 'no'>,
+ *   env?: () => Record<string, string> | Promise<Record<string, string>>, idleMs?: number, platform?: string, node?: { command: string, env: Record<string, string> },
+ *   confirmLocal?: (ask: { id: string, title: string, app: string, consent?: Record<string, string>, command: string, setup: boolean, installs?: string }) => Promise<boolean> }} o
  */
 export function createConnectors(o) {
   const dir = join(o.dataDir, 'connectors');
@@ -70,7 +197,7 @@ export function createConnectors(o) {
   const log = o.log ?? (() => {});
   /** @type {Map<string, { cancel: () => void }>} */
   const signing = new Map();
-  /** @type {Map<string, string>} the last sign-in's failure, by connector */
+  /** @type {Map<string, { error: string, download?: string, turnedAway?: true, away?: true }>} the last sign-in's failure, by connector */
   const failed = new Map();
   /** @type {Map<string, Promise<string | null>>} a refresh under way, shared by the requests waiting for it */
   const refreshing = new Map();
@@ -89,18 +216,83 @@ export function createConnectors(o) {
     mkdirSync(dir, { recursive: true });
     writeFileSync(file(id), o.seal(JSON.stringify(value)), { mode: 0o600 });
   };
-  const defOf = async (id) => (await o.defs()).find((d) => d.id === id) ?? null;
+  /* one not among those read a moment ago is looked for again (just installed or added) */
+  const defOf = async (id) => (await o.defs()).find((d) => d.id === id) ?? (await o.defs({ fresh: true })).find((d) => d.id === id) ?? null;
+  /** Whether a connector is connected by what the person puts in (a key), not a sign-in. @param {ConnectorDef} def */
+  const keyed = (def) => Boolean(!def.local && def.asks && Object.keys(def.asks).length);
+  /**
+   * What is kept of a connector, for its server as it is now: a sign-in is kept with the address it was got for (`url`)
+   * and is never sent anywhere else, so a connector whose address changed, or another that came to have its id, is
+   * signed in to again (one kept before addresses were, by an id only OpenFilm's own had, is that one's). A key is kept
+   * with its address always, and is no sign-in's (nor a sign-in a key's); so is a server connected as it is (`open`).
+   */
+  const keptFor = (def) => {
+    const kept = read(def.id);
+    if (!kept) return null;
+    if (def.local) return kept.local ? kept : null;
+    if (kept.local || keyed(def) !== Boolean(kept.values)) return null;
+    return (keyed(def) || kept.open ? kept.url === def.url : !kept.url || kept.url === def.url) ? kept : null;
+  };
+  /**
+   * Whether a connector is connected: a local one once its program was read, a remote one signed in (or its key put
+   * in, or its server connected as it is) and not run out.
+   */
+  const isConnected = (def, kept) => (def.local ? Boolean(kept?.connectedAt)
+    : keyed(def) ? Boolean(kept?.values && kept.connectedAt) && !kept.expired
+    : kept?.open ? Boolean(kept.connectedAt) && !kept.expired
+    : Boolean(kept?.oauth?.tokens?.access_token) && !kept.expired);
+  /** What a connector's requests carry besides the agent's: its headers, with the person's values put in. */
+  const headersOf = (def, kept) => headersWith(def.headers, kept?.values ?? {});
+  /** What a connector asks for, as its page lists it. @param {ConnectorDef} def @returns {ConnectorAsk[]} */
+  const asksList = (def) => Object.entries(def.asks ?? {}).map(([name, ask]) => ({ name, ...ask }));
+
+  /* the local connectors' programs (local-programs.mjs); what one offers is kept again each time it starts */
+  const envOf = async () => Object.fromEntries(Object.entries((await o.env?.()) ?? process.env)
+    .filter(([k, v]) => typeof v === 'string' && !k.startsWith('OPENFILM_')));
+  /* where the npm packages fetched for them are, and the Node those run on */
+  const packages = join(o.dataDir, 'connector-programs');
+  const where = { ...(o.platform ? { platform: o.platform } : {}), packages, node: o.node ?? nodeRuntime() };
+  const programs = createPrograms({ log, ...(o.idleMs ? { idleMs: o.idleMs } : {}), onStart: (id, offered) => {
+    const kept = read(id);
+    if (!kept?.local) return;
+    const list = forAgents(offered.tools);
+    if (JSON.stringify(list) === JSON.stringify(kept.list) && offered.instructions === kept.instructions) return;
+    write(id, { ...kept, list, tools: list.map(toolOf), server: offered.server?.title ?? offered.server?.name ?? kept.server, instructions: offered.instructions ?? '' });
+    changed();
+  } });
+  /**
+   * A local connector's program as it runs: with its app where it was found, else (moved, updated) found again.
+   * @param {ConnectorDef & { local: NonNullable<ConnectorDef['local']> }} def
+   */
+  const runFor = async (def) => {
+    const env = await envOf();
+    const kept = read(def.id);
+    const quick = runOf(def.local, kept?.app ?? null, { env, ...where });
+    if (quick.ok && (!kept?.app || existsSync(kept.app))) return quick.run;
+    /* its plugin names another version of its program than the one here: the old one stopped, the new one fetched */
+    if (!quick.ok && quick.unfetched && def.local.package) {
+      await programs.stop(def.id);
+      await fetchPackage(packages, def.local.package, { fetch: doFetch, log });
+    }
+    const found = await findApp(def.local, { env, ...where });
+    if (!found.ok) throw new Error(found.error);
+    write(def.id, { ...read(def.id), app: found.app, ...(found.version ? { version: found.version } : {}) });
+    return found.run;
+  };
 
   /** The OAuth provider of one connector, its state in the kept file (`opened`: the browser may be opened by it). */
   const providerOf = (def, redirectUrl, opened) => {
     const store = {
       load: () => read(def.id)?.oauth,
-      save: (state) => { const kept = read(def.id) ?? {}; write(def.id, { ...kept, redirectUrl, oauth: state }); },
+      save: (state) => { const kept = read(def.id) ?? {}; write(def.id, { ...kept, url: def.url, redirectUrl, oauth: state }); },
     };
     return new McpOAuthProvider({
       serverUrl: def.url, redirectUrl,
       clientMetadata: { client_name: 'OpenFilm', client_uri: 'https://openfilm.dev', grant_types: ['authorization_code', 'refresh_token'],
         response_types: ['code'], token_endpoint_auth_method: 'none' },
+      /* a server that reads OpenFilm's document: its address is the client id, its redirect the one listened on (a
+         refresh asks for none); so is one that did not register it (`document`, kept with the sign-in) */
+      clientMetadataDocument: (metadata) => (byDocument(metadata) || read(def.id)?.document ? { url: CLIENT_DOCUMENT, redirectUrl } : undefined),
       store,
       onRedirect: (url) => {
         if (!opened.value) throw new Error('signed out');
@@ -111,15 +303,50 @@ export function createConnectors(o) {
     });
   };
 
-  /** The tools a connected server offers, as its page lists them (read-only ones apart from those that change things). */
+  /**
+   * Where a sign-in's answer comes back on this computer: any free port, or for a sign-in by OpenFilm's document the
+   * first of its ports that is free (its server takes no other).
+   * @param {boolean} document
+   */
+  const listenForAnswer = async (document) => {
+    const given = { host: '127.0.0.1', timeoutMs: SIGN_IN_MS, renderPage: callbackPage };
+    if (!document) return OAuthCallbackServer.listen({ ...given, ...(o.callbackHost ? { redirectHost: o.callbackHost } : {}) });
+    for (const port of DOCUMENT_PORTS) {
+      try { return await OAuthCallbackServer.listen({ ...given, port }); } catch (e) {
+        if (/** @type {{ code?: unknown }} */ (e)?.code !== 'EADDRINUSE') throw e;
+      }
+    }
+    throw new Error(`Other sign-ins are waiting on this computer (ports ${DOCUMENT_PORTS[0]} to ${DOCUMENT_PORTS.at(-1)}): finish or cancel them, then try again.`);
+  };
+
+  /**
+   * What a server says of signing in: the authorization server it names, and how that one lets an app in. Where that is
+   * described is in its refusal of a request with no sign-in (`resource_metadata`, RFC 9728: Picsart's is nowhere else),
+   * else at the standard's own addresses. Null: it says nothing.
+   * @param {ConnectorDef} def @param {AbortSignal} signal
+   */
+  const signInOf = async (def, signal) => {
+    const refusal = await doFetch(String(def.url), { method: 'POST', signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
+      headers: { ...headersOf(def, null), 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: VERSIONS[0], capabilities: {}, clientInfo: { name: 'OpenFilm', version: '1' } } }) }).catch(() => null);
+    void refusal?.body?.cancel().catch(() => {});
+    const { resourceMetadataUrl } = parseWwwAuthenticate(refusal?.headers.get('www-authenticate') ?? null);
+    const look = (/** @type {URL} */ at) => discoverOAuthServerInfo(String(def.url), { ...(at ? { resourceMetadataUrl: at } : {}), fetch: describing(doFetch), signal }).catch(() => null);
+    const named = resourceMetadataUrl ? await look(resourceMetadataUrl) : null;
+    return named?.resourceMetadata ? named : look();
+  };
+
+  /**
+   * The tools a connected server offers, as its page lists them (read-only ones apart from those that change things):
+   * read with the person's sign-in, or with none from a server that asks for none.
+   */
   const toolsOf = async (def, provider) => {
     const client = new McpClient({ name: 'OpenFilm', version: '1' });
-    await client.connect(new StreamableHttpTransport({ url: def.url, authProvider: adaptOAuthProvider(provider), openGetStream: false, fetch: doFetch }));
+    await client.connect(new StreamableHttpTransport({ url: def.url, headers: headersOf(def, null),
+      ...(provider ? { authProvider: adaptOAuthProvider(provider) } : {}), openGetStream: false, fetch: doFetch }));
     try {
-      const tools = await client.listTools({ timeoutMs: 20_000 });
-      return { server: client.serverInfo?.title ?? client.serverInfo?.name, tools: tools.map((t) => ({
-        name: t.name, title: t.title ?? t.annotations?.title ?? t.name, description: (t.description ?? '').slice(0, 400),
-        readOnly: t.annotations?.readOnlyHint === true })) };
+      const tools = forAgents(await client.listTools({ timeoutMs: 20_000 }));
+      return { server: client.serverInfo?.title ?? client.serverInfo?.name, tools: tools.map(toolOf) };
     } finally { await client.close().catch(() => {}); }
   };
 
@@ -127,16 +354,16 @@ export function createConnectors(o) {
    * A fresh access token for a connector signed in (refreshed first when it runs out, or `force`d after a 401), or
    * null when it is not signed in or its refresh was refused (then it says so in `states`).
    */
-  const token = async (id, force = false) => {
-    const kept = read(id);
+  const token = async (def, force = false) => {
+    const id = def.id;
+    const kept = keptFor(def);
     const tokens = kept?.oauth?.tokens;
     if (!tokens?.access_token) return null;
     const runsOut = kept.oauth.tokensExpireAt ?? Infinity;
     if (!force && runsOut - EARLY_MS > Date.now()) return tokens.access_token;
     if (!refreshing.has(id)) {
       refreshing.set(id, (async () => {
-        const def = await defOf(id);
-        if (!def || !kept.oauth.tokens.refresh_token) { write(id, { ...kept, expired: true }); changed(); return null; }
+        if (!kept.oauth.tokens.refresh_token) { write(id, { ...kept, expired: true }); changed(); return null; }
         /* refreshed in place: the flow uses the refresh token, never the browser here */
         write(id, { ...kept, oauth: { ...kept.oauth, tokensExpireAt: 0 } });
         const provider = providerOf(def, kept.redirectUrl, { value: false });
@@ -153,6 +380,34 @@ export function createConnectors(o) {
       })().finally(() => refreshing.delete(id)));
     }
     return refreshing.get(id);
+  };
+
+  /**
+   * An app's own server on this computer (`here`), reached and its tools read, by a connection of its own each time: the
+   * app may have been closed and opened since. One that does not answer (`away`) is closed, or its server is not on.
+   * @param {ConnectorDef} def
+   */
+  const reachHere = async (def) => {
+    const client = new McpClient({ name: 'OpenFilm', version: '1' });
+    try {
+      await client.connect(new StreamableHttpTransport({ url: String(def.url), headers: headersOf(def, null), openGetStream: false, fetch: doFetch }));
+      const tools = forAgents(await client.listTools({ timeoutMs: 20_000 }));
+      return { client, tools, offered: { list: tools, tools: tools.map(toolOf), server: client.serverInfo?.title ?? client.serverInfo?.name, instructions: client.instructions ?? '' } };
+    } catch (e) {
+      await client.close().catch(() => {});
+      /* its own no has a status (pi-mcp McpHttpError); without one, nothing answered */
+      if (typeof (/** @type {{ status?: unknown }} */ (e)?.status) === 'number') throw e;
+      throw Object.assign(new Error('it does not answer on this computer: open it, turn on its MCP server, then try again'), { away: true });
+    }
+  };
+  /** One call of a tool of an app's own server on this computer; what it offers now is kept again when it changed. */
+  const callHere = async (def, name, args) => {
+    const { client, offered } = await reachHere(def);
+    try {
+      const kept = keptFor(def);
+      if (kept && JSON.stringify(kept.list) !== JSON.stringify(offered.list)) { write(def.id, { ...kept, ...offered }); changed(); }
+      return await client.callTool(name, args, { timeoutMs: CALL_MS });
+    } finally { await client.close().catch(() => {}); }
   };
 
   /* the door: one server, a secret in every path, each connector at its id */
@@ -179,23 +434,30 @@ export function createConnectors(o) {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const body = chunks.length ? Buffer.concat(chunks) : undefined;
+    let message = null;
+    try { message = body ? JSON.parse(body.toString()) : null; } catch { /* not JSON: the service's to answer */ }
+    if (def.local || def.here) { await passLocal(/** @type {any} */ (def), req, res, message, Boolean(body)); return; }
     /* a tool that may change something: the person says first (none asked: refused) */
-    const refusal = await refuse(def, body);
+    const refusal = await refuse(def, message);
     if (refusal) { res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(refusal)); return; }
-    const send = async (bearer) => {
-      const headers = new Headers();
+    const send = async (bearer, kept = null) => {
+      if (!def.url) throw new Error('it has no address');
+      const headers = new Headers(headersOf(def, kept));
       for (const h of ASKED) { const v = req.headers[h]; if (typeof v === 'string') headers.set(h, v); }
-      headers.set('authorization', `Bearer ${bearer}`);
+      if (bearer) headers.set('authorization', `Bearer ${bearer}`);
       return doFetch(def.url, { method: req.method ?? 'POST', headers, ...(body && req.method !== 'GET' ? { body } : {}) });
     };
-    let bearer = await token(id);
+    if (keyed(def)) { await passKeyed(def, req, res, send); return; }
+    const kept = keptFor(def);
+    if (kept?.open) { await passOpen(def, kept, req, res, send); return; }
+    let bearer = await token(def);
     if (!bearer) { res.writeHead(401, { 'content-type': 'application/json' }).end(JSON.stringify({ error: `Sign in to ${def.title ?? id} in OpenFilm first.` })); return; }
     let answer;
     try {
       answer = await send(bearer);
       if (answer.status === 401) {
         await answer.body?.cancel().catch(() => {});
-        bearer = await token(id, true);
+        bearer = await token(def, true);
         if (!bearer) { res.writeHead(401, { 'content-type': 'application/json' }).end(JSON.stringify({ error: `Sign in to ${def.title ?? id} in OpenFilm again.` })); return; }
         answer = await send(bearer);
       }
@@ -203,6 +465,11 @@ export function createConnectors(o) {
       res.writeHead(502, { 'content-type': 'application/json' }).end(JSON.stringify({ error: `${def.title ?? id} could not be reached: ${e instanceof Error ? e.message : e}` }));
       return;
     }
+    answerWith(req, res, answer);
+  }
+
+  /** A service's answer, streamed back to the agent with the headers it may see. @param {import('node:http').IncomingMessage} req @param {import('node:http').ServerResponse} res @param {Response} answer */
+  function answerWith(req, res, answer) {
     const headers = {};
     for (const h of ANSWERED) { const v = answer.headers.get(h); if (v) headers[h] = v; }
     res.writeHead(answer.status, headers);
@@ -214,17 +481,121 @@ export function createConnectors(o) {
   }
 
   /**
-   * A call of a tool not read-only, asked of the person; the answer the agent gets when they refuse (a tool's error, as
-   * MCP says a tool failed), else null to go on.
+   * One request of an agent to a connector connected by its key: carried on with the key in its headers. A key the
+   * service refuses (401) is said as run out, on its page and to the agent, to be put in again; never tried again here.
+   * @param {ConnectorDef} def @param {import('node:http').IncomingMessage} req @param {import('node:http').ServerResponse} res
+   * @param {(bearer: string | null, kept: any) => Promise<Response>} send
    */
-  async function refuse(def, body) {
-    let message;
-    try { message = body ? JSON.parse(body.toString()) : null; } catch { return null; }
+  async function passKeyed(def, req, res, send) {
+    const name = def.title ?? def.id;
+    const json = (status, value) => res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(value));
+    const kept = keptFor(def);
+    if (!isConnected(def, kept)) { json(401, { error: kept?.expired ? `${name} refused its key: put a new one in OpenFilm (Library › Connectors › ${name}).` : `Connect ${name} in OpenFilm first: it needs its key.` }); return; }
+    let answer;
+    try { answer = await send(null, kept); } catch (e) {
+      json(502, { error: `${name} could not be reached: ${e instanceof Error ? e.message : e}` });
+      return;
+    }
+    if (answer.status === 401) {
+      await answer.body?.cancel().catch(() => {});
+      log(`connector ${def.id}: its key was refused`);
+      write(def.id, { ...kept, expired: true });
+      changed();
+      json(401, { error: `${name} refused its key: put a new one in OpenFilm (Library › Connectors › ${name}).` });
+      return;
+    }
+    answerWith(req, res, answer);
+  }
+
+  /**
+   * One request of an agent to a connector whose server asks for no sign-in: carried on as it is, nothing of the
+   * person's on it. A server that comes to ask for one (401) is said as run out, to be connected again (and signed in
+   * to then); never tried again here.
+   * @param {ConnectorDef} def @param {any} kept @param {import('node:http').IncomingMessage} req @param {import('node:http').ServerResponse} res
+   * @param {(bearer: string | null, kept: any) => Promise<Response>} send
+   */
+  async function passOpen(def, kept, req, res, send) {
+    const name = def.title ?? def.id;
+    const json = (status, value) => res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(value));
+    const again = `${name} now asks for a sign-in: connect it again in OpenFilm (Library › Connectors › ${name}).`;
+    if (!isConnected(def, kept)) { json(401, { error: again }); return; }
+    let answer;
+    try { answer = await send(null, null); } catch (e) {
+      json(502, { error: `${name} could not be reached: ${e instanceof Error ? e.message : e}` });
+      return;
+    }
+    if (answer.status === 401) {
+      await answer.body?.cancel().catch(() => {});
+      log(`connector ${def.id}: its server now asks for a sign-in`);
+      write(def.id, { ...kept, expired: true });
+      changed();
+      json(401, { error: again });
+      return;
+    }
+    answerWith(req, res, answer);
+  }
+
+  /**
+   * One MCP request (or a batch) of an agent's to a connector on this computer, answered here: what it offers from what
+   * was kept (no program started, no app asked to list it), a tool's call by its program, started if it is not, or by its
+   * app's own server (`here`). Plain JSON answers; a notification only taken.
+   * @param {ConnectorDef} def
+   * @param {import('node:http').IncomingMessage} req @param {import('node:http').ServerResponse} res @param {any} message @param {boolean} sent
+   */
+  async function passLocal(def, req, res, message, sent) {
+    const json = (status, value) => res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(value));
+    if (req.method === 'DELETE') { res.writeHead(200).end(); return; }
+    if (req.method !== 'POST') { res.writeHead(405, { allow: 'POST, DELETE' }).end(); return; }
+    if (!message || typeof message !== 'object') { json(400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: sent ? 'Parse error' : 'Empty request' } }); return; }
+    const kept = keptFor(def);
+    if (!isConnected(def, kept)) { json(401, { error: `Connect ${def.title ?? def.id} in OpenFilm first.` }); return; }
+    const asked = (Array.isArray(message) ? message : [message]).filter((m) => m && typeof m === 'object' && typeof m.method === 'string' && m.id !== undefined && m.id !== null);
+    if (!asked.length) { res.writeHead(202).end(); return; }
+    const answers = await Promise.all(asked.map((m) => answerLocal(def, kept, m)));
+    json(200, Array.isArray(message) ? answers : answers[0]);
+  }
+
+  /** One request to a connector on this computer, answered. @param {ConnectorDef} def @param {any} kept @param {any} m */
+  async function answerLocal(def, kept, m) {
+    const ok = (result) => ({ jsonrpc: '2.0', id: m.id, result });
+    const name = def.title ?? def.id;
+    switch (m.method) {
+      case 'initialize': {
+        /* what its server says, then where its app is here, for what an agent runs itself (a render in the background) */
+        const where = def.local && kept.app ? `${def.local.app}${kept.version ? ` ${kept.version}` : ''} on this computer: ${kept.app}` : '';
+        const instructions = [kept.instructions?.trim(), where].filter(Boolean).join('\n\n');
+        return ok({ protocolVersion: VERSIONS.includes(m.params?.protocolVersion) ? m.params.protocolVersion : VERSIONS[0],
+          capabilities: { tools: {} }, serverInfo: { name: kept.server ?? name, version: '1' }, ...(instructions ? { instructions } : {}) });
+      }
+      case 'ping': return ok({});
+      case 'tools/list': return ok({ tools: kept.list ?? [] });
+      case 'tools/call': {
+        if (typeof m.params?.name !== 'string') return { jsonrpc: '2.0', id: m.id, error: { code: -32602, message: 'Which tool?' } };
+        const refusal = await refuse(def, m);
+        if (refusal) return refusal;
+        try {
+          const args = m.params.arguments && typeof m.params.arguments === 'object' ? m.params.arguments : {};
+          return ok(def.here ? await callHere(def, m.params.name, args) : await programs.call(def.id, await runFor(/** @type {any} */ (def)), m.params.name, args, CALL_MS));
+        } catch (e) {
+          log(`connector ${def.id}: ${m.params.name} failed (${e instanceof Error ? e.message : e})`);
+          return ok({ isError: true, content: [{ type: 'text', text: `${name}: ${e instanceof Error ? e.message : String(e)}` }] });
+        }
+      }
+      default: return { jsonrpc: '2.0', id: m.id, error: { code: -32601, message: `${name} here answers tools only (not ${m.method}).` } };
+    }
+  }
+
+  /**
+   * A call of a tool not read-only, asked of the person; the answer the agent gets when they refuse (a tool's error, as
+   * MCP says a tool failed), else null to go on. A local connector's tools the person's yes to it covered are not asked.
+   */
+  async function refuse(def, message) {
     const calls = (Array.isArray(message) ? message : [message]).filter((m) => m?.method === 'tools/call' && typeof m.params?.name === 'string');
     for (const call of calls) {
       const name = call.params.name;
-      const tool = (read(def.id)?.tools ?? []).find((t) => t.name === name);
-      if (tool?.readOnly || allowed.has(`${def.id}/${name}`)) continue;
+      const kept = keptFor(def);
+      const tool = (kept?.tools ?? []).find((t) => t.name === name);
+      if (tool?.readOnly || allowed.has(`${def.id}/${name}`) || (def.local && kept?.allow?.includes(name))) continue;
       const answer = o.confirm
         ? await o.confirm({ id: def.id, title: def.title ?? def.id, tool: name, toolTitle: tool?.title ?? name, input: call.params.arguments ?? {} }).catch(() => 'no')
         : 'no';
@@ -233,57 +604,248 @@ export function createConnectors(o) {
       log(`connector ${def.id}: ${name} not allowed by the person`);
       const said = { jsonrpc: '2.0', id: call.id, result: { isError: true, content: [{ type: 'text',
         text: `The person did not allow ${tool?.title ?? name} in ${def.title ?? def.id} this time. Do not try it again unasked; say what you would have done.` }] } };
-      return Array.isArray(message) ? [said] : said;
+      return Array.isArray(message) && !def.local ? [said] : said;
     }
     return null;
+  }
+
+  /**
+   * Connect a connector by what the person put in (its key): the values checked, what its server offers read with them
+   * (a key the service refuses is said so), then kept as a sign-in's tokens are, for its address alone.
+   * @param {ConnectorDef} def @param {unknown} given
+   * @returns {Promise<{ ok: true } | { ok: false, error: string, cancelled?: boolean, refused?: true }>}
+   */
+  async function connectKey(def, given) {
+    const id = def.id;
+    const name = def.title ?? id;
+    signing.get(id)?.cancel();
+    failed.delete(id);
+    let cancelled = false;
+    signing.set(id, { cancel: () => { cancelled = true; } });
+    changed();
+    const client = new McpClient({ name: 'OpenFilm', version: '1' });
+    try {
+      if (!def.url) throw new Error(`${name} has no address.`);
+      const values = valuesFor(def.asks ?? {}, given);
+      await client.connect(new StreamableHttpTransport({ url: def.url, headers: headersWith(def.headers, values), openGetStream: false, fetch: doFetch }));
+      const tools = forAgents(await client.listTools({ timeoutMs: 20_000 }));
+      if (cancelled) throw new Error('cancelled');
+      write(id, { url: def.url, values, server: client.serverInfo?.title ?? client.serverInfo?.name, tools: tools.map(toolOf), connectedAt: Date.now(), expired: false });
+      log(`connector ${id}: connected by its key, ${tools.length} tools`);
+      return { ok: true };
+    } catch (e) {
+      const said = e instanceof Error ? e.message : String(e);
+      /* the service's own no (pi-mcp McpHttpError): the key wrong, run out, or not allowed what was asked */
+      const status = /** @type {{ status?: unknown }} */ (e)?.status;
+      const refused = !cancelled && (status === 401 || status === 403);
+      const error = cancelled ? 'cancelled' : refused ? `${name} did not take this key: check it, and what it may do, then try again.` : said;
+      if (!cancelled) { failed.set(id, { error }); log(`connector ${id}: not connected (${said})`); }
+      return { ok: false, error, ...(cancelled ? { cancelled: true } : {}), ...(refused ? { refused: /** @type {const} */ (true) } : {}) };
+    } finally {
+      await client.close().catch(() => {});
+      signing.delete(id);
+      changed();
+    }
+  }
+
+  /**
+   * Connect a connector whose app answers on this computer by itself (`here`: Figma's, once the person turned it on in
+   * the app): what it offers read, no sign-in and nothing put in.
+   * @param {ConnectorDef} def
+   * @returns {Promise<{ ok: true } | { ok: false, error: string, cancelled?: boolean, away?: true }>}
+   */
+  async function connectHere(def) {
+    const id = def.id;
+    signing.get(id)?.cancel();
+    failed.delete(id);
+    let cancelled = false;
+    signing.set(id, { cancel: () => { cancelled = true; } });
+    changed();
+    try {
+      const { client, tools, offered } = await reachHere(def);
+      await client.close().catch(() => {});
+      if (cancelled) throw new Error('cancelled');
+      write(id, { url: def.url, open: true, ...offered, connectedAt: Date.now(), expired: false });
+      log(`connector ${id}: connected on this computer, ${tools.length} tools`);
+      return { ok: true };
+    } catch (e) {
+      const said = e instanceof Error ? e.message : String(e);
+      const away = !cancelled && /** @type {{ away?: unknown }} */ (e)?.away === true ? { away: /** @type {const} */ (true) } : {};
+      const error = cancelled ? 'cancelled' : away.away ? `${def.title ?? id}: ${said}.` : said;
+      if (!cancelled) { failed.set(id, { error, ...away }); log(`connector ${id}: not connected (${said})`); }
+      return { ok: false, error, ...(cancelled ? { cancelled: true } : {}), ...away };
+    } finally {
+      signing.delete(id);
+      changed();
+    }
+  }
+
+  /**
+   * Connect a connector on this computer: its app looked for and checked, the person's yes, what readies it run, its
+   * program started to read what it offers. Nothing is put in or started before the yes.
+   * @param {ConnectorDef & { local: NonNullable<ConnectorDef['local']> }} def
+   * @returns {Promise<{ ok: true } | { ok: false, error: string, cancelled?: boolean, download?: string }>}
+   */
+  async function connectLocal(def) {
+    const id = def.id;
+    signing.get(id)?.cancel();
+    failed.delete(id);
+    const abort = new AbortController();
+    signing.set(id, { cancel: () => abort.abort() });
+    changed();
+    /** @type {string | undefined} */
+    let download;
+    try {
+      const env = await envOf();
+      const platform = o.platform ?? process.platform;
+      let found = await findApp(def.local, { env, ...where });
+      /* the app there but a program it runs on not (uv): put in by its maker's own installer, once the person said yes */
+      const missing = !found.ok && found.need ? def.local.needs?.find((n) => n.command === found.need && n.install?.[/** @type {'darwin' | 'win32' | 'linux'} */ (platform)]?.length) : undefined;
+      if (!found.ok && !missing && !found.unfetched) { download = found.download; throw new Error(found.error); }
+      if (abort.signal.aborted) throw new Error('cancelled');
+      /* a package's as its plugin says it (npx and its name): where OpenFilm puts it says nothing to the person */
+      const command = found.ok && !def.local.package ? [found.run.command, ...found.run.args] : [def.local.server.command.replaceAll('${APP}', found.app ?? def.local.app), ...(def.local.server.args ?? [])];
+      const yes = o.confirmLocal ? await o.confirmLocal({ id, title: def.title ?? id, app: def.local.app, ...(def.local.consent ? { consent: def.local.consent } : {}),
+        command: command.join(' '), setup: Boolean(def.local.setup?.length), ...(missing ? { installs: missing.name } : {}) }).catch(() => false) : false;
+      if (!yes) abort.abort();
+      if (abort.signal.aborted) throw new Error('cancelled');
+      if (missing) {
+        const put = await installNeed(def.local, missing.command, { env, platform, signal: abort.signal, log });
+        if (!put.ok) { download = put.download; throw new Error(put.error); }
+        found = await findApp(def.local, { env, ...where });
+        if (!found.ok && !found.unfetched) { download = found.download; throw new Error(found.error); }
+      }
+      /* its own program, an npm package, not here yet (or another version of it is) */
+      if (!found.ok && found.unfetched && def.local.package) {
+        await fetchPackage(packages, def.local.package, { fetch: doFetch, signal: abort.signal, log });
+        found = await findApp(def.local, { env, ...where });
+      }
+      if (!found.ok) throw new Error(found.error);
+      const ready = await setUp(def.local, found.app, { env: found.run.env, signal: abort.signal, log });
+      if (!ready.ok) throw new Error(ready.error);
+      /* started afresh, with what was just put in */
+      await programs.stop(id);
+      const { tools: all, client } = await programs.ready(id, found.run);
+      const tools = forAgents(all);
+      if (abort.signal.aborted) { await programs.stop(id); throw new Error('cancelled'); }
+      write(id, { local: true, app: found.app, ...(found.version ? { version: found.version } : {}), list: tools, tools: tools.map(toolOf),
+        server: client.serverInfo?.title ?? client.serverInfo?.name, instructions: client.instructions ?? '', allow: def.local.allow ?? [], connectedAt: Date.now() });
+      log(`connector ${id}: connected, ${found.app ?? found.run.command}${found.version ? ` ${found.version}` : ''}, ${tools.length} tools`);
+      return { ok: true };
+    } catch (e) {
+      const cancelled = abort.signal.aborted;
+      const error = cancelled ? 'cancelled' : e instanceof Error ? e.message : String(e);
+      if (!cancelled) { failed.set(id, { error, ...(download ? { download } : {}) }); log(`connector ${id}: not connected (${error})`); }
+      return { ok: false, error, ...(cancelled ? { cancelled: true } : {}), ...(download && !cancelled ? { download } : {}) };
+    } finally {
+      signing.delete(id);
+      changed();
+    }
   }
 
   return {
     /** Every connector with whether it is signed in, signing in, run out, or failed, and the tools it offers. */
     async states() {
       return (await o.defs()).map((def) => {
-        const kept = read(def.id);
-        const connected = Boolean(kept?.oauth?.tokens?.access_token) && !kept.expired;
+        const kept = keptFor(def);
+        const connected = isConnected(def, kept);
+        const failure = failed.get(def.id);
         return { id: def.id, connected, signingIn: signing.has(def.id), expired: Boolean(kept?.expired),
-          ...(failed.has(def.id) ? { error: failed.get(def.id) } : {}), ...(kept?.server ? { server: kept.server } : {}),
-          tools: connected ? kept?.tools ?? [] : [], ...(kept?.connectedAt ? { connectedAt: kept.connectedAt } : {}) };
+          ...(failure ?? {}), ...(kept?.server ? { server: kept.server } : {}),
+          tools: connected ? kept?.tools ?? [] : [], ...(kept?.connectedAt ? { connectedAt: kept.connectedAt } : {}),
+          ...(def.local ? { local: /** @type {const} */ (true), running: programs.running(def.id), ...(kept?.version ? { version: kept.version } : {}) } : {}),
+          ...(keyed(def) ? { key: /** @type {const} */ (true), asks: asksList(def) } : {}),
+          /* what was done wins: connected without a sign-in, or by one; before either, its plugin's word */
+          ...((kept?.connectedAt ? kept.open : def.open || def.here) ? { open: /** @type {const} */ (true) } : {}),
+          ...(def.here ? { here: /** @type {const} */ (true) } : {}) };
       });
     },
 
     /**
      * Sign in to a connector: its service's page opened in the browser, its answer waited for (five minutes), then
-     * what the server offers read. Any sign-in kept before is let go first.
-     * @returns {Promise<{ ok: true } | { ok: false, error: string, cancelled?: boolean }>}
+     * what the server offers read. Any sign-in kept before is let go first. One connected by its key is connected with
+     * the `values` the person put in; asked with none, it says what it needs (`needsKey`, its `asks`), for its page to
+     * ask them. One whose service did not register OpenFilm is signed in to by its document when the service reads one,
+     * else the service has turned it away (`turnedAway`).
+     * @param {string} id @param {{ values?: unknown }} [given]
+     * @returns {Promise<{ ok: true } | { ok: false, error: string, cancelled?: boolean, refused?: true, turnedAway?: true, away?: true, needsKey?: true, title?: string, asks?: ConnectorAsk[] }>}
      */
-    async connect(id) {
+    async connect(id, given = {}) {
       const def = await defOf(id);
       if (!def) return { ok: false, error: `There is no connector "${id}".` };
+      if (def.local) return connectLocal(/** @type {any} */ (def));
+      if (keyed(def)) {
+        if (given.values === undefined) return { ok: false, error: `${def.title ?? id} needs its key.`, needsKey: true, title: def.title ?? id, asks: asksList(def) };
+        return connectKey(def, given.values);
+      }
+      if (!def.url) return { ok: false, error: `${def.title ?? id} has no address.` };
+      if (def.here) return connectHere(def);
       signing.get(id)?.cancel();
       failed.delete(id);
       const abort = new AbortController();
+      /** @type {Awaited<ReturnType<typeof listenForAnswer>> | null} */
       let callback = null;
       signing.set(id, { cancel: () => { abort.abort(); void callback?.close(); } });
       changed();
       try {
-        callback = await OAuthCallbackServer.listen({ host: '127.0.0.1', ...(o.callbackHost ? { redirectHost: o.callbackHost } : {}), timeoutMs: SIGN_IN_MS, renderPage: callbackPage });
-        rmSync(file(id), { force: true });
-        const provider = providerOf(def, callback.redirectUrl, { value: true });
-        const first = await authorizeMcp(provider, { serverUrl: def.url, fetch: doFetch, signal: abort.signal });
-        if (first === 'REDIRECT') {
-          const answer = await callback.waitForCallback(await provider.state());
+        const info = await signInOf(def, abort.signal);
+        if (!info?.authorizationServerMetadata && !info?.resourceMetadata) {
+          /* none named: a server that answers without a sign-in is connected as it is */
+          const offered = await toolsOf(def, null).catch(() => null);
           if (abort.signal.aborted) throw new Error('cancelled');
-          const done = await authorizeMcp(provider, { serverUrl: def.url, authorizationCode: answer.code, ...(answer.iss ? { iss: answer.iss } : {}), fetch: doFetch, signal: abort.signal });
-          if (done !== 'AUTHORIZED') throw new Error('The service did not let OpenFilm in.');
+          if (offered) {
+            write(id, { url: def.url, open: true, ...offered, connectedAt: Date.now(), expired: false });
+            log(`connector ${id}: connected with no sign-in, ${offered.tools.length} tools`);
+            return { ok: true };
+          }
         }
+        const metadata = info?.authorizationServerMetadata;
+        const documents = metadata?.client_id_metadata_document_supported === true;
+        /* a sign-in for these permissions, from its page to its answer. `document`: by OpenFilm's */
+        const signIn = async (/** @type {boolean} */ document, /** @type {string | undefined} */ scope) => {
+          const answers = callback = await listenForAnswer(document || byDocument(metadata));
+          if (abort.signal.aborted) throw new Error('cancelled');
+          rmSync(file(id), { force: true });
+          if (document) write(id, { url: def.url, document: true });
+          const provider = providerOf(def, answers.redirectUrl, { value: true });
+          /* the flow goes by what was just found, not a second look that might find otherwise */
+          if (info?.authorizationServerMetadata) await provider.saveDiscoveryState(info);
+          /* asked for both when the page opens and when its answer is taken */
+          const asking = { serverUrl: def.url, ...(scope ? { scope } : {}), fetch: doFetch, signal: abort.signal };
+          if (await authorizeMcp(provider, asking) !== 'REDIRECT') return provider;
+          const sent = await provider.state();
+          /* given up while the browser was opening: nothing listens for its answer any more, so none is waited for */
+          if (abort.signal.aborted) throw new Error('cancelled');
+          const answer = await answers.waitForCallback(sent);
+          if (abort.signal.aborted) throw new Error('cancelled');
+          const done = await authorizeMcp(provider, { ...asking, authorizationCode: answer.code, ...(answer.iss ? { iss: answer.iss } : {}) });
+          if (done !== 'AUTHORIZED') throw new Error('The service did not let OpenFilm in.');
+          return provider;
+        };
+        const wanted = def.document === true && documents;
+        const scope = permissionsFor(def.scopes, info);
+        const provider = await signIn(wanted, scope).catch(async (e) => {
+          /* once more, where there is another way: by OpenFilm's document, the service not having registered it; or for
+             no more than it names, its no (to registering, or to the permissions) perhaps to keeping the person signed in */
+          const document = wanted || (documents && e instanceof OAuthRegistrationError);
+          const less = document === wanted && (wouldNotRegister(e) || /scope/i.test(String(e?.message)));
+          const again = less ? permissionsFor(def.scopes, info, false) : scope;
+          if (abort.signal.aborted || (document === wanted && again === scope)) throw e;
+          log(`connector ${id}: ${String(e?.message)}; asked again ${less ? 'for no more than it names' : "by OpenFilm's document"}`);
+          await callback?.close().catch(() => {});
+          return signIn(document, again);
+        });
         const offered = await toolsOf(def, provider);
-        write(id, { ...read(id), ...offered, connectedAt: Date.now(), expired: false });
+        write(id, { ...read(id), url: def.url, ...offered, connectedAt: Date.now(), expired: false });
         log(`connector ${id}: signed in, ${offered.tools.length} tools`);
         return { ok: true };
       } catch (e) {
         const cancelled = abort.signal.aborted;
-        const error = cancelled ? 'cancelled' : e instanceof Error ? e.message : String(e);
-        if (!cancelled) { failed.set(id, error); log(`connector ${id}: sign-in failed (${error})`); }
-        return { ok: false, error, ...(cancelled ? { cancelled: true } : {}) };
+        const said = e instanceof Error ? e.message : String(e);
+        const no = !cancelled && wouldNotRegister(e) ? { turnedAway: /** @type {const} */ (true) } : {};
+        const error = cancelled ? 'cancelled' : no.turnedAway ? `${def.title ?? id} does not let OpenFilm sign in for now. Nothing on your side needs fixing.` : said;
+        if (!cancelled) { failed.set(id, { error, ...no }); log(`connector ${id}: sign-in failed (${said})`); }
+        return { ok: false, error, ...(cancelled ? { cancelled: true } : {}), ...no };
       } finally {
         signing.delete(id);
         await callback?.close().catch(() => {});
@@ -294,11 +856,13 @@ export function createConnectors(o) {
     /** A sign-in waiting for the browser, given up. */
     cancel(id) { signing.get(id)?.cancel(); },
 
-    /** Signed out: what was kept of it let go (the service's own grant stays until revoked there). */
+    /** Signed out: what was kept of it let go (the service's own grant stays until revoked there); a local one's program stopped. */
     disconnect(id) {
       if (!ID.test(id)) return;
       signing.get(id)?.cancel();
       failed.delete(id);
+      void programs.stop(id);
+      for (const key of allowed) if (key.startsWith(`${id}/`)) allowed.delete(key);
       rmSync(file(id), { force: true });
       changed();
     },
@@ -309,10 +873,13 @@ export function createConnectors(o) {
      * @param {Array<{ name: string, plugin: string, type: string }>} servers
      */
     async forSession(servers) {
-      const on = servers.filter((s) => s.type === 'http' && read(s.plugin)?.oauth?.tokens?.access_token && !read(s.plugin)?.expired);
+      const defs = await o.defs();
+      const on = servers.filter((s) => {
+        const def = defs.find((d) => d.id === s.plugin);
+        return def && s.type === (def.local ? 'stdio' : 'http') && isConnected(def, keptFor(def));
+      });
       if (!on.length) return [];
       const base = await openDoor();
-      const defs = await o.defs();
       return on.map((s) => ({ name: s.name, plugin: s.plugin, title: defs.find((d) => d.id === s.plugin)?.title ?? s.name, type: 'http', url: `${base}/${s.plugin}` }));
     },
 
@@ -321,6 +888,7 @@ export function createConnectors(o) {
 
     async close() {
       for (const s of signing.values()) s.cancel();
+      await programs.close();
       await new Promise((done) => (server ? server.close(() => done(undefined)) : done(undefined)));
     },
   };
@@ -329,13 +897,17 @@ export function createConnectors(o) {
 /**
  * The page's way to the connectors (preload.cjs `connectors`):
  *   desktop:connectors:list        → [ConnectorState]
- *   desktop:connectors:connect     { id } → { ok } | { ok: false, error, cancelled? }   signed in, in the browser
+ *   desktop:connectors:connect     { id, values? } → { ok } | { ok: false, error, cancelled?, needsKey?, asks? }   signed in,
+ *                                  in the browser, or connected by what the person put in (`values`: its key)
  *   desktop:connectors:cancel      { id }   a sign-in waiting for the browser, given up
  *   desktop:connectors:disconnect  { id }   signed out
+ *   desktop:connectors:add         { url, title?, key? } → { id }   one of the person's own, by its server's address (`key`: it takes one)
+ *                                  (`add`: openfilm/connectors addConnector), to sign in to next
  * and `desktop:connectors` sent to the pages with every change.
  * @param {import('electron').IpcMain} ipcMain
  * @param {ReturnType<typeof createConnectors>} connectors
- * @param {{ trusted: (event: unknown) => boolean, log?: (line: string) => void }} o
+ * @param {{ trusted: (event: unknown) => boolean, log?: (line: string) => void,
+ *   add?: (given: { url: string, title?: string, key?: boolean }) => { id: string } | Promise<{ id: string }> }} o
  */
 export function registerConnectorsIpc(ipcMain, connectors, o) {
   const handle = (channel, fn) => ipcMain.handle(channel, async (event, opts) => {
@@ -344,7 +916,13 @@ export function registerConnectorsIpc(ipcMain, connectors, o) {
   });
   const idOf = (opts) => (typeof opts.id === 'string' && ID.test(opts.id) ? opts.id : (() => { throw new Error('no such connector'); })());
   handle('desktop:connectors:list', () => connectors.states());
-  handle('desktop:connectors:connect', (opts) => connectors.connect(idOf(opts)));
+  handle('desktop:connectors:connect', (opts) => connectors.connect(idOf(opts), opts.values && typeof opts.values === 'object' ? { values: opts.values } : {}));
   handle('desktop:connectors:cancel', (opts) => { connectors.cancel(idOf(opts)); return { ok: true }; });
   handle('desktop:connectors:disconnect', (opts) => { connectors.disconnect(idOf(opts)); return { ok: true }; });
+  handle('desktop:connectors:add', async (opts) => {
+    if (!o.add) throw new Error('connectors cannot be added here');
+    if (typeof opts.url !== 'string') throw new Error('give the connector\'s address');
+    const { id } = await o.add({ url: opts.url.slice(0, 600), ...(typeof opts.title === 'string' ? { title: opts.title.slice(0, 60) } : {}), ...(opts.key === true ? { key: true } : {}) });
+    return { id };
+  });
 }

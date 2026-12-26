@@ -1,17 +1,39 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { revOf } from '../../../plugins/film/server/film.mjs';
-import { createWatchers, watchFolder, watchTree } from '../../../packages/openfilm/studio/server/watch.mjs';
+import { createWatchers, fileStamps, watchFolder, watchTree } from '../../../packages/openfilm/studio/server/watch.mjs';
+import { addLinkedPlaces, changeMediaReferences } from '../../../packages/openfilm/src/media-links.mjs';
 /* the film library follows film.html (plugins/film/watch.mjs), as Studio's watch of a project is given it */
 import { watch as filmFollow } from '../../../plugins/film/watch.mjs';
 
 const settle = (ms = 400) => new Promise((r) => setTimeout(r, ms));
-const until = async (ready) => {
-  for (const end = Date.now() + 4000; !ready() && Date.now() < end;) await settle(25);
-  assert.ok(ready(), 'the presence change was reported');
+const until = async (ready, said = 'the presence change was reported', ms = 4000) => {
+  for (const end = Date.now() + ms; !ready() && Date.now() < end;) await settle(25);
+  assert.ok(ready(), said);
+};
+/**
+ * Once the watch has started and told what the test's own setup did, `seen` is emptied for the events a test counts.
+ * Both come some time after the watch is asked for: macOS starts its native watch a moment later (a file written at once
+ * was never reported, 1 run in 10 here), and reports a folder made just before it started after that (some 10 ms later
+ * here; on a busy runner after the 600 ms waited before, which then counted it with the test's writes: "several files
+ * settle into one event", 2 !== 1). A file is written until one is reported: it was written once the watch was
+ * running, and everything before it is reported first. A file of its own each time, so none still to come is mistaken
+ * for one the test made. (A read of the files is kept out of the way, `scanMs`: one between such a write and its report
+ * would tell it twice.)
+ */
+const caughtUp = async (root, seen) => {
+  const told = (name) => seen.some((e) => e.type === 'files' && (!e.paths || e.paths.includes(name)));
+  for (let n = 0, end = Date.now() + 15000; ; n++) {
+    const name = `caught-up-${n}.txt`;
+    writeFileSync(join(root, name), '');
+    for (const wait = Date.now() + 500; !told(name) && Date.now() < wait;) await settle(25);
+    if (told(name)) break;
+    assert.ok(Date.now() < end, 'the watch reported a file written once it had started');
+  }
+  seen.length = 0;
 };
 
 test('a deleted film is said missing once, never gone, while its folder remains; no empty film is published', async () => {
@@ -19,10 +41,9 @@ test('a deleted film is said missing once, never gone, while its folder remains;
   writeFileSync(join(root, 'film.html'), 'original');
   mkdirSync(join(root, '.openfilm'));
   const seen = [];
-  const stop = watchFolder(root, (event) => seen.push(event), { follows: [filmFollow] });
+  const stop = watchFolder(root, (event) => seen.push(event), { follows: [filmFollow], scanMs: 600_000 });
   try {
-    await settle(600);
-    seen.length = 0;
+    await caughtUp(root, seen);
     rmSync(join(root, 'film.html'));
     await until(() => seen.some((e) => (e.type === 'followed' && e.missing)));
     writeFileSync(join(root, '.openfilm', 'cache'), 'cache written after deletion');
@@ -38,10 +59,9 @@ test('a film deleted and written again seconds later (an agent replacing it whol
   const root = mkdtempSync(join(tmpdir(), 'of-watch-film-back-'));
   writeFileSync(join(root, 'film.html'), 'original');
   const seen = [];
-  const stop = watchFolder(root, (event) => seen.push(event), { follows: [filmFollow] });
+  const stop = watchFolder(root, (event) => seen.push(event), { follows: [filmFollow], scanMs: 600_000 });
   try {
-    await settle(600);
-    seen.length = 0;
+    await caughtUp(root, seen);
     rmSync(join(root, 'film.html'));
     await until(() => seen.some((e) => (e.type === 'followed' && e.missing)));
     await settle(1500);
@@ -112,18 +132,126 @@ test('an open film picks up in-place and atomic writes even with no filesystem e
   }
 });
 
+test('a page the native watcher never reported is told after a read of the files: changed, new, gone; not Studio\'s own', async () => {
+  /* Windows drops events now and then: a page an agent outside the app rewrote stayed as it was in the preview */
+  const root = mkdtempSync(join(tmpdir(), 'of-watch-missed-'));
+  writeFileSync(join(root, 'film.html'), 'film');
+  writeFileSync(join(root, 's1.html'), '<p>one</p>');
+  mkdirSync(join(root, '.openfilm'));
+  mkdirSync(join(root, 'node_modules'));
+  const seen = [];
+  const stop = watchFolder(root, (event) => seen.push(event), { follows: [filmFollow], watch: () => () => {}, scanMs: 150 });
+  const told = () => seen.filter((e) => e.type === 'files').flatMap((e) => e.paths ?? ['(all)']);
+  try {
+    await settle(400);
+    seen.length = 0;
+    writeFileSync(join(root, 's1.html'), '<p>one, rewritten</p>');
+    await until(() => told().includes('s1.html'));
+    mkdirSync(join(root, 'scenes'));
+    writeFileSync(join(root, 'scenes', 's2.html'), '<p>two</p>');
+    await until(() => told().includes('scenes/s2.html'));
+    rmSync(join(root, 's1.html'));
+    await until(() => told().filter((p) => p === 's1.html').length === 2);
+    seen.length = 0;
+    writeFileSync(join(root, '.openfilm', 'cache'), 'z');
+    writeFileSync(join(root, 'node_modules', 'x.js'), 'z');
+    await settle(700);
+    assert.deepEqual(told(), [], 'Studio\'s own folder and dependencies are no change');
+  } finally {
+    stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('what the native watcher reported is not told again by the read of the files', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'of-watch-heard-'));
+  writeFileSync(join(root, 's1.html'), '<p>one</p>');
+  /** @type {(name: string | null) => void} */
+  let report = () => {};
+  const seen = [];
+  const stop = watchFolder(root, (event) => seen.push(event), { watch: (_root, onChange) => { report = onChange; return () => {}; }, scanMs: 150 });
+  try {
+    await settle(400);
+    seen.length = 0;
+    writeFileSync(join(root, 's1.html'), '<p>one, rewritten</p>');
+    report('s1.html');
+    await settle(900);
+    assert.deepEqual(seen, [{ type: 'files', paths: ['s1.html'] }], 'once, as the watcher said it');
+  } finally {
+    stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('the read of the files stops at its limit and skips what the watch does not watch', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'of-watch-stamps-'));
+  for (let i = 0; i < 5; i++) writeFileSync(join(root, `p${i}.html`), String(i));
+  mkdirSync(join(root, '.git'));
+  writeFileSync(join(root, '.git', 'HEAD'), 'x');
+  mkdirSync(join(root, 'dist'));
+  writeFileSync(join(root, 'dist', 'out.js'), 'x');
+  writeFileSync(join(root, 'film.html.0123456789ab.tmp'), 'x');
+  try {
+    assert.deepEqual([...(await fileStamps(root)).keys()].sort(), ['p0.html', 'p1.html', 'p2.html', 'p3.html', 'p4.html']);
+    assert.equal((await fileStamps(root, 3)).size, 3);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a video put in a linked folder is told, by a link or a reference; a link to a place never linked is not read (#674)', async (t) => {
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'of-watch-linked-')));
+  const home = process.env.OPENFILM_HOME;
+  process.env.OPENFILM_HOME = join(dir, 'home');
+  t.after(() => {
+    if (home === undefined) delete process.env.OPENFILM_HOME; else process.env.OPENFILM_HOME = home;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const root = join(dir, 'project'), shoot = join(dir, 'nas', 'shoot'), drive = join(dir, 'drive'), elsewhere = join(dir, 'elsewhere');
+  for (const folder of [join(root, 'assets'), shoot, drive, elsewhere]) mkdirSync(folder, { recursive: true });
+  writeFileSync(join(root, 'film.html'), 'film');
+  writeFileSync(join(shoot, 'a.mp4'), 'a');
+  writeFileSync(join(drive, 'b.mp4'), 'b');
+  writeFileSync(join(elsewhere, 'secret.txt'), 's');
+  const kind = process.platform === 'win32' ? 'junction' : 'dir';
+  symlinkSync(shoot, join(root, 'assets', 'shoot'), kind);
+  symlinkSync(elsewhere, join(root, 'assets', 'elsewhere'), kind);
+  addLinkedPlaces([shoot, drive]);
+  changeMediaReferences(root, () => [{ name: 'assets/drive', to: drive, directory: true, added: Date.now() }]);
+  assert.deepEqual([...(await fileStamps(root)).keys()].sort(), ['assets/drive/b.mp4', 'assets/shoot/a.mp4', 'film.html']);
+  /* the project's own files first: a linked shoot does not crowd them out of the limit */
+  assert.deepEqual([...(await fileStamps(root, 1)).keys()], ['film.html']);
+  const seen = [];
+  const stop = watchFolder(root, (event) => seen.push(event), { watch: () => () => {}, scanMs: 150 });
+  const told = () => seen.filter((e) => e.type === 'files').flatMap((e) => e.paths ?? ['(all)']);
+  try {
+    await settle(400);
+    seen.length = 0;
+    mkdirSync(join(shoot, 'day2'));
+    writeFileSync(join(shoot, 'day2', 'c.mp4'), 'c');
+    await until(() => told().includes('assets/shoot/day2/c.mp4'), 'a video in a linked folder is told');
+    writeFileSync(join(drive, 'd.mp4'), 'd');
+    await until(() => told().includes('assets/drive/d.mp4'), 'a video in a referenced folder is told');
+    writeFileSync(join(elsewhere, 'more.txt'), 'm');
+    await settle(500);
+    assert.ok(!told().some((p) => p.startsWith('assets/elsewhere')), 'a place never linked is not read');
+  } finally {
+    stop();
+  }
+});
+
 test('film.html changes come with their revision, other files as one files event; .openfilm/ is not watched', async () => {
   const root = mkdtempSync(join(tmpdir(), 'of-watch-'));
   writeFileSync(join(root, 'film.html'), '{"stage":{"w":1,"h":1},"tracks":[]}');
   mkdirSync(join(root, '.openfilm'));
   mkdirSync(join(root, 'assets'));
-  const watchers = createWatchers({ follows: () => [filmFollow] });
+  /* the native watcher's events alone: a read of the files that came between the writes and their report would tell
+     them too (that read is tested on its own above) */
+  const watchers = createWatchers({ follows: () => [filmFollow], scanMs: 600_000 });
   const seen = [];
   const stop = watchers.subscribe(root, (e) => seen.push(e));
   try {
-  /* macOS reports the folder's own creation a moment late: let it pass before the writes this test counts */
-  await settle(600);
-  seen.length = 0;
+  await caughtUp(root, seen);
 
   const text = '{"stage":{"w":2,"h":2},"tracks":[]}';
   writeFileSync(join(root, 'film.html'), text);
@@ -198,6 +326,34 @@ test('renamed folders keep their listeners and original unsubscribe functions th
   } finally {
     watchers.closeAll();
     rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+if (process.platform === 'win32') test('a blocked parent rename restores the timeline watcher and notices edits during the pause', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'of-watch-parts-'));
+  const part = join(root, 'timelines', 'alternate');
+  mkdirSync(part, { recursive: true });
+  const film = join(part, 'film.html');
+  writeFileSync(film, 'initial');
+  const watchers = createWatchers({ follows: () => [filmFollow], scanMs: 600_000 });
+  const seen = [];
+  const stop = watchers.subscribe(part, e => seen.push(e));
+  try {
+    await caughtUp(part, seen);
+    const restore = watchers.pause([part]);
+    writeFileSync(film, 'during rename');
+    restore();
+    restore();
+    await until(() => seen.some(e => e.type === 'followed' && e.rev === revOf('during rename')));
+    writeFileSync(join(part, 'later.html'), 'after rename');
+    await until(() => seen.some(e => e.type === 'files' && e.paths?.includes('later.html')));
+    const cancelled = watchers.pause([part]);
+    stop();
+    cancelled();
+    assert.deepEqual(watchers.roots(), []);
+  } finally {
+    watchers.closeAll();
+    rmSync(root, { recursive: true, force: true, maxRetries: 5 });
   }
 });
 

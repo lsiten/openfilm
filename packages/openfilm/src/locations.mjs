@@ -126,17 +126,32 @@ const holdsWork = (folder) => ['Projects', 'Saved', 'Skills'].some((name) => {
   try { return readdirSync(join(folder, name)).some((entry) => !entry.startsWith('.')); } catch { return false; }
 });
 
+/** The shared prefs' key keeping, on Windows, the videos folder OpenFilm's folder was put in (videosFolder). */
+const VIDEOS_KEPT = 'videosFolder';
+
 /**
  * The person's videos folder, where OpenFilm keeps its folder: ~/Movies on macOS; on Windows the Videos folder where
  * Windows keeps it (windowsFolder). OpenFilm 0.5.1 and before took %USERPROFILE%\Videos whatever Windows said: work
  * already in an OpenFilm folder there stays found there, until the person moves it in Settings. ~/Videos elsewhere.
- * @param {{ platform?: string, home?: string, windows?: () => string }} [o] for tests
+ *
+ * On Windows the folder is decided once and kept (the shared prefs.json, which every OpenFilm on the computer reads:
+ * Studio, the `openfilm` command the agents run), never again from whether %USERPROFILE%\Videos\OpenFilm holds
+ * anything at the moment. 0.5.2 asked that every time, so with Videos moved (D:\) OpenFilm's folder went back and forth
+ * as the last project there was deleted and one put back: new projects, Saved and Skills landed on one disk, then on
+ * the other (a person, 2026-12-02: their project's files were gone after closing and opening the app).
+ * `kept` and `keep` read and write that choice (for tests).
+ * @param {{ platform?: string, home?: string, windows?: () => string, kept?: () => unknown, keep?: (folder: string) => void }} [o]
  */
-export function videosFolder({ platform = process.platform, home = homedir(), windows = () => windowsFolder('My Video') } = {}) {
+export function videosFolder({ platform = process.platform, home = homedir(), windows = () => windowsFolder('My Video'),
+  kept = () => sharedPref(VIDEOS_KEPT), keep = (folder) => setSharedPref(VIDEOS_KEPT, folder) } = {}) {
   if (platform === 'darwin') return join(home, 'Movies');
   if (platform !== 'win32') return join(home, 'Videos');
+  const was = kept();
+  if (typeof was === 'string' && win32.isAbsolute(was)) return was;
   const earlier = join(home, 'Videos');
-  return holdsWork(join(earlier, 'OpenFilm')) ? earlier : windows();
+  const folder = holdsWork(join(earlier, 'OpenFilm')) ? earlier : windows();
+  try { keep(folder); } catch { /* not kept (a home that cannot be written): decided again next time */ }
+  return folder;
 }
 
 /** Where new projects go unless the person chose: OPENFILM_LIBRARY, else OpenFilm/Projects in the videos folder (~/Movies on macOS). */
@@ -159,6 +174,20 @@ const savedDefault = () => join(dirname(libraryDefault()), 'Saved');
  * in D:\Films\Saved: nothing is made in a folder above the one the person chose).
  */
 export function savedTarget(projects = chosenFolder('projectsFolder')) {
+  if (process.env.OPENFILM_SAVED) return process.env.OPENFILM_SAVED;
+  /* a place the person chose for it (Settings → Storage): kept there whatever the projects folder does */
+  const own = savedOwn();
+  return own ?? savedBeside(projects);
+}
+
+/** The library's own place, when the person chose one for it (prefs `savedOwn`), or null: it goes with the projects. */
+export const savedOwn = () => (sharedPref('savedOwn') === true ? chosenFolder('savedFolder') : null);
+
+/**
+ * Where Saved goes with the projects folder, a place of its own not chosen.
+ * @param {string | null} projects
+ */
+export function savedBeside(projects = chosenFolder('projectsFolder')) {
   if (process.env.OPENFILM_SAVED) return process.env.OPENFILM_SAVED;
   if (!projects || !relative(libraryDefault(), projects)) return savedDefault();
   return basename(projects).toLowerCase() === 'projects' ? join(dirname(projects), 'Saved') : join(projects, 'Saved');
@@ -214,13 +243,16 @@ export function freeSpace(/** @type {string} */ folder) {
 }
 
 /**
- * The projects folder and its disk space, and the current and intended locations of the personal asset library.
+ * The projects folder and its disk space, and the current and intended locations of the personal asset library: where it
+ * is, where it should be (`target`), whether it goes with the projects folder or has a place the person chose
+ * (`chosen`), where it goes back to (`default`), its disk's free space, and `fixed` when OPENFILM_SAVED sets it.
  */
 export function locations() {
   const one = (/** @type {string} */ path, /** @type {string} */ fallback, /** @type {boolean} */ chosen) => ({ path, default: fallback, chosen, free: freeSpace(path), count: libraryProjects(path).length });
   return {
     projects: one(libraryRoot(), libraryDefault(), chosenFolder('projectsFolder') !== null),
-    saved: { path: savedRoot(), target: savedTarget(), followsProjects: !process.env.OPENFILM_SAVED },
+    saved: { path: savedRoot(), target: savedTarget(), followsProjects: !process.env.OPENFILM_SAVED && !savedOwn(), chosen: Boolean(savedOwn()),
+      default: savedBeside(), free: freeSpace(savedRoot()), fixed: Boolean(process.env.OPENFILM_SAVED) },
   };
 }
 
