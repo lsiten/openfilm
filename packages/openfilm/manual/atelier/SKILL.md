@@ -9,7 +9,7 @@ A kit of ready scenes you drop into a film. A skill never changes OpenFilm: this
 templates, a theme, a catalog and a validator, and you make them by copying a scene into the project
 and wiring it into `film.html`, like anything else you write. When you make a chart, a title, a
 screen or a terminal, take a ready one here rather than drawing it from scratch; when you make a
-kind you have not, add it as a new scene (the end of this file).
+kind you have not, follow the [scene authoring checklist](references/add-scene.md).
 
 The five in it are:
 - **Data-viz scenes** — `bar`, `line`, `pie`, `kpi`, `progress`, in `charts/`.
@@ -18,8 +18,7 @@ The five in it are:
 - **A catalog and a validator** — `catalog.json` names every scene and what it takes; `scripts/validate.mjs`
   checks a film and its scenes before you say it is done.
 - **Screen scenes** — `screenshot` and `terminal`, in `screens/`, a screen drawn without a capture.
-- **A way to add a scene** — the checklist at the end, so a new scene comes out that the catalog, the
-  validator and the next agent all find and trust.
+- **A way to add a scene** — a [checklist](references/add-scene.md) for scenes the catalog, validator and next agent can use.
 
 ## The one contract
 
@@ -108,23 +107,4 @@ It reads the files; it does not render. For black frames, white flashes and soun
 `openfilm look --full`. A warning is still a pass; a failure is not. Fix a failure before you say it
 is done.
 
-## Adding a scene (the rule)
-
-The scenes in this kit are the whole point only if a new one comes out that the catalog, the
-validator and the next agent all find and trust. When you add one — a map, a quote, a table, a
-countdown, a scene you have not — do these five, in order:
-
-1. **One function is enough.** Write the scene as a page: a `window.film` with a `frame(t)` and the
-   preview-fallback loop, the picture a function of `t` alone. Colors from the CSS variables. A chart
-   into a real `<svg>`.
-2. **Load the theme.** Put `<link rel="stylesheet" href="theme.css">` in the `<head>` and read the
-   colors from it, so the new scene shares the film's look.
-3. **Name it in the catalog.** Add an entry to `catalog.json`: its name, file, kind, what it draws,
-   the colors it reads, and what you edit. A scene not in the catalog is a scene the next agent will
-   not find.
-4. **Look at it.** Copy it into the project, put it on a track, `openfilm look` it, and see the frame
-   for yourself — not the text a command prints.
-5. **Validate it.** Run `scripts/validate.mjs` on the film. A failure is a stop; a warning you keep
-   is a choice you make on purpose.
-
-A scene that misses any of the five is not in the kit.
+To add a scene, follow the [scene authoring checklist](references/add-scene.md).

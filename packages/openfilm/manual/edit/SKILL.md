@@ -1,6 +1,6 @@
 ---
 name: edit
-description: How an OpenFilm film is made, and how to see it. Read it whole before you make or change a film, its film.html or its pages, and before you look at one.
+description: How an OpenFilm film is made, and how to see it. Read it before making, changing or checking a film.
 ---
 
 # Making a film
@@ -15,28 +15,7 @@ A folder:
 
 ## film.html
 
-    <!doctype html>
-    <html>
-    <head>
-    <meta charset="utf-8">
-    <meta name="viewport" content="width=1920, height=1080">
-    <style>
-      .card { object-fit: cover; border-radius: 24px; }
-    </style>
-    </head>
-    <body>
-    <section>
-      <iframe src="title.html"></iframe>
-      <img src="assets/logo.png#t=0,3" at="6" style="left: 1640px; top: 60px; width: 200px">
-    </section>
-    <section>
-      <video src="assets/a.mp4#t=2,8" at="2" class="card" style="left: 160px; top: 90px; width: 1600px; height: 700px"></video>
-    </section>
-    <section>
-      <audio src="assets/bed.mp3" volume="0.6"></audio>
-    </section>
-    </body>
-    </html>
+[Timeline markup](references/authoring.md#editable-timeline) shows a complete example.
 
 - The viewport is the film's frame, in CSS pixels; without it, 1920×1080.
 - Each `<section>` is a track of clips that do not overlap; any clip goes on any track. The sections are the tracks as Studio's timeline shows them, top first: the first one's pictures are on top, so titles go before the footage they cover, and the background last. What a page does not paint is transparent; a moment with no clip is black.
@@ -47,8 +26,7 @@ A folder:
   - `at`: where it starts in the film, in seconds; without it, 0.
   - `left`, `top`, `width`, `height` in its `style` (px) and `rotate` (degrees, clockwise): where it sits. Without them, a video or picture is the stage, and a page is its own size, centered. With only `width` or `height`, the other keeps its proportions.
   - Its look is CSS, in `class` or `style`: a video or picture fits whole in its box unless you say otherwise (`object-fit: cover` crops it to the box).
-  - It moves by CSS animation: `animation` in its `style`, its `@keyframes` in film.html's `<style>`. Its time starts at the clip's `at`. Move it with `translate` (px, or `vw`/`vh` of the stage), `scale` and `rotate`, never `transform`, `left` or `top`: these go on top of its box, about its center. `--clip-length` is how long the clip is (`4.2s`): time a way out from its end with it. For example a slow push in and a push out to the left:
-    `<style>@keyframes push { from { scale: 1 } to { scale: 1.1 } } @keyframes out { to { translate: -100vw 0 } }</style>` … `style="animation: push var(--clip-length) linear both, out .5s ease-in calc(var(--clip-length) - .5s) both"`. Shots that follow one another go end to end on one track. A transition at a cut is one of the library's (`openfilm get transition`, see media), put over the cut as its `--take` says; one of your own is each shot's way in and out on that same track. Only two clips that must show at once, one fading over the other, overlap on two tracks.
+  - Clip motion uses CSS `animation` and film.html `@keyframes`, timed from the clip's `at`. Animate `translate`, `scale`, and `rotate` on top of the clip box. Leave `transform`, `left` and `top` for placement. For exits and transitions see [clip animation](references/authoring.md#clip-animation-and-transitions).
   - `speed` (video and sound): 0.1 to 100. The clip lasts `(out − in) / speed` seconds. To make it faster or slower, change `speed` only: never make the file again at another speed, nor move its `.vtt`'s times. Its words (the `.vtt` beside it) follow `speed` on their own.
   - `volume` (video and sound): 1 is the file's own level; `muted` silences it.
   - `id`: a name, unique in the film; without it, the file's name.
@@ -58,14 +36,7 @@ A folder:
 
 ## A page
 
-    <script type="module">
-    window.film = {
-      frame(t) { /* draw the whole picture at t seconds */ },
-      duration: 6,                  // optional: the page's own length, in seconds
-      ready: loadEverything(),      // optional: a Promise; drawing starts once it settles
-      width: 480, height: 320,      // optional: a page that is only a part of the picture
-    };
-    </script>
+Set `window.film.frame(t)` and optional `duration`, `ready`, `width` and `height` as in the [page example](references/authoring.md#a-page-drawn-at-time-t).
 
 The **atelier** skill (`openfilm skill atelier`) has ready scenes — charts, a theme, a screen, a terminal — that follow this same contract; use one before you draw a scene from scratch, and read it when you add a kind you do not have.
 
@@ -83,6 +54,7 @@ The words of a sound or a video are a WebVTT beside it with the same name (`vo/1
 
 ## Seeing it
 
-`openfilm look`, in the film's folder: a contact sheet of the whole film with its sound, and a check that the same t draws the same picture. `look 4.5` is one frame at full size, `look 3-6` a stretch, `look assets/a.mp4` a media file. After a render, `look --full` watches every frame of the rendered film for white flashes, jumping frames, still pictures and black, and `look --loudness=-14` says how far the mix is from a delivery loudness. `look` prints each saved frame's path; it is a PNG picture, so open it as an image to actually see it — reading only the text it prints is not seeing the film. That is your self-check after you make or change a film: look at the frames for misalignment, missing sound, cropping, font failures, composition, black or jumping frames, and never say it works or looks right before you have looked at them.
-
-A render that stopped on its own (a crash or the computer asleep) is resumed by running it again with the same options: it draws only what it had not finished. Cancelling on purpose clears its chunks.
+Run `openfilm look` in the film's folder for a contact sheet and deterministic frame check.
+`look 4.5` shows one full-size frame, `look 3-6` a stretch and `look assets/a.mp4` a media file.
+Open the printed PNGs and check framing, fonts, continuity, composition and motion. Play the film
+to verify sound. For render-wide checks or resume options read [render checks](references/render.md).

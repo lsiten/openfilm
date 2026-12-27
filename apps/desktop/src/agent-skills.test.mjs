@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, utimesS
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { codexServers, mergeConfig, ownMcpServers, ownSkills, sessionSkills, skillStore } from './agent-skills.mjs';
+import { ownAgentPrompt } from './agents.mjs';
 
 /* which skills are off is read from Studio's prefs.json: a scratch home, never the person's */
 process.env.OPENFILM_HOME = mkdtempSync(join(tmpdir(), 'of-agent-skills-home-'));
@@ -136,10 +137,15 @@ test("a skill the person turned off, OpenFilm's own too, is given to no session"
   const w = world();
   mkdirSync(w.openfilmHome, { recursive: true });
   /* by uid, and by name as kept before uids */
-  writeFileSync(join(w.openfilmHome, 'prefs.json'), JSON.stringify({ skillsOff: ['brand', 'openfilm/canvas', 'openfilm/atelier'] }));
-  const pi = await sessionSkills('byok', { cwd: w.project, home: w.home, dataDir: w.dataDir, mine: join(w.openfilmHome, 'skills'), prefsHome: w.openfilmHome });
+  const options = { cwd: w.project, home: w.home, dataDir: w.dataDir, mine: join(w.openfilmHome, 'skills'), prefsHome: w.openfilmHome };
+  const defaults = await sessionSkills('byok', options);
+  assert.ok(ownAgentPrompt(defaults.piSkills.names).includes('`openfilm-edit`'), 'Pi receives the enabled skill directive by its loaded name');
+  writeFileSync(join(w.openfilmHome, 'prefs.json'), JSON.stringify({ skillsOff: ['brand', 'openfilm/edit', 'openfilm/canvas', 'openfilm/atelier'] }));
+  const pi = await sessionSkills('byok', options);
   assert.ok(!pi.piSkills.names.includes('project-brand'));
-  assert.deepEqual(pi.piSkills.names.slice(0, 2), ['openfilm-edit', 'openfilm-media'], 'one of OpenFilm\'s own, too');
+  assert.equal(pi.piSkills.names[0], 'openfilm-media', 'an enabled core skill stays first');
+  assert.ok(!pi.piSkills.names.includes('openfilm-edit'));
+  assert.ok(!ownAgentPrompt(pi.piSkills.names).includes('`openfilm-edit`'), 'Pi omits the directive when the skill is disabled');
   assert.ok(!pi.piSkills.names.includes('openfilm-canvas'));
   assert.ok(!pi.piSkills.names.includes('openfilm-atelier'));
   assert.ok(pi.piSkills.names.includes('local-lyric-pv'));
