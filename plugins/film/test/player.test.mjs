@@ -21,23 +21,35 @@ class Element {
   getBoundingClientRect() { return { left: 0, width: 100 }; }
 }
 
-async function player(t) {
+async function player(t, { streaming = false } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'of-player-'));
   writeFileSync(join(root, 'film.html'), '<!doctype html><html><head><meta name="film-width" content="640"><meta name="film-height" content="360"></head><body><section><audio src="tone.wav" duration="4"></audio></section></body></html>');
   const site = await serve(root);
   t.after(async () => { await site.close(); rmSync(root, { recursive: true, force: true }); });
   const html = await (await fetch(`${site.url}/film.html?player=1`)).text();
-  const intervals = new Map(), frames = new Map(), messages = [], events = {}, draws = [], nodes = [];
+  const intervals = new Map(), timers = new Map(), frames = new Map(), messages = [], events = {}, draws = [], nodes = [];
   let now = 0, next = 0;
   const animation = { playState: 'running', currentTime: 0, pause() { this.playState = 'paused'; } };
+  const streams = [];
+  class Audio {
+    paused = true;
+    readyState = 4;
+    constructor() { streams.push(this); }
+    async play() { this.paused = false; }
+    pause() { this.paused = true; }
+    load() {}
+    removeAttribute(name) { delete this[name]; }
+    removeEventListener() {}
+  }
   class AudioContext {
-    state = 'running'; currentTime = 0; destination = {}; baseLatency = 0; outputLatency = 0;
-    createGain() { return { gain: { value: 1 }, connect() { return this; } }; }
+    state = 'running'; get currentTime() { return now / 1000; } destination = {}; baseLatency = 0; sampleRate = RATE; outputLatency = 0;
+    createGain() { return { gain: { value: 1, setValueAtTime() {}, linearRampToValueAtTime() {} }, connect(target) { return target; }, disconnect() {} }; }
+    createMediaElementSource() { return { connect(target) { return target; }, disconnect() {} }; }
     createDynamicsCompressor() { return { threshold: {}, knee: {}, ratio: {}, attack: {}, release: {}, connect() {} }; }
     createChannelSplitter() { return { connect() {} }; }
     createAnalyser() { return { fftSize: 2048 }; }
     addEventListener() {}
-    decodeAudioData() { return Promise.resolve({ duration: 4 }); }
+    decodeAudioData() { return Promise.resolve({ duration: 4, length: 4 * RATE, numberOfChannels: 2 }); }
     createBufferSource() {
       const node = { connect() { return this; }, start(at, offset, length) { Object.assign(this, { at, offset, length, active: true }); }, stop() { this.active = false; } };
       nodes.push(node); return node;
@@ -52,14 +64,17 @@ async function player(t) {
     __filmSounds: () => [{ src: 'tone.wav', at: 0, from: 0, to: 4, speed: 1, volume: 1 }],
     location: { href: `${site.url}/film.html?player=1` },
   };
-  const context = vm.createContext({ window, document, AudioContext, OfflineAudioContext: AudioContext, setTimeout: () => {}, URL, console, RATE, limiterLatency, MEDIA_RATE_MIN, MEDIA_RATE_MAX, mediaPlays,
+  const context = vm.createContext({ window, document, AudioContext, OfflineAudioContext: AudioContext, AbortController, Audio, ArrayBuffer, URL, console, RATE, limiterLatency, MEDIA_RATE_MIN, MEDIA_RATE_MAX, mediaPlays,
     performance: { now: () => now },
+    setTimeout: (fn, ms = 0) => { timers.set(++next, { fn, at: now + ms }); return next; },
+    clearTimeout: id => timers.delete(id),
     setInterval: fn => { intervals.set(++next, fn); return next; }, clearInterval: id => intervals.delete(id),
     requestAnimationFrame: fn => { frames.set(++next, fn); return next; }, cancelAnimationFrame: id => frames.delete(id),
-    fetch: async () => ({ ok: true, status: 200, headers: { get: () => null }, arrayBuffer: async () => new ArrayBuffer(8) }),
+    fetch: async () => ({ ok: true, status: 200, headers: { get: key => key === 'x-sound-length' && !streaming ? '4' : null }, arrayBuffer: async () => new ArrayBuffer(8) }),
     HTMLMediaElement: class { get currentTime() { return 0; } set currentTime(value) {} },
   });
   Object.assign(window, { performance: context.performance, Date: vm.runInContext('Date', context), requestAnimationFrame: context.requestAnimationFrame,
+    setTimeout: context.setTimeout, clearTimeout: context.clearTimeout,
     setInterval: context.setInterval, clearInterval: context.clearInterval });
   for (const [, script] of html.matchAll(/<script>([\s\S]*?)<\/script>/g)) {
     if (script.includes('window.filmHost=') || script.includes("source: 'openfilm-player'")) vm.runInContext(script, context);
@@ -74,9 +89,16 @@ async function player(t) {
   for (const fn of [...intervals.values()]) fn();
   await flush();
   const command = async (cmd, time) => { events.message({ source: window.parent, data: { source: 'easel', type: 'openfilm:player-command', cmd, time } }); await flush(); };
-  return { nodes, animation, context, draws, messages, document, command,
+  return { nodes, streams, animation, context, draws, messages, document, command,
     state: () => messages.at(-1),
-    async tick(ms) { now += ms; const callbacks = [...frames.values()]; frames.clear(); for (const fn of callbacks) fn(now); await flush(); },
+    async tick(ms) {
+      now += ms;
+      for (const [id, timer] of [...timers]) if (timer.at <= now && timers.delete(id)) timer.fn();
+      const callbacks = [...frames.values()];
+      frames.clear();
+      for (const fn of callbacks) fn(now);
+      await flush();
+    },
     async key(key) { events.keydown({ key, target: {}, preventDefault() {} }); await flush(); },
   };
 }
@@ -142,4 +164,18 @@ test('seeking to the end stops audio without silently replaying', async t => {
   assert.equal(p.state().playing, false);
   assert.equal(p.state().time, 4);
   assert.equal(p.nodes.filter(n => n.active).length, 0);
+});
+
+test('pausing streamed audio cancels pending starts and stops a playing element', async t => {
+  const p = await player(t, { streaming: true });
+  await p.command('play');
+  await p.command('pause');
+  await p.tick(100);
+  assert.equal(p.streams.length, 1);
+  assert.equal(p.streams[0].paused, true);
+  await p.command('play');
+  await p.tick(100);
+  assert.equal(p.streams.at(-1).paused, false);
+  await p.command('pause');
+  assert.ok(p.streams.every(stream => stream.paused));
 });
