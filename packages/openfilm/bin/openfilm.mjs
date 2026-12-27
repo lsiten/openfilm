@@ -73,6 +73,7 @@ openfilm skill remove <name>
   opened in Studio first, so the person watches it.
 
   --count <n>     frames in a sheet (12)
+  --json          machine receipt for this look, including the files it sampled
   --full          watch every frame of the rendered film (what render wrote beside film.html), or of a video
                   given: white flashes, frames unlike those on both sides, still pictures (6 s or more) and
                   black, each with its time
@@ -109,6 +110,7 @@ openfilm skill remove <name>
   A project Studio has not shown yet is opened in Studio first.
 
   --out <file>    another path; .webm or .mov with --alpha
+  --json          machine receipt including the frames and project files rendered
   --fps <n>       frame rate, including decimals such as 29.97 (30)
   --4k            3840 px wide              --scale <n>     any device pixel ratio
   --blur          motion blur (8 samples)   --samples <n>   --shutter <0..1>
@@ -173,7 +175,7 @@ if (RAW[0] === 'get') {
     parsed = parseArgs({
       allowPositionals: true,
       options: {
-        count: { type: 'string' }, full: { type: 'boolean' }, out: { type: 'string', short: 'o' }, '4k': { type: 'boolean' }, scale: { type: 'string' },
+        count: { type: 'string' }, full: { type: 'boolean' }, json: { type: 'boolean' }, out: { type: 'string', short: 'o' }, '4k': { type: 'boolean' }, scale: { type: 'string' },
         blur: { type: 'boolean' }, samples: { type: 'string' }, shutter: { type: 'string' }, alpha: { type: 'boolean' }, subtitles: { type: 'boolean' },
         fps: { type: 'string' }, workers: { type: 'string' }, loudness: { type: 'string' }, help: { type: 'boolean', short: 'h' },
       },
@@ -188,6 +190,8 @@ if (RAW[0] === 'get') {
   const HELP = named(USAGE);
   if (o.help && COMMAND_HELP[cmd]) { console.log(named(COMMAND_HELP[cmd])); process.exit(0); }
   if (o.help || !cmd) { console.log(HELP); process.exit(0); }
+  const machine = o.json && (cmd === 'look' || cmd === 'render');
+  if (o.json && !machine) { console.error(`${RUN} ${cmd}: --json is for look or render`); process.exit(2); }
   const num = (v) => (v == null ? undefined : Number(v));
   const opts = { ...o, loudness: num(o.loudness), count: num(o.count), scale: num(o.scale), samples: num(o.samples), shutter: num(o.shutter), fps: num(o.fps), workers: num(o.workers) };
   /* a number option out of its range is a wrong command (2), said before anything starts */
@@ -307,12 +311,12 @@ if (RAW[0] === 'get') {
     const project = around('.') ?? (target ? around(target) : null);
     if (!project) { console.error(`${RUN} ${cmd}: ${resolve('.')} is not in a project; \`${RUN} open\` makes one and shows it in Studio`); process.exit(2); }
     /* a project Studio has never shown (copied, cloned, forked): show it now, so the person watches from the start */
-    if (!existsSync(join(project, '.film', 'opened'))) {
+    if (!machine && !existsSync(join(project, '.film', 'opened'))) {
       const shown = await open(project);
       for (const line of shown.lines) console.error(line);
       if (!shown.ok) console.error(`${RUN} ${cmd}: carrying on without Studio`);
     }
-    await keptNotice(project);
+    if (!machine) await keptNotice(project);
   }
 
   /** The first run on a machine has no browser yet: fetch Playwright's Chromium once, then run the command again. */
@@ -351,11 +355,13 @@ if (RAW[0] === 'get') {
       await installChromium();
       result = await commands[cmd]();
     }
-    for (const line of result.lines) console.log(line);
+    if (machine) console.log(JSON.stringify({ ok: result.ok !== false, lines: result.lines, receipt: result.receipt }));
+    else for (const line of result.lines) console.log(line);
     if (result.ok === false) process.exitCode = result.usage ? 2 : 1;
   } catch (e) {
-    console.error(`${RUN} ${cmd}: ${e.message}`);
     const { UsageError } = await import('../src/shared.mjs');
-    process.exit(e instanceof UsageError ? 2 : 1);
+    if (machine) console.log(JSON.stringify({ ok: false, lines: [`${RUN} ${cmd}: ${e.message}`] }));
+    else console.error(`${RUN} ${cmd}: ${e.message}`);
+    process.exitCode = e instanceof UsageError ? 2 : 1;
   }
 }

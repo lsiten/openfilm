@@ -1,7 +1,7 @@
 // openfilm look: the agent's eyes. Draws the film (or one frame, or a range), checks it while drawing, and prints
 // what is wrong before the path of the picture.
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import { FrameError, launch, SOFTWARE_GL } from './host.mjs';
 import { LOUDNESS_SLACK, TRUE_PEAK } from './loudness.mjs';
@@ -9,6 +9,7 @@ import { hasAlpha } from './seekable.mjs';
 import { blockDiff, checkSound, cutText, fileOf, ffmpeg, filmSound, fmt, hash, homeFor, locate, mix, open, outDir, parseTarget, SAME_LIMIT, shown, shuffled, spread, UsageError } from './shared.mjs';
 import { sheetTimes } from './samples.mjs';
 import { watch } from './watch.mjs';
+import { evidence } from './evidence.mjs';
 
 const MEDIA = /\.(mp4|mov|m4v|webm|mkv|avi|png|jpe?g|webp|gif|mp3|wav|m4a|aac|ogg|flac)$/i;
 const CELL_WIDTH = 480;
@@ -24,10 +25,19 @@ export async function look(args, opts = {}) {
   const { film: target, at, range } = parseTarget(args);
   if (MEDIA.test(target)) return lookMedia(target, at, range, opts);
   if (opts.full) return lookRendered(target, at, range, opts);
+  const location = opts.json ? locate(target, opts.root) : null;
+  const requested = { at, range, ...(opts.count == null ? {} : { count: opts.count }) };
+  const proof = location ? evidence('look', location.root, join(location.root, decodeURI(location.entry)), requested) : null;
   let s;
   /* `playable`: footage the browser does not decode (ProRes; HEVC without a chip for it) is looked at through a copy it plays */
-  try { s = await open(target, { root: opts.root, offline: opts.offline, network: opts.network, transparent: true, launch: opts.launch, playable: true }); }
-  catch (e) { if (e instanceof FrameError) return { ok: false, lines: [`✗ ${e.message}`], files: [] }; throw e; }
+  try {
+    s = await open(target, { root: opts.root, offline: opts.offline ?? opts.json, network: opts.network, transparent: true,
+      launch: opts.launch, playable: true, ...(proof ? { swap: (file) => { proof.remember(file); return null; }, missed: (file) => proof.remember(file, false) } : {}) });
+  } catch (e) {
+    if (!(e instanceof FrameError)) throw e;
+    const diagnostics = [{ severity: /** @type {const} */ ('error'), kind: 'page', message: e.message }];
+    return { ok: false, lines: [`✗ ${e.message}`], files: [], ...(proof ? { receipt: await proof.finish({ actual: null, files: [], diagnostics }) } : {}) };
+  }
   const { film, browser } = s;
   const m = film.meta;
   /* a page without a duration has no end: it is looked at by a range or at a time */
@@ -37,14 +47,26 @@ export async function look(args, opts = {}) {
   const files = [];
   const passed = [];
   const sounds = [];
-  const dir = outDir(homeFor(s.dir), 'look');
+  const cache = outDir(proof ? s.root : homeFor(s.dir), 'look');
+  const dir = proof ? mkdtempSync(join(cache, 'receipt-')) : cache;
   const rel = shown;
+  /** @type {number[]} */
+  let actualTimes = [];
+  /** @type {number[] | undefined} */
+  let actualRange;
+  /** @type {boolean | null} */
+  let seekPassed = null;
   try {
     // The contract
     if (m.duration != null && !(Number.isFinite(m.duration) && m.duration > 0)) errors.push('film.duration, when set, must be a finite number of seconds > 0');
     if (m.duration == null && at == null && !range) throw new UsageError('this page has no duration, so it has no end: say what to look at, a range (openfilm look 0-6) or a time (openfilm look 2)');
     if (!(Number.isInteger(m.width) && m.width > 0 && Number.isInteger(m.height) && m.height > 0)) errors.push('film.width and film.height, when set, must both be positive whole numbers of CSS pixels');
-    for (const clip of m.sounds) if (!existsSync(fileOf(s.root, s.entry, clip.src))) errors.push(`sound not found: ${clip.src}`);
+    for (const clip of m.sounds) {
+      const path = fileOf(s.root, s.entry, clip.src);
+      const present = existsSync(path);
+      proof?.remember(path, present);
+      if (!present) errors.push(`sound not found: ${clip.src}`);
+    }
     /* a page plays no sound of its own: what it still lists in `audio` is heard nowhere until it is a clip */
     for (const page of await pagesWithAudio()) warnings.push(`${page}: window.film.audio is not played: a sound is a clip in film.html`);
     const gpu = await film.gpu();
@@ -83,6 +105,7 @@ export async function look(args, opts = {}) {
     if (at != null) {
       // One frame at full size, and the same frame again after another one: it must not change.
       const t = clamp(at);
+      actualTimes = [t];
       if (at >= dur) warnings.push(`${fmt(at)} is past the film's end (${fmt(dur)}): its last frame is drawn`);
       const png = await shoot(t);
       const file = join(dir, `${fmt(t)}.png`);
@@ -92,13 +115,16 @@ export async function look(args, opts = {}) {
       await shoot(Number.isFinite(dur) ? (t < dur / 2 ? t + dur / 2 : t - dur / 2) : t + 1);
       await film.seek(t);
       const again = await film.capture({ format: 'png' });
-      if (await compare([[t, png, again]], 'png')) passed.push('drawn again after another frame: same picture');
+      seekPassed = await compare([[t, png, again]], 'png');
+      if (seekPassed) passed.push('drawn again after another frame: same picture');
     } else {
       if (range && range[0] >= dur) throw new UsageError(`range ${fmt(range[0])}-${fmt(range[1])} starts at or after the film's end (${fmt(dur)})`);
       if (range && range[1] > dur) warnings.push(`${fmt(range[0])}-${fmt(range[1])} runs past the film's end (${fmt(dur)}): the sheet stops there`);
       const [from, to] = range ? [clamp(range[0]), Math.min(range[1], dur)] : [0, dur];
       const count = Math.max(1, Math.round(opts.count ?? 12));
       const times = sheetTimes(from, to, count).map(clamp);
+      actualRange = [from, to];
+      actualTimes = times;
       // Twice, each time in its own shuffled order, the way a person scrubs: a frame that depends on what was
       // drawn before it shows up as two different pictures.
       const cut = new Map();
@@ -112,7 +138,8 @@ export async function look(args, opts = {}) {
       const first = await pass(shuffled(times, 1), true);
       const second = await pass(shuffled(times, 2));
       const shots = times.map((t) => ({ t, png: first.get(t) }));
-      if (await compare(times.map((t) => [t, first.get(t), second.get(t)]), 'png')) passed.push(`${times.length} frames drawn twice, in two shuffled orders: same t, same picture`);
+      seekPassed = await compare(times.map((t) => [t, first.get(t), second.get(t)]), 'png');
+      if (seekPassed) passed.push(`${times.length} frames drawn twice, in two shuffled orders: same t, same picture`);
       if (new Set(shots.map((x) => hash(x.png))).size === 1 && shots.length > 1) warnings.push('every frame looks the same: frame(t) may not draw anything that changes with t');
       /* text cut off in two frames or more: once can be text on its way in */
       for (const [key, seen] of cut) {
@@ -214,13 +241,22 @@ export async function look(args, opts = {}) {
     return bad.length === 0;
   }
 
-  function finish() {
+  async function finish() {
+    const diagnostics = [
+      ...errors.map((message) => ({ severity: /** @type {const} */ ('error'), kind: 'look', message })),
+      ...warnings.map((message) => ({ severity: /** @type {const} */ ('warning'), kind: 'look', message })),
+      ...film.problems.map((p) => ({ severity: /** @type {const} */ ('error'), kind: p.kind === 'request' ? 'request' : 'page', message: p.message.replaceAll(`${s.site.url}/`, '') })),
+    ];
     for (const p of film.problems) errors.push(`${p.kind === 'request' ? 'request' : 'page'}: ${p.message}`);
     const n = m.sounds.length;
     const head = `film  ${m.width}×${m.height} · ${m.duration != null ? fmt(m.duration) : 'no duration'} · ${n} sound${n === 1 ? '' : 's'}`;
     const lines = [head, ...sounds, ...errors.map((e) => `✗ ${e}`), ...warnings.map((w) => `! ${w}`),
       ...(errors.length ? [] : passed.map((p) => `✓ ${p}`)), ...files.map((f) => `→ ${rel(f)}`)];
-    return { ok: errors.length === 0, lines, files };
+    const result = { ok: errors.length === 0, lines, files };
+    if (!proof) return result;
+    const actual = { width: m.width, height: m.height, duration: m.duration ?? null, times: actualTimes,
+      ...(actualRange ? { range: actualRange } : {}) };
+    return { ...result, receipt: await proof.finish({ actual, files, diagnostics, seek: { performed: seekPassed != null, passed: seekPassed } }) };
   }
 }
 
@@ -361,7 +397,9 @@ async function lookRendered(target, at, range, opts) {
   const source = join(dir, isFilm ? 'film.html' : 'index.html');
   /* the rendered film is the film as it was then */
   if (existsSync(source) && statSync(source).mtimeMs > statSync(made[0]).mtimeMs) {
-    result.lines.splice(1, 0, `! ${basename(source)} changed after ${basename(made[0])} was rendered: this is the film as it was then; render again to watch it as it is`);
+    const message = `${basename(source)} changed after ${basename(made[0])} was rendered: this is the film as it was then; render again to watch it as it is`;
+    result.lines.splice(1, 0, `! ${message}`);
+    result.receipt?.diagnostics.push({ severity: 'warning', kind: 'stale-render', message });
   }
   return result;
 }
@@ -374,11 +412,12 @@ const FAULT = { flash: 'white flash', jump: 'jumping frame', still: 'still pictu
  * none. A still picture may be meant (an end card, a held frame): it is said, the person judges it. `decode`, `alpha`:
  * a transparent video, read by `decode` and watched over gray, is not judged for black.
  * @param {string} file @param {number} fps @param {number} from @param {number} to
- * @param {{ decode?: string[], alpha?: boolean }} [how]
+ * @param {{ decode?: string[], alpha?: boolean, diagnostics?: import('./evidence.mjs').Diagnostic[] }} [how]
  */
-export async function watchLines(file, fps, from, to, { decode = [], alpha = false } = {}) {
+export async function watchLines(file, fps, from, to, { decode = [], alpha = false, diagnostics } = {}) {
   if (!process.stderr.isTTY) process.stderr.write(`  watching every frame (${fmt(from)}–${fmt(to)})…\n`);
   const found = await watch(file, { fps, from, length: to - from, decode, alpha });
+  if (diagnostics) for (const f of found) diagnostics.push({ severity: 'warning', kind: f.kind, message: f.detail, from: f.from, to: f.to });
   if (!found.length) return [`✓ every frame watched at ${Number(fps.toFixed(3))} fps: no white flash, jumping frame, still picture${alpha ? ' (transparent: black not judged)' : ' or black'}`];
   const lines = found.slice(0, 40).map((f) => `! ${FAULT[f.kind]} at ${f.to - f.from > 0.15 ? `${fmt(f.from)}–${fmt(f.to)}` : fmt(f.from)}: ${f.detail}${f.kind === 'still' ? ' (fine if meant: an end card, a held frame)' : ''}`);
   if (found.length > 40) lines.push(`! … and ${found.length - 40} more`);
@@ -393,10 +432,17 @@ export async function watchLines(file, fps, from, to, { decode = [], alpha = fal
 async function lookMedia(target, at, range, opts) {
   const file = resolve(target);
   if (!existsSync(file) || !statSync(file).isFile()) throw new UsageError(`${target}: no such file`);
-  const dir = outDir(homeFor(dirname(file)), 'look');
+  const root = (opts.json && opts.root) || homeFor(dirname(file));
+  const cache = outDir(root, 'look');
+  const dir = opts.json ? mkdtempSync(join(cache, 'receipt-')) : cache;
+  const proof = opts.json ? evidence('look', root, file, { at, range, ...(opts.count == null ? {} : { count: opts.count }) }) : null;
   const probe = spawnSync('ffprobe', ['-v', 'error', '-show_entries', 'format=duration:stream=codec_type,codec_name,pix_fmt,width,height,avg_frame_rate,r_frame_rate:stream_tags=alpha_mode', '-of', 'json', file], { encoding: 'utf8', windowsHide: true });
   let info;
-  try { info = JSON.parse(probe.stdout); } catch { return { ok: false, lines: [`✗ ${target}: ffprobe cannot read it`], files: [] }; }
+  try { info = JSON.parse(probe.stdout); } catch {
+    const message = `ffprobe cannot read ${basename(file)}`;
+    const diagnostics = [{ severity: /** @type {const} */ ('error'), kind: 'probe', message }];
+    return { ok: false, lines: [`✗ ${target}: ffprobe cannot read it`], files: [], ...(proof ? { receipt: await proof.finish({ actual: null, files: [], diagnostics }) } : {}) };
+  }
   const video = (info.streams ?? []).find((x) => x.codec_type === 'video');
   const audio = (info.streams ?? []).some((x) => x.codec_type === 'audio');
   const still = /\.(png|jpe?g|webp|gif)$/i.test(file);
@@ -419,10 +465,17 @@ async function lookMedia(target, at, range, opts) {
   };
   const files = [];
   const watched = [];
+  /** @type {import('./evidence.mjs').Diagnostic[]} */
+  const diagnostics = [];
+  /** @type {number[]} */
+  let actualTimes = [];
+  /** @type {number[] | undefined} */
+  let actualRange;
   if (opts.full && (!video || still)) watched.push(`! --full watches a video's frames; ${basename(file)} has none to watch`);
   if (video && (at != null || still)) {
     if (opts.full && !still) watched.push('! --full watches a stretch of frames, not one: give a range (a-b) or none');
     const t = still ? 0 : Math.min(Math.max(0, at), Math.max(0, dur - 0.04));
+    actualTimes = [t];
     const out = join(dir, still ? `${name}.png` : `${name}-${fmt(t)}.png`);
     writeFileSync(out, grab(t)); files.push(out);
   } else {
@@ -431,6 +484,8 @@ async function lookMedia(target, at, range, opts) {
     /* ffmpeg has no frame at the file's own end: the last one a sheet can draw is two frames before it */
     const last = Math.max(from, dur - (fps ? 2 / fps : 0.04));
     const times = video ? sheetTimes(from, Math.min(to, last), count) : [];
+    actualRange = [from, to];
+    actualTimes = times;
     let wave = null;
     if (audio) {
       const png = join(dir, `.${name}-wave.png`);
@@ -445,7 +500,10 @@ async function lookMedia(target, at, range, opts) {
       writeFileSync(out, await sheet(browser, shots, { width: w || 1920, height: h || 1080 }, from, to, wave, [], 'its sound'));
       files.push(out);
     } finally { await browser.close(); }
-    if (opts.full && video && !still) watched.push(...await watchLines(file, fps ?? 30, from, to, { decode, alpha: hasAlpha(video) }));
+    if (opts.full && video && !still) watched.push(...await watchLines(file, fps ?? 30, from, to, { decode, alpha: hasAlpha(video), diagnostics }));
   }
-  return { ok: true, lines: [head, ...watched, ...files.map((f) => `→ ${shown(f)}`)], files };
+  const result = { ok: true, lines: [head, ...watched, ...files.map((f) => `→ ${shown(f)}`)], files };
+  if (!proof) return result;
+  const actual = { width: w, height: h, duration: dur, fps, times: actualTimes, ...(actualRange ? { range: actualRange } : {}) };
+  return { ...result, receipt: await proof.finish({ actual, files, diagnostics, seek: { performed: false, passed: null } }) };
 }

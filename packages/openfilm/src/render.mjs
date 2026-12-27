@@ -10,8 +10,9 @@ import { memoryError } from './browser-memory.mjs';
 import { FilmPage, launch } from './host.mjs';
 import { exactRate, ffmpegRate } from './rate.mjs';
 import { browserCopies, filmVideos } from './seekable.mjs';
-import { ffmpeg, filmSound, fmt, kill, locate, mix, open, outDir, parseTarget, shown, UsageError, write } from './shared.mjs';
+import { fileOf, ffmpeg, filmSound, fmt, kill, locate, mix, open, outDir, parseTarget, shown, UsageError, write } from './shared.mjs';
 import { burned } from './burn.mjs';
+import { evidence, evidenceRevision } from './evidence.mjs';
 import { renderSelection, selectionClips, selectionFrame } from './render-ranges.mjs';
 import { isLoudness, LOUDNESS_RANGE, LOUDNESS_SLACK, loudnessText, toLoudness, TRUE_PEAK } from './loudness.mjs';
 import { chunkStore, chunksOf, settingsOf, signature } from './render-resume.mjs';
@@ -98,7 +99,7 @@ export async function render(args, opts = {}) {
     const burn = await burned(loc.root, { burnSubtitles: true }, subtitlesForExport, !!opts.alpha);
     if (!burn) throw new UsageError('--subtitles: the film has no subtitles to burn in');
     try {
-      return await render([burn.dir, ...(range ? [`${range[0]}-${range[1]}`] : [])], { ...opts, subtitles: false, root: loc.root, nameAs: { dir: loc.dir, name: loc.name } });
+      return await render([burn.dir, ...(range ? [`${range[0]}-${range[1]}`] : [])], { ...opts, subtitles: false, root: loc.root, nameAs: { dir: loc.dir, name: loc.name, source: join(loc.dir, own) } });
     } finally {
       await burn.remove();
     }
@@ -106,15 +107,20 @@ export async function render(args, opts = {}) {
   /* `root`: the folder to serve (a host rendering an edit kept elsewhere in a project serves the project). The videos
      the pages ask for are noted, and served as their fast-seeking copies once there are some (seekable.mjs). */
   const videos = new Set();
+  const location = opts.json ? locate(target, opts.root) : null;
+  const proof = location ? evidence('render', location.root, opts.nameAs?.source ?? join(location.root, decodeURI(location.entry)),
+    { at, range, ...(opts.fps == null ? {} : { fps: Number(opts.fps) }), ...(opts.ranges ? { ranges: opts.ranges } : {}) }) : null;
+  const fingerprint = proof ? (file) => evidenceRevision(file) ?? '' : signature;
   /** @type {Map<string, string>} each file the pages asked for, as it was when first asked: what the chunks are drawn
    * from. One asked for and not there (or refused: a link out of the folder) is '' — the page draws otherwise once it is */
   const used = new Map();
-  const missed = (/** @type {string} */ file) => { if (!used.has(file)) used.set(file, ''); };
+  const missed = (/** @type {string} */ file) => { if (!used.has(file)) used.set(file, ''); proof?.remember(file, false); };
   /** @type {Map<string, string>} */
   let copies = new Map();
   const swap = (/** @type {string} */ file) => {
     if (clipKind(file) === 'video') videos.add(file);
-    if (!used.has(file)) used.set(file, signature(file));
+    if (!used.has(file)) used.set(file, fingerprint(file));
+    proof?.remember(file);
     return copies.get(file) ?? null;
   };
   /* `browsers` (a BrowserPool): the render borrows `workers` of its browsers, draws in a tab of its own in each, and
@@ -124,7 +130,7 @@ export async function render(args, opts = {}) {
   let failed = true;
   let probe;
   try {
-    probe = await open(target, { ...(opts.root ? { root: opts.root } : {}), swap, missed, ...(pool ? { browser: lent[0] } : {}) });
+    probe = await open(target, { ...(opts.root ? { root: opts.root } : {}), swap, missed, offline: !!proof, ...(pool ? { browser: lent[0] } : {}) });
   } catch (e) {
     await pool?.give(lent, { retire: true });
     throw e;
@@ -134,7 +140,18 @@ export async function render(args, opts = {}) {
   const dir = opts.nameAs?.dir ?? probe.dir;
   const name = opts.nameAs?.name ?? probe.name;
   const meta = probe.film.meta;
+  const probeProblems = proof ? probe.film.problems : [];
   await probe.film.close();
+  /** @type {import('./evidence.mjs').Diagnostic[]} */
+  const inputDiagnostics = [];
+  if (proof) for (const clip of meta.sounds) {
+    try {
+      const file = fileOf(root, entry, clip.src);
+      proof.remember(file, existsSync(file));
+    } catch {
+      inputDiagnostics.push({ severity: 'error', kind: 'sound', message: 'A sound source could not be attributed to a project path' });
+    }
+  }
 
   /* 29.97 is 30000/1001, as the footage shot at it is (rate.mjs) */
   const rate = exactRate(Number(opts.fps ?? 30));
@@ -205,11 +222,12 @@ export async function render(args, opts = {}) {
   /* the film in chunks, kept when the render stops: the next render of `out` (or of `resumeAs`, a host writing a
      partial file first) with the same settings, from files as they were, draws only the chunks not there
      (render-resume.mjs). A pool's process draws several renders at once, each into a folder of its own */
-  const store = chunkStore(outDir(dir, 'render'), opts.resumeAs ?? out, extname(out));
+  const store = chunkStore(outDir(dir, 'render'), opts.resumeAs ?? out, extname(out), fingerprint);
   const work = store.folder;
   const chunks = chunksOf(f0, f1, fps);
   const settingsFor = (/** @type {typeof format} */ f) => settingsOf({ entry, root, frames: [f0, f1], fps: ffmpegRate(rate), size, scale, samples, shutter, alpha,
-    duration: Number.isFinite(end) ? end : null, fine: !!opts.fine, spans: selection?.spans ?? null, format: f });
+    duration: Number.isFinite(end) ? end : null, fine: !!opts.fine, spans: selection?.spans ?? null, format: f,
+    ...(proof ? { evidence: true } : {}) });
   /* chunks a render that stopped drew with alpha, or without the chip after it gave up, are drawn on so */
   if (clearFormat && store.kept === settingsFor(clearFormat)) { clear = true; format = clearFormat; encoder = encoderOf(format.video); }
   else if (chip && store.kept === settingsFor(own)) { onChip = false; format = own; encoder = encoderOf(own.video); }
@@ -266,7 +284,7 @@ export async function render(args, opts = {}) {
     /* a browser each: pages sharing one browser share its GPU process, and stop getting faster after three or four */
     const more = pool ? lent.slice(1, workers) : await unlessCancelled(Promise.all(Array.from({ length: workers - 1 }, () => launch().then((b) => { browsers.push(b); return b; }))));
     for (const b of [browser, ...more]) watch(b);
-    const opening = [browser, ...more].map((b) => FilmPage.open(b, site.url, entry, { scale, transparent: alpha }).then((p) => { tabs.push(p); return p; }));
+    const opening = [browser, ...more].map((b) => FilmPage.open(b, site.url, entry, { scale, transparent: alpha, offline: !!proof }).then((p) => { tabs.push(p); return p; }));
     const pages = await unlessCancelled(Promise.all(opening));
     /* a film paints its stage behind its clips (black, or its own background): with alpha, only what the clips draw is kept */
     if (alpha && isFilm) await Promise.all(pages.map((p) => p.page.addStyleTag({ content: 'html, body { background: transparent !important; }' })));
@@ -279,6 +297,7 @@ export async function render(args, opts = {}) {
       store.start(settingsFor(f));
       const left = chunks.filter((c) => !store.done(c));
       reused = chunks.length - left.length;
+      if (proof && reused) for (const [file, was] of store.dependencies()) proof.remember(file, Boolean(was));
       done = total - left.reduce((n, c) => n + c.b - c.a, 0);
       drawn = 0;
       told = Math.floor((done / total) * 10);
@@ -368,7 +387,7 @@ export async function render(args, opts = {}) {
     await pool?.give(lent, { retire: failed });
   }
   const seconds = (Date.now() - started) / 1000;
-  return {
+  const result = {
     out,
     encoder,
     ...(selection ? { ranges: selection.spans.map((part) => [part.from, part.to]) } : {}),
@@ -382,6 +401,18 @@ export async function render(args, opts = {}) {
       ...problems.map((p) => `✗ ${p.kind === 'request' ? 'request' : 'page'}: ${p.message}`),
     ],
   };
+  if (!proof) return result;
+  /** @type {import('./evidence.mjs').Diagnostic[]} */
+  const diagnostics = [
+    ...inputDiagnostics,
+    ...[...new Set(uncopied)].map((file) => ({ severity: /** @type {const} */ ('error'), kind: 'media-copy', message: `Could not prepare ${basename(file)}` })),
+    ...[...probeProblems, ...problems].map((p) => ({ severity: /** @type {const} */ ('error'), kind: p.kind === 'request' ? 'request' : 'page', message: p.message.replaceAll(`${site.url}/`, '') })),
+  ];
+  if (opts.nameAs?.source) diagnostics.push({ severity: 'error', kind: 'legacy-subtitles', message: 'Use explicit caption tracks to record the subtitle input dependencies' });
+  const fpsExact = rate.den === 1 && Number.isInteger(rate.num) ? `${rate.num}/1` : ffmpegRate(rate);
+  const actual = { width: size.w, height: size.h, duration: total / fps, fps, fpsExact, frames: total,
+    range: [f0 / fps, f1 / fps], ...(result.ranges ? { ranges: result.ranges } : {}) };
+  return { ...result, receipt: await proof.finish({ actual, files: [out], diagnostics }) };
 }
 
 /**

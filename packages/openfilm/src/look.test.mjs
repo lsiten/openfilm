@@ -1,12 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { look, watchLines } from './look.mjs';
 import { watch } from './watch.mjs';
 import { filmHtml } from './film-doc.mjs';
 import { chromium } from 'playwright-core';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 
@@ -99,6 +100,43 @@ const page = (name) => fileURLToPath(new URL(`../test/${name}`, import.meta.url)
 const run = async (name) => { const r = await look([page(name)], {}); return { ok: r.ok !== false, text: r.lines.join('\n') }; };
 const SAME = /same t, same picture/;
 const DIFFERENT = /the same t drew two different pictures/;
+
+test('look JSON ties sampled times and seek checking to actual project inputs and a contact sheet', { timeout: 60_000 }, (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'of-look-evidence-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, '.film'));
+  writeFileSync(join(dir, '.film', 'opened'), '');
+  writeFileSync(join(dir, 'film.html'), filmHtml({ stage: { w: 160, h: 120 }, tracks: [
+    { clips: [{ src: 'scene.html', time: [0, 2] }] },
+    { captions: { src: 'words.vtt', label: 'Test' } },
+    { clips: [{ src: 'speech.wav', time: [0, 2] }] },
+  ] }));
+  writeFileSync(join(dir, 'words.vtt'), 'WEBVTT\n\n00:00.000 --> 00:01.000\nExample\n');
+  encode(join(dir, 'speech.wav'), 'sine=frequency=440:duration=2');
+  writeFileSync(join(dir, 'scene.html'), '<link rel="stylesheet" href="paint.css"><script type="module" src="draw.mjs"></script>');
+  writeFileSync(join(dir, 'paint.css'), 'body { background: #a92; margin: 0; }');
+  writeFileSync(join(dir, 'palette.json'), '{"hue":132}');
+  writeFileSync(join(dir, 'draw.mjs'), `let hue; window.film = { width:160, height:120, duration:2,
+    ready: fetch('palette.json').then(r => r.json()).then(v => { hue = v.hue; }),
+    frame(t) { document.body.style.backgroundColor = \`hsl(\${hue + t * 20}, 60%, 52%)\`; } };`);
+
+  const cli = fileURLToPath(new URL('../bin/openfilm.mjs', import.meta.url));
+  const run = spawnSync(process.execPath, [cli, 'look', '0.3-1.8', '--count', '3', '--json'], { cwd: dir, encoding: 'utf8', timeout: 55_000 });
+  assert.equal(run.status, 0, run.stderr);
+  const { ok, receipt } = JSON.parse(run.stdout);
+  assert.equal(ok, true);
+  assert.deepEqual(receipt.requested, { at: null, range: [0.3, 1.8], count: 3 });
+  assert.deepEqual(receipt.actual.times, [0.3, 1.05, 1.8]);
+  assert.deepEqual(receipt.seek, { performed: true, passed: true });
+  for (const name of ['film.html', 'scene.html', 'paint.css', 'draw.mjs', 'palette.json', 'speech.wav', 'words.vtt']) {
+    const digest = createHash('sha256').update(readFileSync(join(dir, name))).digest('hex');
+    assert.deepEqual(receipt.dependencies.find((entry) => entry.path === name), { path: name, present: true, sha256: digest });
+  }
+  const [file] = receipt.artifacts;
+  const png = readFileSync(join(dir, file));
+  assert.equal(png.subarray(1, 4).toString(), 'PNG');
+  assert.equal(receipt.artifactHashes[file], createHash('sha256').update(png).digest('hex'));
+});
 
 test('a page timed by the clock and seeded by Math.random while loading is still pure: the host owns every clock', { timeout: 60_000 }, async () => {
   const r = await run('clock');

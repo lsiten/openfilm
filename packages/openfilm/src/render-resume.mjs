@@ -109,9 +109,9 @@ export function sweep(renderDir, now = Date.now()) {
  * far, then renames a chunk drawn whole into place. `close(ok)`: a render that ended (or was cancelled) removes the
  * folder, one that stopped on its own keeps its whole chunks. When another render of the same file is drawing (`private`), this one draws in a
  * folder of its own, removed however it ends.
- * @param {string} renderDir @param {string} out @param {string} ext the chunks' container (`.mp4`)
+ * @param {string} renderDir @param {string} out @param {string} ext the chunks' container (`.mp4`) @param {(file: string) => string} [fingerprint]
  */
-export function chunkStore(renderDir, out, ext) {
+export function chunkStore(renderDir, out, ext, fingerprint = signature) {
   sweep(renderDir);
   const shared = chunkFolder(renderDir, out);
   const busy = ownerOf(shared) !== null;
@@ -124,7 +124,7 @@ export function chunkStore(renderDir, out, ext) {
   let manifest = null;
   if (!busy) {
     try { manifest = JSON.parse(readFileSync(join(folder, MANIFEST), 'utf8')); } catch { /* none, or cut off */ }
-    if (manifest && (typeof manifest.settings !== 'string' || !manifest.files || Object.entries(manifest.files).some(([file, was]) => signature(file) !== was))) manifest = null;
+    if (manifest && (typeof manifest.settings !== 'string' || !manifest.files || Object.entries(manifest.files).some(([file, was]) => fingerprint(file) !== was))) manifest = null;
   }
   /** @type {Record<string, string>} */
   let files = manifest?.files ?? {};
@@ -140,6 +140,8 @@ export function chunkStore(renderDir, out, ext) {
     folder,
     private: busy,
     kept: manifest?.settings ?? null,
+    /** Files attributed to the kept chunks after start has checked their settings. */
+    dependencies: () => Object.entries(files),
     /** @param {string} next */
     start(next) {
       if (next !== manifest?.settings || busy) { empty(); files = {}; }

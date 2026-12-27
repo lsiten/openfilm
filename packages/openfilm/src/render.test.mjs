@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { getPriority, tmpdir, totalmem } from 'node:os';
@@ -13,6 +14,33 @@ import { defaultWorkers, machine, outOfMemory, render } from './render.mjs';
 import { chunkFolder } from './render-resume.mjs';
 
 const hasFfmpeg = (() => { try { execFileSync('ffmpeg', ['-version'], { stdio: 'ignore' }); return true; } catch { return false; } })();
+
+test('render JSON receipts the exact snapped output and separately reports a request error', { skip: !hasFfmpeg && 'no ffmpeg', timeout: 60_000 }, (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'of-render-evidence-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, '.film'));
+  writeFileSync(join(dir, '.film', 'opened'), '');
+  writeFileSync(join(dir, 'film.html'), filmHtml({ stage: { w: 160, h: 120 }, tracks: [{ clips: [{ src: 'page.html', time: [0, 1] }] }] }));
+  writeFileSync(join(dir, 'page.html'), `<body style="background:#123"><script>
+  window.film = { width:160, height:120, duration:1, ready:fetch('absent.json'), frame(t) { document.body.style.opacity=String(0.8+t/6); } };
+  </script>`);
+  const cli = fileURLToPath(new URL('../bin/openfilm.mjs', import.meta.url));
+  const run = spawnSync(process.execPath, [cli, 'render', '0.14-0.78', '--fps', '10', '--workers', '1', '--out', 'output.mp4', '--json'], { cwd: dir, encoding: 'utf8', timeout: 55_000 });
+  assert.equal(run.status, 0, run.stderr);
+
+  const { ok, receipt } = JSON.parse(run.stdout);
+  assert.equal(ok, true);
+  assert.deepEqual(receipt.artifacts, ['output.mp4']);
+  assert.deepEqual(receipt.actual.range, [0.1, 0.8]);
+  const path = join(dir, receipt.artifacts[0]);
+  const { streams: [video] } = JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-count_frames', '-select_streams', 'v:0',
+    '-show_entries', 'stream=width,height,r_frame_rate,nb_read_frames', '-of', 'json', path], { encoding: 'utf8' }));
+  assert.deepEqual([receipt.actual.width, receipt.actual.height, receipt.actual.fpsExact, receipt.actual.frames],
+    [video.width, video.height, video.r_frame_rate, Number(video.nb_read_frames)]);
+  assert.equal(receipt.artifactHashes['output.mp4'], createHash('sha256').update(readFileSync(path)).digest('hex'));
+  assert.deepEqual(receipt.dependencies.find(({ path }) => path === 'absent.json'), { path: 'absent.json', present: false });
+  assert.ok(receipt.diagnostics.some(({ kind, severity, message }) => kind === 'request' && severity === 'error' && message.includes('absent.json')));
+});
 
 test('the render command accepts decimal frame rates and still rejects invalid rates', () => {
   const dir = mkdtempSync(join(tmpdir(), 'of-render-fps-options-'));
