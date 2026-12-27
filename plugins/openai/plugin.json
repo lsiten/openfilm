@@ -1,0 +1,212 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "openai",
+  "description": "The maker of ChatGPT. Its API makes pictures with GPT Image and translates subtitles with GPT.",
+  "author": {
+    "name": "OpenFilm",
+    "url": "https://openfilm.dev"
+  },
+  "homepage": "https://openfilm.dev",
+  "repository": "https://github.com/openfilm/openfilm/tree/main/plugins/openai",
+  "license": "MIT",
+  "extensions": {
+    "dev.openfilm": {
+      "order": 104,
+      "title": {
+        "en": "OpenAI",
+        "zh-CN": "OpenAI",
+        "ja": "OpenAI",
+        "ko": "OpenAI",
+        "es": "OpenAI"
+      },
+      "summary": {
+        "en": "The maker of ChatGPT. Its API makes pictures with GPT Image and translates subtitles with GPT.",
+        "zh-CN": "ChatGPT 的开发者。它的 API 能用 GPT Image 生成图片，并用 GPT 翻译字幕。",
+        "ja": "ChatGPT の開発元。API で GPT Image による画像生成と、GPT による字幕の翻訳ができます。",
+        "ko": "ChatGPT를 만든 회사입니다. API로 GPT Image 이미지를 만들고, GPT로 자막을 번역합니다.",
+        "es": "Los creadores de ChatGPT. Su API crea imágenes con GPT Image y traduce subtítulos con GPT."
+      },
+      "about": "OpenAI, with the person's own key",
+      "on": false,
+      "service": {
+        "name": "OpenAI",
+        "verbs": [
+          "image",
+          "translate"
+        ],
+        "models": {
+          "image": [
+            {
+              "id": "gpt-image-2.6-flare",
+              "name": "GPT Image 2.6 Flare",
+              "spec": {
+                "ratios": [
+                  "16:9",
+                  "9:16",
+                  "1:1",
+                  "4:3",
+                  "3:4",
+                  "3:2",
+                  "2:3",
+                  "21:9"
+                ],
+                "refs": 16,
+                "qualities": [
+                  "low",
+                  "medium",
+                  "high",
+                  "xhigh",
+                  "max"
+                ],
+                "sizes": [
+                  "1k",
+                  "2k",
+                  "4k"
+                ],
+                "transparent": true,
+                "mask": true,
+                "markup": true,
+                "formats": [
+                  "png",
+                  "gif",
+                  "svg"
+                ]
+              }
+            },
+            {
+              "id": "gpt-image-2.6-sunburst",
+              "name": "GPT Image 2.6 Sunburst",
+              "spec": {
+                "ratios": [
+                  "16:9",
+                  "9:16",
+                  "1:1",
+                  "4:3",
+                  "3:4",
+                  "3:2",
+                  "2:3",
+                  "21:9"
+                ],
+                "refs": 16,
+                "qualities": [
+                  "low",
+                  "medium",
+                  "high",
+                  "xhigh",
+                  "max"
+                ],
+                "sizes": [
+                  "1k",
+                  "2k",
+                  "4k"
+                ],
+                "transparent": true,
+                "mask": true,
+                "markup": true,
+                "formats": [
+                  "png",
+                  "gif",
+                  "svg"
+                ]
+              }
+            },
+            {
+              "id": "gpt-image-2.5-flare",
+              "name": "GPT Image 2.5 Flare",
+              "spec": {
+                "ratios": [
+                  "16:9",
+                  "9:16",
+                  "1:1",
+                  "4:3",
+                  "3:4",
+                  "3:2",
+                  "2:3",
+                  "21:9"
+                ],
+                "refs": 16,
+                "qualities": [
+                  "low",
+                  "medium",
+                  "high",
+                  "xhigh",
+                  "max"
+                ],
+                "sizes": [
+                  "1k",
+                  "2k",
+                  "4k"
+                ],
+                "transparent": true,
+                "mask": true,
+                "markup": true
+              }
+            },
+            {
+              "id": "gpt-image-2.5-sunburst",
+              "name": "GPT Image 2.5 Sunburst",
+              "spec": {
+                "ratios": [
+                  "16:9",
+                  "9:16",
+                  "1:1",
+                  "4:3",
+                  "3:4",
+                  "3:2",
+                  "2:3",
+                  "21:9"
+                ],
+                "refs": 16,
+                "qualities": [
+                  "low",
+                  "medium",
+                  "high",
+                  "xhigh",
+                  "max"
+                ],
+                "sizes": [
+                  "1k",
+                  "2k",
+                  "4k"
+                ],
+                "transparent": true,
+                "mask": true,
+                "markup": true
+              }
+            }
+          ],
+          "translate": [
+            {
+              "id": "gpt-6-luna",
+              "name": "GPT-6 Luna"
+            },
+            {
+              "id": "gpt-6.2-sol",
+              "name": "GPT-6.2 Sol"
+            },
+            {
+              "id": "gpt-6.3-astra",
+              "name": "GPT-6.3 Astra"
+            }
+          ]
+        },
+        "key": {
+          "env": "OPENAI_API_KEY",
+          "hosts": [
+            "api.openai.com"
+          ],
+          "urls": [
+            "OPENFILM_OPENAI_URL"
+          ]
+        },
+        "links": {
+          "keys": "https://platform.openai.com/api-keys",
+          "billing": "https://platform.openai.com/settings/organization/billing",
+          "pricing": "https://developers.openai.com/api/docs/pricing"
+        },
+        "site": "openai.com",
+        "comesWith": true
+      }
+    }
+  }
+}

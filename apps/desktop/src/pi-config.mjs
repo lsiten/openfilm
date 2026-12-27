@@ -7,6 +7,8 @@
  *
  * Reads no Electron module, so `node --test` can use it.
  */
+import { createHash } from 'node:crypto';
+import { EFFORT_NAMES } from './effort-levels.mjs';
 
 /** The person's own key's API, as Pi names it. */
 export const PI_APIS = Object.freeze({ chat: 'openai-completions', responses: 'openai-responses', anthropic: 'anthropic-messages' });
@@ -42,56 +44,84 @@ const CONTEXT = 128_000;
 const MAX_OUTPUT = 32_000;
 
 /**
- * The pictures one request carries at most (their base64, bytes): 32 MB, the request size Anthropic's API documents
- * as its limit. Pi makes each picture at most 2000 px and 4.5 MB as it reads it (its defaults), so
- * a frame keeps its full quality; but every picture goes again with each request after it, and the context's token
- * count hardly sees a picture's bytes, so nothing else keeps a conversation that looks at many frames under a service's
- * size limit. Past this, the oldest are left out of the request (never out of the conversation).
+ * Each picture as a model is sent it, by Pi's own setting for a model (`inputLimits.images.resize`), at the values
+ * Pi's documentation gives a model that sees pictures: at most 1568 px on a side (as Claude sees one) and 512 KB as
+ * sent (base64), a JPEG at quality 75 when it has to be one. Pi encodes a picture once, as it enters the conversation
+ * (attached to a message, read, or given by a tool), notes beside one it
+ * made smaller the size of the original, and never encodes it again: what was sent stays as it was, so a service's
+ * cache of the conversation holds.
+ */
+export const PICTURE_LIMIT = { maxWidth: 1568, maxHeight: 1568, maxBytes: 512 * 1024, jpegQuality: 75 };
+
+/**
+ * The desktop's request-size guard, including base64 pictures. Gateways may accept less than the model's own API;
+ * a 413 lowers the session's picture budget. Leave room for the provider's envelope and tool serialization too.
  */
 export const IMAGE_BUDGET = 32 * 1024 * 1024;
+const REQUEST_HEADROOM = 1024 * 1024;
 /** A model service refusing a request as too large: HTTP 413, as services and the proxies before them say it. */
 export const TOO_LARGE = /^\s*413\b|request entity too large|payload too large|request_too_large|request too large/i;
 
 /**
- * The tool results whose pictures a request carries: the latest few that hold one. An older one's pictures are left out
- * of the request; the agent reads a file again when it needs to look back.
- */
-export const KEEP_PICTURE_RESULTS = 5;
-
-/**
- * The conversation as one request sends it: pictures only in the latest KEEP_PICTURE_RESULTS tool results that hold
- * one, and all of them within `budget` (bytes of base64), the newest kept. Each picture left out is a line saying so
- * and which file it was, so the agent can read it again. `messages` the same when nothing is left out; `kept`, the
- * bytes of the pictures that go.
+ * History is left intact until a request exceeds a size/count limit, then a batch of the oldest pictures is removed
+ * with room for more: in between, a service's cache of the conversation holds.
+ * `omitted` identifies occurrences, not files: rereading the same file adds a new picture. Persist these keys in Pi's
+ * custom session entries so an omitted picture stays omitted across requests, compaction and session restoration.
+ * The original conversation and files remain intact. Pi owns token-based compaction.
  * @param {any[]} messages @param {number} budget
- * @returns {{ messages: any[], kept: number }}
+ * @param {{ omitted?: Set<string>, maxImages?: number, maxRequestBytes?: number, headroom?: number }} options
  */
-export function fitImages(messages, budget) {
+export function fitImages(messages, budget, { omitted = new Set(), maxImages = 100, maxRequestBytes = IMAGE_BUDGET, headroom = 0.5 } = {}) {
   /* which file each tool call read, to name a picture left out */
   const paths = new Map();
   for (const m of messages) {
     if (m?.role !== 'assistant' || !Array.isArray(m.content)) continue;
     for (const c of m.content) if (c?.type === 'toolCall' && typeof c.arguments?.path === 'string') paths.set(c.id, c.arguments.path);
   }
-  let used = 0;
-  let cut = false;
-  let results = 0;
-  const out = [...messages];
-  for (let i = out.length - 1; i >= 0; i--) {
-    const m = out[i];
+  const pictures = [];
+  const byMessage = new Map();
+  for (const m of messages) {
     if (!Array.isArray(m?.content) || !m.content.some((c) => c?.type === 'image')) continue;
-    const old = m.role === 'toolResult' && ++results > KEEP_PICTURE_RESULTS;
-    const content = m.content.map((c) => {
-      if (c?.type !== 'image') return c;
-      const size = String(c.data ?? '').length;
-      if (!old && used + size <= budget) { used += size; return c; }
-      cut = true;
-      const path = m.role === 'toolResult' ? paths.get(m.toolCallId) : undefined;
-      return { type: 'text', text: `[A picture${path ? ` (${path})` : ''} was left out of this request to keep it small. Read it again to see it.]` };
-    });
-    out[i] = { ...m, content };
+    const blocks = new Map();
+    byMessage.set(m, blocks);
+    const identity = m.toolCallId ?? `${m.timestamp ?? 0}:${createHash('sha256').update(JSON.stringify(m.content)).digest('hex')}`;
+    for (let i = 0; i < m.content.length; i++) {
+      const block = m.content[i];
+      if (block.type !== 'image') continue;
+      const picture = { key: `${m.role}:${identity}:${i}`, size: String(block.data ?? '').length };
+      pictures.push(picture);
+      blocks.set(i, picture);
+    }
   }
-  return { messages: cut ? out : messages, kept: used };
+  // Count text/tools without copying every historical base64 payload, including already omitted pictures.
+  const textBytes = Buffer.byteLength(JSON.stringify(messages, (_key, value) => value?.type === 'image' && typeof value.data === 'string'
+    ? { ...value, data: '' } : value));
+  const byteLimit = Math.max(0, Math.min(budget, maxRequestBytes - textBytes - REQUEST_HEADROOM));
+  const remaining = pictures.filter((p) => !omitted.has(p.key));
+  let kept = remaining.reduce((n, p) => n + p.size, 0);
+  let count = remaining.length;
+  const reason = kept > byteLimit ? 'bytes' : count > maxImages ? 'count' : null;
+  const pruned = [];
+  if (reason) {
+    for (const picture of remaining) {
+      if (kept <= byteLimit * headroom && count <= Math.floor(maxImages * headroom)) break;
+      if (count === 1 && kept <= byteLimit && count <= maxImages) break;
+      omitted.add(picture.key);
+      pruned.push(picture.key);
+      kept -= picture.size;
+      count--;
+    }
+  }
+  const removed = pictures.length - count;
+  const out = removed ? messages.map((m) => {
+    const blocks = byMessage.get(m);
+    if (!blocks || ![...blocks.values()].some((p) => omitted.has(p.key))) return m;
+    const path = m.role === 'toolResult' ? paths.get(m.toolCallId) : undefined;
+    return { ...m, content: m.content.map((b, i) => b.type === 'image' && omitted.has(blocks.get(i).key)
+      ? { type: 'text', text: `[A picture${path ? ` (${path})` : ''} was left out of this request to keep it small. Read it again to see it.]` }
+      : b) };
+  }) : messages;
+  return { messages: out, kept, removed, pruned, reason };
 }
 
 /**
@@ -106,7 +136,7 @@ export function contextLength(/** @type {unknown} */ value) {
  * One of the person's own models as the agent runs it: `id` (the app's, never shown), `name` (the menu's), Pi's `api`,
  * the service's `baseUrl`, the variable its key is in (`keyEnv`), the `model` asked for there, its efforts and its
  * `context` length in tokens (128K when none).
- * @typedef {{ id: string, name: string, api: string, baseUrl: string, keyEnv: string, model: string, levels: string[], effort: string, context?: number }} OwnModel
+ * @typedef {{ id: string, name: string, api: string, baseUrl: string, keyEnv: string, model: string, levels: string[], effort: string, context?: number, compat?: Record<string, unknown> }} OwnModel
  */
 
 /** Pi's provider for one of the person's own models: each its own service. */
@@ -131,9 +161,11 @@ export function modelsJson(models) {
       id: m.model,
       name: m.name,
       input: ['text', 'image'],
+      inputLimits: { images: { resize: PICTURE_LIMIT } },
       contextWindow: context,
       maxTokens: Math.min(Math.floor(context / 4), MAX_OUTPUT),
       reasoning: Boolean(levels),
+      ...(m.compat ? { compat: m.compat } : {}),
       ...(levels ? { thinkingLevelMap: Object.fromEntries(EFFORTS.slice(1).map((l) => [l, levels.includes(l) ? wire(m.api, l) : null])) } : {}),
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     };
@@ -154,13 +186,19 @@ export function modelOption(/** @type {Array<{ id: string, name: string }>} */ m
   return { id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: current, options: models.map((m) => ({ value: m.id, name: m.name })) };
 }
 
-const EFFORT_NAMES = { auto: 'Auto', off: 'Off', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max' };
-
 /** The reasoning effort as a config option (ACP), for a model offering more than one; null otherwise. */
 export function effortOption(/** @type {string[]} */ levels, /** @type {string} */ current) {
   if (levels.length < 2) return null;
   return { id: 'effort', name: 'Effort', category: 'thought_level', type: 'select', currentValue: current,
-    options: levels.map((l) => ({ value: l, name: EFFORT_NAMES[/** @type {keyof typeof EFFORT_NAMES} */ (l)] ?? l })) };
+    options: levels.map((l) => ({ value: l, name: EFFORT_NAMES[l] ?? l })) };
+}
+
+/**
+ * Pi's tools for the app's own agent. Its commands run in PowerShell on Windows: Pi's `bash` there needs Git Bash,
+ * which most people do not have, and failed every command without it. PowerShell comes with Windows.
+ */
+export function agentTools(platform = process.platform) {
+  return ['read', platform === 'win32' ? 'powershell' : 'bash', 'edit', 'write', 'ask'];
 }
 
 /** A tool call as the chat reads it (ACP): its kind, its title, and what it was run with. */
@@ -168,7 +206,7 @@ export function toolCall(name, args) {
   const a = args && typeof args === 'object' ? args : {};
   const path = typeof a.path === 'string' ? a.path : typeof a.file_path === 'string' ? a.file_path : '';
   switch (name) {
-    case 'bash': return { kind: 'execute', title: String(a.command ?? 'bash'), rawInput: { command: String(a.command ?? '') } };
+    case 'bash': case 'powershell': return { kind: 'execute', title: String(a.command ?? name), rawInput: { command: String(a.command ?? '') } };
     case 'read': return { kind: 'read', title: `Read ${path}`, rawInput: { path } };
     case 'edit': return { kind: 'edit', title: `Edit ${path}`, rawInput: { path } };
     case 'write': return { kind: 'edit', title: `Write ${path}`, rawInput: { path } };
@@ -190,13 +228,13 @@ export function toolContent(result) {
  * How a run ended, as ACP says it, from Pi's last answer; an error is thrown (the chat shows it), in plain words
  * (`failureText`), with Pi's own words as its `details`.
  */
-export function stopReason(message) {
+export function stopReason(message, modelConnection = null) {
   switch (message?.stopReason) {
     case 'length': return 'max_tokens';
     case 'aborted': return 'cancelled';
     case 'error': {
       const said = String(message.errorMessage || 'The model did not answer.');
-      throw Object.assign(new Error(failureText(said)), { details: said });
+      throw Object.assign(new Error(failureText(said)), { details: said, ...(modelConnection ? { modelConnection } : {}) });
     }
     default: return 'end_turn';
   }
@@ -207,6 +245,14 @@ export const WAIT_MINUTES = 15;
 
 /* what the model service's client says when no answer came in time */
 const TIMED_OUT = /request timed out|headers timeout|body timeout/i;
+const GATEWAY_TIMEOUT = /^\s*(?:504|524)\b|origin_response_timeout|upstream_timeout|timed out waiting for Volcengine|error 524: a timeout occurred/i;
+const GATEWAY_TIMEOUT_HINT = 'The model service took too long to respond. Try again or switch models.';
+const CONNECTION_LOST = /^(?:connection error|network error|fetch failed|terminated|socket hang up)\.?$|^(?:read )?ECONNRESET\b|^other side closed\b/i;
+const CONNECTION_LOST_HINT = 'The connection to the model service was interrupted. Continue to pick up this task.';
+
+export function isModelConnectionError(said) {
+  return CONNECTION_LOST.test(String(said ?? '').trim());
+}
 /* a conversation longer than the model takes: as Pi says it, then as services commonly do */
 const PI_OVERFLOW = /^context overflow recovery failed/i;
 const OVERFLOW = /context (?:length|window|size)|prompt (?:is )?too long/i;
@@ -215,7 +261,9 @@ const CONTEXT_HINT = "The model's context may be smaller than set in Settings: l
 /** Why a turn failed, in plain words where Pi's own are technical; anything else as Pi said it. */
 export function failureText(said) {
   const text = String(said ?? '').trim();
-  if (TIMED_OUT.test(text)) return `The model service didn't answer for ${WAIT_MINUTES} minutes, even after trying again. Check that the service is running and reachable, then try again.`;
+  if (GATEWAY_TIMEOUT.test(text)) return GATEWAY_TIMEOUT_HINT;
+  if (TIMED_OUT.test(text)) return 'The model request timed out. Check the connection to the service, then try again.';
+  if (isModelConnectionError(text)) return CONNECTION_LOST_HINT;
   if (PI_OVERFLOW.test(text)) return `${text} ${CONTEXT_HINT}`;
   if (OVERFLOW.test(text)) return `The conversation is too long for the model. ${CONTEXT_HINT}`;
   if (TOO_LARGE.test(text)) return 'The request is too large for the model service, even with older pictures left out. Send your message again to go on with fewer, or start a new conversation.';
@@ -223,15 +271,15 @@ export function failureText(said) {
 }
 
 /**
- * Pi trying a model service again after it failed (its `auto_retry_start`), as the notice the chat shows: a service that
- * sent nothing in time in plain words, anything else with Pi's own.
+ * Pi trying a model service again after it failed (its `auto_retry_start`), as the notice the chat shows, or null. A
+ * plain retry (the connection dropped, nothing came in time, the service failed) says nothing: it is the app's own
+ * business, and when every try fails the turn ends on that failure, which the chat shows (the model log keeps each
+ * try). A request refused as too large is said, as the next one carries fewer pictures.
  */
 export function retryNotice(event) {
   const said = String(event?.errorMessage ?? '').trim();
-  const again = `trying again (${event?.attempt ?? 1} of ${event?.maxAttempts ?? 1}).`;
-  if (TOO_LARGE.test(said)) return { sessionUpdate: 'notice', severity: 'warning', title: `The request was too large for the model service; ${again.replace(/\.$/, '')} with half of the older pictures left out.` };
-  if (TIMED_OUT.test(said)) return { sessionUpdate: 'notice', severity: 'warning', title: `The model service didn't answer for ${WAIT_MINUTES} minutes; ${again}` };
-  return { sessionUpdate: 'notice', severity: 'warning', title: `The model service failed; ${again}`, ...(said ? { description: said } : {}) };
+  if (!TOO_LARGE.test(said)) return null;
+  return { sessionUpdate: 'notice', severity: 'warning', title: `The request was too large for the model service; trying again (${event?.attempt ?? 1} of ${event?.maxAttempts ?? 1}) with half of the older pictures left out.` };
 }
 
 /** How full the context is after an answer (ACP usage_update): what the conversation takes, of the model's window. */
@@ -243,6 +291,7 @@ export function contextUsed(message, model) {
 
 /** Where each service the person's own key may be for is topped up, by its address. */
 const BILLING = [
+  { host: /(^|\.)openfilm\.dev$/, name: 'OpenFilm', url: 'https://openfilm.dev/account' },
   { host: /(^|\.)openai\.com$/, name: 'OpenAI', url: 'https://platform.openai.com/settings/organization/billing' },
   { host: /(^|\.)anthropic\.com$/, name: 'Anthropic', url: 'https://console.anthropic.com/settings/billing' },
   { host: /(^|\.)openrouter\.ai$/, name: 'OpenRouter', url: 'https://openrouter.ai/settings/credits' },
@@ -251,11 +300,62 @@ const BILLING = [
 ];
 
 /**
- * When the model's service has no balance left for an answer, as each says it (not a plain rate limit): others' 402
- * (OpenRouter, DeepSeek), OpenAI's `insufficient_quota`, Anthropic's "credit balance is too low". Pi's error is the
- * API's status and its words ("402 …").
+ * Errors that come back as 402 for a plan or feature gate rather than an empty balance (same set as Studio's
+ * providers/common.mjs): topping up credits would not fix them.
  */
-const NO_BALANCE = /(?:^|[\s"':])402\s|payment required|insufficient_quota|insufficient[ _]balance|credit balance is too low|exhausted balance|credits are depleted/i;
+const PAID_PLAN = /paid_plan_required|subscription_required|feature_not_available/i;
+
+/**
+ * When the model's service has no balance left for an answer, as each says it (not a plain rate limit): HTTP 402 from
+ * Chat Completions (`402 …`, `402: {…}`) or Responses (`<provider> API error (402): {…}`), OpenAI's
+ * `insufficient_quota`, Anthropic's "credit balance is too low", DeepSeek's "Insufficient Balance", or an error object
+ * whose `code`/`type` is `request_over_budget`.
+ */
+const STATUS_402 = /^(?:(?:API Error:\s*)?402(?:[\s:]|$)|[\w.-]+ API error \(402\):)/i;
+const RETRYABLE_HTTP = /^(?:(?:API Error:\s*)?(?:413|5\d\d)(?:[\s:]|$)|[\w.-]+ API error \((?:413|5\d\d)\):)/i;
+const NO_BALANCE = /payment required|insufficient_quota|insufficient[ _]balance|insufficient[ _]credits|credit balance is too low|exhausted balance|credits are depleted/i;
+
+/** Extract candidate error strings from a thrown Error, plain string, or ACP JSON-RPC error payload. */
+function errorTexts(error) {
+  const e = /** @type {any} */ (error);
+  // Keep error codes separate from the message. ACP can carry them in data.error
+  // even when the message only says "Internal error". Ignore unrelated metadata.
+  const raw = [error, e?.data, e?.data?.details, e?.error, e?.data?.error].flatMap((part) =>
+    typeof part === 'string' ? [part] : [part?.message, part?.code, part?.type]);
+  return raw
+    .filter((s) => typeof s === 'string')
+    .map((s) => s.replace(/^Internal error:\s*/i, '').trim())
+    .filter(Boolean);
+}
+
+const isOverBudgetObject = (/** @type {any} */ obj) => Boolean(obj && typeof obj === 'object'
+  && (obj.code === 'request_over_budget' || obj.type === 'request_over_budget'));
+
+/** True when `text` embeds a JSON error object whose own `code` or `type` is `request_over_budget`. */
+function isOverBudgetJson(text) {
+  if (!text.includes('request_over_budget')) return false;
+  const end = text.lastIndexOf('}');
+  if (end < 0) return false;
+  for (let start = text.indexOf('{'); start >= 0 && start < end; start = text.indexOf('{', start + 1)) {
+    try {
+      const parsed = JSON.parse(text.slice(start, end + 1));
+      if (isOverBudgetObject(parsed) || isOverBudgetObject(parsed?.error)) return true;
+    } catch { /* try the next opening brace if a prefix contained `{` */ }
+  }
+  return false;
+}
+
+/**
+ * Whether an error from Pi or its model service means the service rejected the request for insufficient balance or
+ * credit budget. Shared by `outOfBalance` (chat notice) and Pi's retry guard (do not retry a 402 even when credit
+ * counts inside its JSON look like a 5xx/429 code).
+ * @param {unknown} error
+ */
+export function isBalanceError(error) {
+  const texts = errorTexts(error);
+  if (!texts.length || texts.some((t) => PAID_PLAN.test(t) || RETRYABLE_HTTP.test(t) || isModelConnectionError(t))) return false;
+  return texts.some((t) => STATUS_402.test(t) || NO_BALANCE.test(t) || t === 'request_over_budget' || isOverBudgetJson(t));
+}
 
 /**
  * The service an answer failed on for want of balance, and where it is topped up, the same for every service: an
@@ -263,9 +363,7 @@ const NO_BALANCE = /(?:^|[\s"':])402\s|payment required|insufficient_quota|insuf
  * @param {{ id: string, baseUrl: string }} provider Pi's provider (`harness(id).provider`) @param {unknown} error
  */
 export function outOfBalance(provider, error) {
-  const e = /** @type {any} */ (error);
-  const said = [e?.message, typeof e?.data === 'string' ? e.data : JSON.stringify(e?.data ?? '')].filter(Boolean).join(' ').replace(/^Internal error:\s*/i, '');
-  if (!NO_BALANCE.test(said)) return null;
+  if (!isBalanceError(error)) return null;
   let host = '';
   try { ({ host } = new URL(provider.baseUrl)); } catch { /* no address: named by its id */ }
   const known = BILLING.find((b) => b.host.test(host.replace(/:\d+$/, '')));

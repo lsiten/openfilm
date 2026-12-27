@@ -3,8 +3,34 @@ import assert from 'node:assert/strict';
 import {
   SourceError, createSpeedMeter, examplesCollapsed, fetchErrorKey, followFetch, formatBytes, formatSeconds, looksLikeRepoUrl,
   pathCrumbs, secondsLeft, setExamplesCollapsed, seenSkills, sourcesApi, type FetchJob,
-  SKILLS_CHANGED, watchSkills, type SkillEntry,
+  SKILLS_CHANGED, watchSkills, seenCatalog, type SkillEntry, forgetListReads, LIST_FRESH_MS,
 } from './project-sources.ts';
+import { listsGrew } from './community-live.ts';
+
+test('older skills responses cannot erase a refreshed catalog or overwrite its newer list', async (t) => {
+  const pending: Array<(r: Response) => void> = [];
+  t.mock.method(globalThis, 'fetch', () => new Promise<Response>((resolve) => pending.push(resolve)));
+  const old = sourcesApi.skills('catalog-race'), latest = sourcesApi.skills('catalog-race');
+  const skill = { uid: 'openfilm/available', name: 'available', description: '', source: 'official', scripts: 0 };
+  pending[1](new Response(JSON.stringify({ skills: [skill], catalog: { read: '2026-11-08T12:00:00Z' } })));
+  await latest;
+  pending[0](new Response(JSON.stringify({ skills: [], catalog: null })));
+  await old;
+  assert.deepEqual(seenSkills('catalog-race'), [skill]);
+  assert.equal(seenCatalog(), '2026-11-08T12:00:00Z');
+});
+
+test('a skills response that breaks after its headers keeps the last list and reports a failed refresh', async (t) => {
+  const skill = { uid: 'openfilm/cached', name: 'cached', description: '', source: 'official', scripts: 0 };
+  t.mock.method(globalThis, 'fetch', async () => new Response(JSON.stringify({ skills: [skill] })));
+  await sourcesApi.skills('broken-body');
+  t.mock.method(globalThis, 'fetch', async () => new Response(new ReadableStream({
+    start(controller) { controller.error(new DOMException('The response body stalled.', 'TimeoutError')); },
+  })));
+  assert.deepEqual(await sourcesApi.skills('broken-body'), [skill]);
+  assert.deepEqual(seenSkills('broken-body'), [skill]);
+  await assert.rejects(sourcesApi.readDiscover(), /body stalled/);
+});
 
 test('cover edits update cached personal skills, preserve project overrides, and retain state on failure', async (t) => {
   const mine = { uid: 'local/cover-edit', name: 'cover-edit', description: '', source: 'mine', scripts: 0, cover: '/old.png' };
@@ -123,9 +149,13 @@ test('breadcrumbs from the home folder, on macOS, Linux and Windows paths', () =
 });
 
 test('each failure code has its own words; others say the server\'s message', () => {
-  assert.equal(fetchErrorKey('no-film'), 'projects.fetch.error.noFilm');
+  assert.equal(fetchErrorKey('not-a-project'), 'projects.fetch.error.notAProject');
   assert.equal(fetchErrorKey('access'), 'projects.fetch.error.access');
   assert.equal(fetchErrorKey('too-big'), 'projects.fetch.error.tooBig');
+  assert.equal(fetchErrorKey('community-network'), 'projects.fetch.error.communityNetwork');
+  assert.equal(fetchErrorKey('community-access'), 'projects.fetch.error.communityAccess');
+  assert.equal(fetchErrorKey('remix-video'), 'projects.fetch.error.videoOnly');
+  assert.equal(fetchErrorKey('remix-incomplete'), 'projects.fetch.error.incomplete');
   assert.equal(fetchErrorKey('failed'), null);
   assert.equal(fetchErrorKey(undefined), null);
 });
@@ -143,8 +173,8 @@ test('a fetch is followed until it is done, each state told', async () => {
 
 test('a job Studio no longer knows has ended; a few missed answers are waited out', async () => {
   let calls = 0;
-  const flaky = async () => { calls += 1; if (calls < 3) throw new Error('down'); return job({ state: 'failed', code: 'no-film' }); };
-  assert.equal((await followFetch(job(), () => {}, { get: flaky, wait: now }).done)?.code, 'no-film');
+  const flaky = async () => { calls += 1; if (calls < 3) throw new Error('down'); return job({ state: 'failed', code: 'not-a-project' }); };
+  assert.equal((await followFetch(job(), () => {}, { get: flaky, wait: now }).done)?.code, 'not-a-project');
   const gone = async (): Promise<FetchJob> => { throw new SourceError('No such fetch.', 404, 'none'); };
   assert.equal((await followFetch(job(), () => {}, { get: gone, wait: now }).done)?.code, 'lost');
 });
@@ -167,4 +197,51 @@ test('the examples\' fold is kept, and a storage that throws is no fold', () => 
   assert.equal(examplesCollapsed(storage), false);
   assert.equal(examplesCollapsed({ getItem: () => { throw new Error('blocked'); } }), false);
   assert.equal(examplesCollapsed(null), false);
+});
+
+test('a length past an hour keeps its hours, as the timeline names it', () => {
+  assert.equal(formatSeconds(3723), '1:02:03');
+  assert.equal(formatSeconds(89), '1:29');
+});
+
+test('the films asked for together, or again a moment later, are read once; anew, or once the index changed, read again', async (t) => {
+  forgetListReads();
+  const asked: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string) => { asked.push(String(url)); return new Response(JSON.stringify({ examples: [] })); });
+  await Promise.all([sourcesApi.examples(), sourcesApi.examples(), sourcesApi.featured(), sourcesApi.featured()]);
+  await sourcesApi.examples();
+  assert.deepEqual(asked, ['/api/examples', '/api/community/featured']);
+  await sourcesApi.examples({ anew: true });
+  assert.equal(asked.length, 3);
+  listsGrew();
+  await sourcesApi.featured();
+  assert.equal(asked.length, 4);
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() + LIST_FRESH_MS + 1 });
+  await sourcesApi.examples();
+  assert.equal(asked.length, 5);
+});
+
+test('a list that could not be read answers what was seen and is asked for again the next time', async (t) => {
+  forgetListReads();
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async () => { calls += 1; throw new TypeError('Failed to fetch'); });
+  const [a, b] = await Promise.all([sourcesApi.featured(), sourcesApi.featured()]);
+  assert.equal(calls, 1);
+  assert.equal(a, b);
+  await sourcesApi.featured();
+  assert.equal(calls, 2);
+});
+
+test('a late response cannot put the old featured order back', async (t) => {
+  forgetListReads();
+  const pending: Array<(r: Response) => void> = [];
+  t.mock.method(globalThis, 'fetch', () => new Promise<Response>((resolve) => pending.push(resolve)));
+  const old = sourcesApi.featured();
+  listsGrew();
+  const current = sourcesApi.featured();
+  pending[1]!(Response.json({ featured: { shelves: [], makers: ['new'] } }));
+  await current;
+  pending[0]!(Response.json({ featured: { shelves: [], makers: ['old'] } }));
+  assert.deepEqual((await old).makers, ['new']);
+  assert.deepEqual((await sourcesApi.featured()).makers, ['new']);
 });

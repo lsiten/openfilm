@@ -2,8 +2,8 @@
 
 import * as React from 'react';
 import {
-  AudioLines, Captions, ChevronDown, CornerDownRight, ChevronRight, Circle, CircleCheck, CircleDot, Clapperboard, Ear, Eye, FilePen, FileSearch,
-  FileText, Globe, ImagePlus, Languages, Layers, MessageCircleQuestion, Mic, Music, Pause, PenLine, Play, Search, SquareTerminal,
+  AudioLines, Captions, ChevronDown, CornerDownRight, ChevronRight, Circle, CircleAlert, CircleCheck, CircleDot, Clapperboard, Ear, Eye, FilePen, FileSearch,
+  FileText, Globe, ImagePlus, Languages, Layers, MessageCircleQuestion, Mic, Music, Pause, PenLine, Play, RotateCw, Search, SquareTerminal,
   UserRound, Video, type LucideIcon,
 } from 'lucide-react';
 import type { AgentActAsset } from '@openfilm/shared';
@@ -11,6 +11,9 @@ import { Markdown } from './Markdown';
 import { AttachmentPreview } from './AttachmentPreview';
 import { elapsedLabel, useTick } from './useTicker';
 import { useT } from '@/i18n';
+import type { LocalStall } from '@/lib/desktop-bridge';
+import { disconnectStalledSession } from '@/lib/local-agent-run';
+import { CopyDiagnostics } from './CopyDiagnostics';
 import { actGroupParts, buildRuns, EPHEMERAL_ACT_LABELS, idleStatus, pendingWork } from '@/lib/agent-activity-runs';
 import { StickToBottomContext } from './useStickToBottom';
 import { WaitingContext } from '@/lib/developer';
@@ -24,8 +27,16 @@ import { WaitingContext } from '@/lib/developer';
  * sight does not depend on anyone guarding a switch.
  *
  * No expandable input / output here, no ✓/✗. One row is one plain sentence. Acts finished back to back
- * fold into one row that opens on click, including while they run, like Cursor's step summary.
+ * fold into one row that opens on click, including while they run.
  */
+
+export interface ChatTurnAnchorInfo {
+  turnId: string;
+  turnLabel: string;
+}
+
+/** Provides the enclosing turn's anchor identity to assistant text blocks without breaking ROW_ELEMENTS caching. */
+export const ChatTurnAnchorContext = React.createContext<ChatTurnAnchorInfo | null>(null);
 
 export interface AgentActivityItem {
   /** thought / plan only come from an agent on the user's machine (see TranscriptItem in agent-transcript). */
@@ -47,7 +58,7 @@ export interface AgentActivityItem {
   detail?: string;
   plan?: Array<{ content: string; status: 'pending' | 'in_progress' | 'completed' }>;
   /** The question the agent asks the user (chat.ask). */
-  ask?: { question: string; options: Array<{ label: string; description?: string }>; answer?: string; status?: 'answered' | 'skipped' | 'timeout' };
+  ask?: { question: string; options: Array<{ label: string; description?: string }>; answer?: string; status?: 'answered' | 'skipped' | 'closed' | 'timeout' };
   /** The asset this step made. */
   asset?: AgentActAsset;
   turnNo?: number;
@@ -134,6 +145,7 @@ const AgentActivityRow = React.memo(function AgentActivityRow({
   items: AgentActivityItem[];
 }) {
   const t = useT();
+  const turnAnchor = React.useContext(ChatTurnAnchorContext);
   const item = items[0];
   if (!item) return null;
 
@@ -145,7 +157,9 @@ const AgentActivityRow = React.memo(function AgentActivityRow({
     return (
       <div className="flex items-center gap-2.5 py-1.5">
         <span className="h-px flex-1 bg-[var(--border)]" />
-        <span className="shrink-0 text-[11px] text-[var(--text-faint)]">{t(item.label)}</span>
+        <span className="min-w-0 truncate text-[11px] text-[var(--text-faint)]" title={item.detail}>
+          {t(item.label).replace('{agent}', () => item.detail ?? '')}
+        </span>
         <span className="h-px flex-1 bg-[var(--border)]" />
       </div>
     );
@@ -156,9 +170,17 @@ const AgentActivityRow = React.memo(function AgentActivityRow({
        need splitting by hand; block parsing also drops extra blank lines. */
     const text = item.text ?? '';
     if (!text.trim()) return null;
+    const messageId = turnAnchor ? `${turnAnchor.turnId}:${item.id ?? 'text'}` : undefined;
     return (
-      <div className="py-1.5">
-        <Markdown text={text} />
+      <div
+        className="py-1.5"
+        {...(messageId ? {
+          'data-role': 'assistant',
+          'data-message-id': messageId,
+          'data-turn-label': turnAnchor?.turnLabel ?? '',
+        } : {})}
+      >
+        <Markdown text={text} selectionAnchor={Boolean(messageId)} />
       </div>
     );
   }
@@ -184,7 +206,7 @@ export function formatWorkDuration(ms: number): string {
  * The agent thought for a while (only a local Codex / Claude Code reports this).
  *
  * While thinking, one shimmering row; then "Thought for 6s", which opens to the agent's own reasoning in
- * muted gray. That text is written for itself, so it starts closed, as Codex and Claude Code show it.
+ * muted gray. That text is written for itself, so it starts closed.
  */
 function ThoughtRow({ item }: { item: AgentActivityItem }) {
   const t = useT();
@@ -349,27 +371,29 @@ function ActGroup({ items }: { items: AgentActivityItem[] }) {
   const live = running.map(row);
   if (!done.length) return <div ref={rootRef} className="min-w-0">{live}</div>;
   return (
-    <div ref={rootRef} className="min-w-0 py-1">
+    <div ref={rootRef} className="min-w-0">
       {/* The chevron follows the text and shows on hover: a dozen groups with a column of chevrons read like a table */}
-      <button
-        type="button"
-        aria-expanded={open}
-        onClick={toggle}
-        title={full}
-        data-activity-header=""
-        data-activity-id={items[0]?.id}
-        className="group/act flex h-6 w-full min-w-0 items-center gap-2 text-left text-[14px] leading-6 text-[var(--text-faint)] hover:text-[var(--text)]"
-      >
-        <Icon size={13} aria-hidden className="shrink-0" />
-        <span data-activity-label="" className="min-w-0 truncate">{summary}</span>
-        {rest ? <span className="shrink-0 tabular-nums opacity-80">+{rest}</span> : null}
-        <span className="ml-auto w-12 shrink-0" />
-        <ChevronRight
-          size={13}
-          aria-hidden
-          className={`shrink-0 transition-[transform,opacity] ${open ? 'rotate-90 opacity-100' : 'opacity-0 group-hover/act:opacity-100 group-focus-visible/act:opacity-100'}`}
-        />
-      </button>
+      <div className="py-1">
+        <button
+          type="button"
+          aria-expanded={open}
+          onClick={toggle}
+          title={full}
+          data-activity-header=""
+          data-activity-id={items[0]?.id}
+          className="group/act flex h-6 w-full min-w-0 items-center gap-2 text-left text-[14px] leading-6 text-[var(--text-faint)] hover:text-[var(--text)]"
+        >
+          <Icon size={13} aria-hidden className="shrink-0" />
+          <span data-activity-label="" className="min-w-0 truncate">{summary}</span>
+          {rest ? <span className="shrink-0 tabular-nums opacity-80">+{rest}</span> : null}
+          <span className="ml-auto w-12 shrink-0" />
+          <ChevronRight
+            size={13}
+            aria-hidden
+            className={`shrink-0 transition-[transform,opacity] ${open ? 'rotate-90 opacity-100' : 'opacity-0 group-hover/act:opacity-100 group-focus-visible/act:opacity-100'}`}
+          />
+        </button>
+      </div>
       {open ? (
         <div className="ml-[6px] mt-0.5 border-l border-[var(--border)] pl-3">
           {done.map(row)}
@@ -395,54 +419,51 @@ function ActGroup({ items }: { items: AgentActivityItem[] }) {
  * on click.
  */
 function ActRow({ item }: { item: AgentActivityItem }) {
-  const Icon = ACT_ICONS[item.label];
+  const t = useT();
   return (
-    <div className="flex min-w-0 items-start gap-2 py-1 text-[14px] leading-6">
-      {Icon ? (
-        <Icon size={13} aria-hidden className="mt-[5px] shrink-0 text-[var(--text-faint)]" />
-      ) : null}
-      <div className="min-w-0 flex-1">
-        <div
-          data-activity-header=""
-          data-activity-id={item.id}
-          aria-busy={!!item.pending}
-          className="flex h-6 max-w-full min-w-0 items-center gap-1.5 text-left"
-        >
-          <ActivityLabel label={item.label} pending={!!item.pending} />
-          {item.query ? (
-            <span className="min-w-0 truncate text-[var(--text-faint)] opacity-80" title={item.query}>
-              “{item.query}”
-            </span>
-          ) : null}
-          {/* File name or command: not film content, so no quotes, monospace */}
-          {item.detail ? (
-            <span className="min-w-0 truncate font-mono text-[12.5px] text-[var(--text-faint)] opacity-80" title={item.detail}>
-              {item.detail}
-            </span>
-          ) : null}
-          {/* Reserve the clock's width after completion so long commands keep the same truncation. */}
-          <span className="ml-auto flex w-12 shrink-0 justify-end">
-            {item.pending ? <PendingElapsed startedAt={item.startedAt} /> : null}
-          </span>
+    <div className="min-w-0 py-1">
+      <ActivityLine Icon={ACT_ICONS[item.label]} label={t(actCopyKey(item.label, item.pending))} query={item.query}
+        detail={item.detail} since={item.pending ? item.startedAt : undefined} activity={item} />
+      {item.asset || item.ask?.status ? (
+        <div className="ml-[21px]">
+          {item.asset ? <AssetPreview asset={item.asset} /> : null}
+          {item.ask?.status ? <AskOutcome ask={item.ask} /> : null}
         </div>
-        {item.asset ? <AssetPreview asset={item.asset} /> : null}
-        {item.ask?.status ? <AskOutcome ask={item.ask} /> : null}
-      </div>
+      ) : null}
     </div>
   );
 }
 
-/** Keep both states in the same type style, using only the visible words' width. */
-function ActivityLabel({ label, pending }: { label: string; pending: boolean }) {
-  const t = useT();
+/** Keep the baseline and clock steady. An icon, when present, starts at the left edge. */
+function ActivityLine({ Icon, label, query, detail, since, activity, shimmer = false }: {
+  Icon?: LucideIcon;
+  label: string;
+  query?: string;
+  detail?: string;
+  since?: number;
+  activity?: AgentActivityItem;
+  shimmer?: boolean;
+}) {
   return (
-    <span data-activity-label="" className="min-w-0 shrink-0 truncate text-[var(--text-faint)]">
-      {t(actCopyKey(label, pending))}
-    </span>
+    <div role={activity ? undefined : 'status'} data-activity-header={activity ? '' : undefined}
+      data-activity-id={activity?.id} aria-busy={activity ? Boolean(activity.pending) : undefined}
+      className="flex h-6 min-w-0 items-center gap-2 text-[14px] leading-6 text-[var(--text-faint)]">
+      {Icon ? <Icon size={13} className="shrink-0" aria-hidden /> : null}
+      <div className="flex min-w-0 flex-1 items-center gap-1.5">
+        <span data-activity-label="" className={`min-w-0 truncate ${query || detail ? 'max-w-[75%] shrink-0' : ''} ${shimmer ? 'text-sweep' : ''}`}>
+          {label}
+        </span>
+        {query ? <span className="min-w-0 truncate opacity-80" title={query}>{activity ? `“${query}”` : query}</span> : null}
+        {detail ? <span className="min-w-0 truncate font-mono text-[12.5px] opacity-80" title={detail}>{detail}</span> : null}
+      </div>
+      <span className="flex w-12 shrink-0 justify-end">
+        {since != null ? <PendingElapsed startedAt={since} /> : null}
+      </span>
+    </div>
   );
 }
 
-/** After a question: the answer (verbatim), or skipped / timed out, in which case the agent went on with its own judgment. */
+/** After a question: the answer (verbatim), closed (the agent still waits), or skipped / timed out. */
 function AskOutcome({ ask }: { ask: NonNullable<AgentActivityItem['ask']> }) {
   const t = useT();
   if (ask.status === 'answered' && ask.answer) {
@@ -453,10 +474,11 @@ function AskOutcome({ ask }: { ask: NonNullable<AgentActivityItem['ask']> }) {
       </div>
     );
   }
+  const key = ask.status === 'timeout' ? 'turnAsk.timedOut' : ask.status === 'closed' ? 'turnAsk.closed' : 'turnAsk.skipped';
   return (
     <div className="mt-1 flex items-center gap-1.5 text-[var(--text-faint)]">
       <CornerDownRight size={13} aria-hidden className="shrink-0" />
-      <span>{t(ask.status === 'timeout' ? 'turnAsk.timedOut' : 'turnAsk.skipped')}</span>
+      <span>{t(key)}</span>
     </div>
   );
 }
@@ -621,11 +643,60 @@ function togglePlayer(url: string, owner: string): void {
   notifyPlayer();
 }
 
+/** A timed-out turn's one-line status, replacing StatusLine (not a card above the composer): details on demand. */
+export function StallLine({ stall, turnId, onRetry }: { stall: LocalStall; turnId: string; onRetry?: () => void }) {
+  const t = useT();
+  const [open, setOpen] = React.useState(false);
+  const stopping = stall.phase === 'stopping';
+  const m = Math.max(1, Math.round((stall.timeoutMs || stall.waitedMs || 300_000) / 60_000));
+  const s = Math.max(1, Math.round((stall.waitedMs || stall.timeoutMs || 0) / 1000));
+  const ms = stall.timeoutMs || 300_000;
+  const clock = `${Math.floor(ms / 60_000)}m ${String(Math.round(ms / 1000) % 60).padStart(2, '0')}s`;
+  const agent = stall.agentLabel || 'Codex';
+  const fill = (key: string) => t(key).replace('{agent}', agent).replace('{m}', String(m));
+  const cause = fill(stopping ? 'act.stall.stopping' : stall.manualStopped ? 'act.stall.manual' : 'act.stall.stopped');
+  return (
+    <div data-stall-row className="min-w-0">
+      <div className="flex min-h-6 min-w-0 flex-nowrap items-center gap-1 text-[13px] leading-6" data-stall-line>
+        <CircleAlert size={12} className="shrink-0 text-[var(--err)]" aria-hidden />
+        <span className="shrink-0 text-[12px] font-medium text-[var(--err)]">{t('act.stall.label')}</span>
+        <span className="shrink-0 text-[12px] text-[var(--text-faint)]">·</span>
+        <span className="min-w-0 flex-1 truncate text-[12px] text-[var(--text-muted)]" title={cause}>{cause}</span>
+        <span className="flex shrink-0 items-center gap-0.5">
+          <span className="text-[11.5px] tabular-nums text-[var(--text-faint)]">{clock}</span>
+          <button type="button" aria-expanded={open} onClick={() => setOpen((v) => !v)}
+            className="flex h-6 shrink-0 items-center rounded-md px-1 text-[12px] text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text)]">
+            {t(open ? 'act.stall.hideDetails' : 'act.stall.details')}
+          </button>
+          {stopping && !stall.manualStopped ? (
+            <button type="button" onClick={() => { void disconnectStalledSession(turnId); }}
+              className="flex h-6 shrink-0 items-center gap-1 rounded-md bg-[var(--err)] px-1.5 text-[12px] font-medium text-white transition hover:brightness-110">
+              {t('act.stall.stopNow')}
+            </button>
+          ) : !stopping && onRetry ? (
+            <button type="button" onClick={onRetry}
+              className="flex h-6 shrink-0 items-center gap-1 rounded-md bg-[var(--primary)] px-1.5 text-[12px] font-medium text-[var(--on-primary)] transition hover:bg-[var(--primary-hover)]">
+              <RotateCw size={11} aria-hidden />{t('project.retry')}
+            </button>
+          ) : null}
+        </span>
+      </div>
+      {open ? (
+        <div className="ml-[19px] border-l-[1.5px] border-[var(--border-strong)] py-1 pl-2.5 text-[12px] leading-relaxed text-[var(--text-muted)]" data-stall-detail>
+          <div className="flex gap-x-2"><span className="w-14 shrink-0 text-[var(--text-faint)]">{t('act.stall.stepK')}</span><span className="min-w-0 flex-1">{t('act.stall.stepV').replace('{agent}', agent).replace('{step}', stall.step)}</span></div>
+          <div className="flex gap-x-2"><span className="w-14 shrink-0 text-[var(--text-faint)]">{t('act.stall.waitK')}</span><span className="min-w-0 flex-1">{t('act.stall.waitV').replace('{s}', String(s)).replace('{m}', String(m))}</span></div>
+          {stall.log ? <div className="flex gap-x-2"><span className="w-14 shrink-0 text-[var(--text-faint)]">{t('act.stall.logK')}</span><span className="min-w-0 flex-1 break-words">{t('act.stall.logV').replace('{path}', stall.log)}</span></div> : null}
+          {!stopping ? <CopyDiagnostics /> : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 /**
  * While a turn runs, the single row underneath: what is happening now.
  *
- * A visible status has its own row above the hover actions. When there is nothing to say, render nothing
- * rather than an empty row separating the reply from its copy button and model name.
+ * Idle status follows the tool list in the same layout and only takes space while visible.
  *
  *   · work running: nothing, because the tool already has its row in the conversation;
  *   · thinking: "Thinking";
@@ -680,22 +751,13 @@ function IdleStatus({ since, quietFirst = false, ownAgent = false }: { since: nu
   const idle = (tick ?? Date.now()) - since;
   if (quietFirst && idle < AFTER_TEXT_MS) return null;
   const label = idleStatus(idle, ownAgent);
-  return <StatusShell label={t(label)} extra={label === 'act.waitingForModel' ? t('act.waitingForModelHint') : undefined} plain since={since} />;
+  return <StatusShell label={t(label)} hint={label === 'act.waitingForModel' ? t('act.waitingForModelHint') : undefined} since={since} />;
 }
 
-/* Status row: the act's icon while an act runs; thinking / working is text only, flush left. The shimmer
-   already says "in progress", so no spinner and no empty slot pushing the text right. */
-function StatusShell({ Icon, label, extra, plain = false, since, waiting = false }: { Icon?: LucideIcon | undefined; label: string; extra?: string | undefined; plain?: boolean; since: number; waiting?: boolean }) {
+function StatusShell({ Icon, label, hint, since, waiting = false }: { Icon?: LucideIcon; label: string; hint?: string; since: number; waiting?: boolean }) {
   return (
-    <div role="status" className="flex h-6 min-w-0 items-center gap-2 text-[14px]">
-      {Icon ? <Icon size={13} aria-hidden className="shrink-0 text-[var(--text-faint)]" /> : null}
-      <span className={`${waiting ? '' : 'text-sweep '}min-w-0 truncate ${extra ? 'max-w-[60%] shrink-0' : ''}`}>{label}</span>
-      {extra ? (
-        <span className={`min-w-0 truncate text-[var(--text-faint)] opacity-80 ${plain || extra.startsWith('“') ? '' : 'font-mono text-[12.5px]'}`} title={extra}>
-          {extra}
-        </span>
-      ) : null}
-      {waiting ? null : <PendingElapsed startedAt={since} />}
+    <div className="min-w-0 py-1">
+      <ActivityLine Icon={Icon} label={label} query={hint} since={waiting ? undefined : since} shimmer={!waiting} />
     </div>
   );
 }

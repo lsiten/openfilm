@@ -5,6 +5,6 @@ description: Make videos as web pages with OpenFilm. Use when the user asks for 
 
 # OpenFilm
 
-In a standalone terminal, run `npx -y openfilm@latest` and follow the manual. If the host already
-provides an OpenFilm executable tied to a project or Studio, use that executable and its manual.
-Read the relevant skill from that manual before starting.
+Use the OpenFilm executable supplied by the host when it is tied to a project or Studio. In a standalone
+terminal without one, run `npx -y openfilm@latest`. Follow the instructions it prints and read the skills
+your task needs before starting. Run the same executable again to refresh the list.

@@ -4,42 +4,105 @@
  *
  * A browser keeps six connections to Studio. Opening a project used to ask for every file's facts and every picture at
  * once, and those requests held all six for half a minute: an edit made meanwhile (a sound dropped at the film's end)
- * waited for a free one, and the person saw it not land. So they go in two lines: a web page's facts and pictures are
+ * waited for a free one, and the person saw it not land. So they go in lines: a web page's facts and pictures are
  * found by drawing it in the headless browser, one at a time on the server, so one at a time here (more would only
  * wait there, each holding a connection); a media file's come from ffmpeg, MEDIA_IN_FLIGHT at a time. The editor's own
  * requests always find a connection. A media file's facts go before its pictures (a video's length decides which
- * frames are asked for); a page's pictures go before its facts (they are what the person waits to see, and a page
- * clip's length is in film.html already).
+ * frames are asked for). Visible cards go first. A scan of the whole project waits behind the work for the parts the
+ * person is looking at.
+ *
+ * A page's pictures have a line of their own, apart from its facts (the server draws them apart too, pageframes.mjs):
+ * they are what the person waits to see, and most are kept already and answered at once. In one line, a page that
+ * could not say its facts (a draft in the folder whose file is missing: the server waits a quarter of a minute before
+ * it gives it up) held every page's thumbnail and poster behind it, each time the project was opened. The server
+ * draws a few pages' pictures at once (pageframes.mjs PICTURE_LANES), so two are asked for at a time: with the two
+ * of the files and the one of the facts, one connection of the six is still the editor's own.
+ *
+ * The library's own pictures (a sticker, a look's poster, a song's cover) are made already: the first time on a
+ * computer Studio fetches each from the web, ever after it only reads the file. In the desktop app, which takes as many
+ * connections to its own Studio as it asks for and says so (lib/host `manyConnections`), they have a line of their own
+ * and many at a time: behind the two of the files, a new computer showed its eighty stickers pair by pair for twenty
+ * seconds.
  */
 import * as React from 'react';
 
 export const MEDIA_IN_FLIGHT = 2;
 export const PAGES_IN_FLIGHT = 1;
+export const PAGE_PICTURES_IN_FLIGHT = 2;
+export const LIBRARY_PICTURES_IN_FLIGHT = 24;
 
-/** `first`: what waits there goes before `then` */
-type Line = { running: number; most: number; first: Array<() => void>; then: Array<() => void>; picturesFirst: boolean };
-const files: Line = { running: 0, most: MEDIA_IN_FLIGHT, first: [], then: [], picturesFirst: false };
-const pages: Line = { running: 0, most: PAGES_IN_FLIGHT, first: [], then: [], picturesFirst: true };
+/** A thumbnail's index goes with visible pictures, including when those pictures wait for playback to stop. */
+type Priority = 'visible' | 'thumbnail' | 'normal' | 'background';
+type Job = { start: () => void; defer: boolean };
+type Line = {
+  running: number; most: number;
+  visible: Job[]; facts: Job[]; pictures: Job[]; background: Job[];
+};
+const makeLine = (most: number): Line => ({ running: 0, most, visible: [], facts: [], pictures: [], background: [] });
+const files = makeLine(MEDIA_IN_FLIGHT);
+const pages = makeLine(PAGES_IN_FLIGHT);
+const pagePictures = makeLine(PAGE_PICTURES_IN_FLIGHT);
+const libraryPictures = makeLine(LIBRARY_PICTURES_IN_FLIGHT);
 
-/** A request about a web page (its `path`) is drawn in the headless browser. */
-const lineOf = (url: string): Line => (/\.html?$/i.test(new URL(url, 'http://studio').searchParams.get('path') ?? '') ? pages : files);
+/** Not held to a browser's six connections (the app says so before Studio runs). */
+const manyConnections = () => typeof window !== 'undefined' && (window as { openfilmHost?: { manyConnections?: true } }).openfilmHost?.manyConnections === true;
 
-/** Wait for a turn, run, give the turn on. `still`: asked when the turn comes; false skips it (not wanted any more). */
-async function inTurn<T>(run: () => Promise<T>, line: Line, picture: boolean, still?: () => boolean): Promise<T | undefined> {
-  if (line.running >= line.most) await new Promise<void>((go) => (picture === line.picturesFirst ? line.first : line.then).push(go));
-  line.running += 1;
-  try {
-    if (still && !still()) return undefined;
-    return await run();
-  } finally {
-    line.running -= 1;
-    (line.first.shift() ?? line.then.shift())?.();
+/** A request about a web page (its `path`) is drawn in the headless browser: its pictures in a line, its facts in
+    another. A picture of the library is a file ready to send. */
+function lineOf(url: string, picture = false): Line {
+  const { pathname, searchParams } = new URL(url, 'http://studio');
+  if (/\.html?$/i.test(searchParams.get('path') ?? '')) return picture ? pagePictures : pages;
+  return picture && pathname === '/api/library/file' && manyConnections() ? libraryPictures : files;
+}
+
+let holds = 0;
+
+/** During playback, finish work in flight and leave pictures and background scans queued. Only the last release resumes them. */
+export function holdMediaQueue(): () => void {
+  holds += 1;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    holds -= 1;
+    if (!holds) for (const line of [files, pages, pagePictures, libraryPictures]) drain(line);
+  };
+}
+
+function nextJob(line: Line) {
+  if (!holds) return line.visible.shift() ?? line.facts.shift() ?? line.pictures.shift() ?? line.background.shift();
+  /* A visible probe can still pass pictures waiting in the same line. */
+  const at = line.visible.findIndex((job) => !job.defer);
+  return at < 0 ? line.facts.shift() : line.visible.splice(at, 1)[0];
+}
+
+function drain(line: Line) {
+  while (line.running < line.most) {
+    const next = nextJob(line);
+    if (!next) return;
+    line.running += 1;
+    next.start();
   }
 }
 
+/** Wait for a turn, run, give the turn on. `still`: asked when the turn comes; false skips it (not wanted any more). */
+function inTurn<T>(run: () => Promise<T>, line: Line, picture: boolean, priority: Priority, still?: () => boolean): Promise<T | undefined> {
+  const waiting = priority === 'visible' || priority === 'thumbnail' ? line.visible : priority === 'background' ? line.background
+    : picture ? line.pictures : line.facts;
+  const defer = picture || priority === 'background' || priority === 'thumbnail';
+  const execute = async () => (still && !still() ? undefined : run());
+  return new Promise<T | undefined>((resolve) => {
+    waiting.push({ start: () => resolve(execute()), defer });
+    if (!holds || !defer) drain(line);
+  }).finally(() => {
+    line.running -= 1;
+    drain(line);
+  });
+}
+
 /** `fetch`, waiting its turn among the media requests. */
-export async function mediaFetch(url: string, init?: RequestInit): Promise<Response> {
-  return (await inTurn(() => fetch(url, init), lineOf(url), false))!;
+export async function mediaFetch(url: string, init?: RequestInit, priority: Priority = 'normal'): Promise<Response> {
+  return (await inTurn(() => fetch(url, init), lineOf(url), false, priority))!;
 }
 
 /** Pictures loaded once: the browser has them, so they are shown again without waiting a turn. */
@@ -53,7 +116,7 @@ const WAITING = new Map<string, { done: Promise<boolean | null>; stills: Array<(
  * asked when its turn comes: a picture not wanted any more by then (another zoom, a tile scrolled away) is not asked
  * for at all (null).
  */
-export async function mediaImage(url: string, still?: () => boolean): Promise<boolean | null> {
+export async function mediaImage(url: string, still?: () => boolean, priority: Priority = 'normal'): Promise<boolean | null> {
   if (LOADED.has(url)) return true;
   /* asked again while waiting (the timeline asks again on every change): one request, wanted while anyone wants it */
   const queued = WAITING.get(url);
@@ -64,7 +127,7 @@ export async function mediaImage(url: string, still?: () => boolean): Promise<bo
     img.onload = () => loaded(true);
     img.onerror = () => loaded(false);
     img.src = url;
-  }), lineOf(url), true, () => stills.some((s) => s())).then((ok) => {
+  }), lineOf(url, true), true, priority, () => stills.some((s) => s())).then((ok) => {
     WAITING.delete(url);
     if (ok) {
       LOADED.add(url);
@@ -80,14 +143,14 @@ export async function mediaImage(url: string, still?: () => boolean): Promise<bo
  * A picture's address once it has had its turn (loaded or not: a failure is the `<img>`'s to show and retry), else
  * the last one that had it, so a picture made again never flickers. `wanted` false: not asked for yet (off screen).
  */
-export function useMediaImage(url: string | null | undefined, wanted = true): string | null {
+export function useMediaImage(url: string | null | undefined, wanted = true, priority: Priority = 'normal'): string | null {
   const [ready, setReady] = React.useState<string | null>(() => (url && LOADED.has(url) ? url : null));
   React.useEffect(() => {
     if (!url || !wanted || ready === url) return undefined;
     let live = true;
-    void mediaImage(url, () => live).then((had) => { if (live && had !== null) setReady(url); });
+    void mediaImage(url, () => live, priority).then((had) => { if (live && had !== null) setReady(url); });
     return () => { live = false; };
-  }, [url, wanted, ready]);
+  }, [url, wanted, priority, ready]);
   return url && LOADED.has(url) ? url : ready;
 }
 

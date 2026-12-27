@@ -1,0 +1,169 @@
+.panel {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  flex-direction: column;
+  color: var(--text);
+  font-size: 13.5px;
+  user-select: none;
+}
+.panel svg { flex: none; }
+
+/* the places: a film begun, the projects, the Community, the Library (its own row and list: LibraryNavigation.module.css) */
+.places { flex: none; display: grid; gap: 1px; padding: 0 8px; }
+.place { display: flex; align-items: center; gap: 10px; min-width: 0; height: 32px; padding: 0 10px; border-radius: 8px; color: var(--text); text-align: start; }
+.place svg { color: var(--text-muted); }
+.place:hover { background: var(--nav-hover); }
+.place[aria-current] { background: var(--nav-selected); }
+.place[aria-current]:hover { background: var(--nav-selected-hover); }
+.place[aria-current] svg { color: var(--accent); }
+
+.heading { display: flex; align-items: center; height: 28px; padding: 0 2px 0 10px; }
+.heading h2 { flex: 1; min-width: 0; margin: 0; font-size: 12px; font-weight: 500; color: var(--text-muted); }
+.headingToggle { display: flex; align-items: center; gap: 5px; width: 100%; min-width: 0; padding: 4px 0; border-radius: 4px; text-align: start; }
+.headingToggle span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.headingToggle svg { opacity: 0; }
+.headingToggle:is(:hover, :focus-visible) svg { opacity: 1; }
+.headingToggle:hover { color: var(--text); }
+.headingToggle[aria-expanded='false'] svg { transform: rotate(-90deg); }
+
+/* one column under the places, which stay: the Library's list while it is open, as long as it is, and the projects moved
+   down by it (River, 2026-12-23: opened, all of it opens and pushes the projects down). A line comes under the places as
+   something has gone beneath them */
+.tree {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-anchor: none;
+  overscroll-behavior: contain;
+  padding: 0 8px;
+  scroll-padding: 30px 0;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+.tree::after { content: ''; display: block; height: 12px; }
+@supports (animation-timeline: scroll()) {
+  .tree::before { content: ''; display: block; position: sticky; top: 0; z-index: 3; height: 1px; margin: 0 -8px -1px; background: var(--frame-line); opacity: 0; animation: past linear both; animation-timeline: scroll(nearest); animation-range: 0 12px; }
+  @keyframes past { from { opacity: 0; } to { opacity: 1; } }
+}
+/* the projects' heading is always in sight: it waits at the foot of the column while the Library's list is long, and stays
+   at its top over the projects going by */
+.projects { position: sticky; top: 0; bottom: 0; z-index: 2; margin-top: 12px; background: var(--bg-titlebar); container-type: scroll-state; }
+.projects::before { content: ''; position: absolute; inset: 0 -8px auto; height: 1px; background: transparent; }
+@container scroll-state(stuck: bottom) { .projects::before { background: var(--frame-line); } }
+.pinnedSection { position: relative; margin: 12px 0 14px; }
+.pinnedSection .session { padding-left: 10px; }
+.pinnedSection .rename { margin-left: 4px; }
+/* a project and its conversations, dragged as one among the projects */
+.group { position: relative; }
+/* Keep the project spacing unchanged when switching modes. The last row's 2 px merge into these 5. */
+.group + .group { margin-top: 5px; }
+.session[draggable='true']:active, .projectName[draggable='true']:active { cursor: grabbing; }
+/* being dragged: faint where it was */
+.group[data-dragging], .sessionRow[data-dragging] { opacity: .4; }
+/* where a drag would land: a line between the rows (in the 2 px between two), or the line lit for its top (a
+   conversation onto Pinned, a pinned one back onto its project) */
+.group[data-drop-edge]::after, .sessionRow[data-drop-edge]::after {
+  content: '';
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--accent);
+  pointer-events: none;
+  z-index: 1;
+}
+/* Center the drop line in the 5 px gap between projects or the 2 px gap between conversations. */
+.group[data-drop-edge='before']::after { top: -3.5px; }
+.group[data-drop-edge='after']::after { bottom: -3.5px; }
+.sessionRow[data-drop-edge='before']::after { top: -2px; }
+.sessionRow[data-drop-edge='after']::after { bottom: -2px; }
+.heading[data-drop-over] { border-radius: 8px; background: var(--nav-hover); box-shadow: inset 0 0 0 1px var(--accent); }
+
+/* a project, and a conversation under it: a row each, a hair apart, its actions at its right while it is pointed at */
+.projectRow, .sessionRow { position: relative; display: flex; align-items: center; min-height: 32px; margin-bottom: 2px; border-radius: 8px; }
+/* pointed at (or its menu open, or reached by the keys), the one shown, the one shown pointed at: three steps lighter
+   (globals.css --nav-*). A click leaves the focus on the row's button: that alone lights nothing once the pointer leaves */
+.projectRow:is(:hover, :has(:focus-visible), [data-menu-open]), .sessionRow:is(:hover, :has(:focus-visible), [data-menu-open]) { background: var(--nav-hover); }
+.projectRow[data-selected], .sessionRow[aria-current] { background: var(--nav-selected); }
+.projectRow[data-selected]:is(:hover, :has(:focus-visible), [data-menu-open]),
+.sessionRow[aria-current]:is(:hover, :has(:focus-visible), [data-menu-open]) { background: var(--nav-selected-hover); }
+.projectRow[data-drop-over], .projectRow[data-timeline-over] { background: var(--nav-selected); box-shadow: inset 0 0 0 1px var(--accent); }
+/* a project's folder and its name */
+.projectName { flex: 1; display: flex; align-items: center; gap: 10px; align-self: stretch; min-width: 0; padding: 0 8px 0 10px; color: var(--text); text-align: start; font-size: inherit; font-weight: 400; line-height: 1.5; }
+.folder { color: var(--text); }
+.projectLabel { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.session span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* a conversation's name lines up with its project's name (10 + 16 + 10 px in) */
+.session { flex: 1; display: flex; align-items: center; gap: 6px; align-self: stretch; min-width: 0; padding: 0 8px 0 36px; color: var(--text); text-align: start; }
+.session span { flex: 0 1 auto; min-width: 0; }
+.session .draftBadge {
+  flex: none;
+  padding: 0 5px;
+  border-radius: 4px;
+  color: var(--text-muted);
+  background: color-mix(in srgb, currentColor 12%, transparent);
+  font-size: 11px;
+  line-height: 17px;
+  font-weight: 500;
+}
+/* a conversation not read since its agent answered (or marked unread): a dot in the indent before its title */
+.session { position: relative; }
+
+/* a conversation's light, at its right where More comes as it is pointed at: an agent working (breathing), waiting on the
+   person (the warning colour, a ring round it), answered since it was read (the accent) */
+.light { flex: none; display: grid; place-items: center; width: 24px; height: 24px; margin-right: 6px; }
+.light::before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: var(--text-muted); }
+.light[data-light='running']::before { animation: lightBreathe 1.6s ease-in-out infinite; }
+.light[data-light='waiting']::before { background: var(--warn); box-shadow: 0 0 0 3px color-mix(in srgb, var(--warn) 24%, transparent); }
+.light[data-light='done']::before { background: var(--accent); }
+@keyframes lightBreathe { 0%, 100% { opacity: .3; transform: scale(.8); } 50% { opacity: 1; transform: scale(1); } }
+@media (prefers-reduced-motion: reduce) { .light[data-light='running']::before { animation: none; opacity: .7; } }
+.sessionRow:is(:hover, :has(:focus-visible), [data-menu-open]) .light { display: none; }
+.rowActions { display: none; flex: none; align-items: center; gap: 2px; padding-right: 6px; }
+.projectRow:is(:hover, :has(:focus-visible), [data-menu-open]) .rowActions, .sessionRow:is(:hover, :has(:focus-visible), [data-menu-open]) .rowActions { display: flex; }
+.rowAction { display: grid; place-items: center; flex: none; width: 24px; height: 24px; border-radius: 6px; color: var(--text-muted); }
+.rowAction:empty { display: none; }
+.rowAction:is(:hover, [aria-expanded='true']) { background: var(--nav-action); color: var(--text); }
+
+.rename {
+  flex: 1;
+  min-width: 0;
+  height: 24px;
+  margin-right: 8px;
+  padding: 0 6px;
+  border-radius: 5px;
+  background: var(--bg-field);
+  color: var(--text);
+  font-size: 13.5px;
+  outline: 1px solid var(--accent);
+  user-select: text;
+}
+.sessionRow .rename { margin-left: 30px; }
+.projectRow .rename { margin-left: 30px; }
+.flatList .rename { margin-left: 4px; }
+
+.notice { margin: 5px 10px; color: var(--text-muted); font-size: 12px; }
+.footer {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  min-height: 53px;
+  margin-top: auto;
+  padding: 5px 11px;
+}
+.panel button:focus-visible { outline: 1px solid var(--accent); outline-offset: -2px; }
+@media (hover: none) {
+  .rowActions { display: flex; }
+}
+/* the update's card above the account: a line between them then */
+:global([data-update-notice]) + .footer { border-top: 1px solid var(--frame-line); }
+
+/* over glass (ProjectTabs.module.css) the heading has a ground only where rows go by under it */
+:global(:root[data-home-under]) .projects { background: none; }
+:global(:root[data-home-under]) .projects::after { content: ''; position: absolute; z-index: -1; inset: 0 -8px; background: transparent; }
+@container scroll-state((stuck: top) or (stuck: bottom)) { :global(:root[data-home-under]) .projects::after { background: color-mix(in srgb, var(--bg-titlebar) 62%, transparent); backdrop-filter: blur(24px); } }

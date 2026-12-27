@@ -1,0 +1,48 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "atelier",
+  "description": "Ready-made scenes and validation for OpenFilm projects.",
+  "license": "MIT",
+  "extensions": {
+    "dev.openfilm": {
+      "order": 8,
+      "on": true,
+      "requires": [
+        "film"
+      ],
+      "title": {
+        "en": "Atelier",
+        "zh-CN": "场景工坊",
+        "es": "Taller",
+        "ja": "アトリエ",
+        "ko": "아틀리에"
+      },
+      "about": "reusable film scenes and a validator",
+      "summary": {
+        "en": "Reusable film scenes and a validator.",
+        "zh-CN": "可复用的影片场景和校验工具。",
+        "es": "Escenas reutilizables y un validador.",
+        "ja": "再利用できるシーンと検証ツール。",
+        "ko": "재사용 가능한 장면과 검증 도구."
+      },
+      "details": {
+        "en": "Use templates for charts, titles, and screens.\nValidate the project after adding a scene.",
+        "zh-CN": "使用图表、片头和屏幕模板。\n添加场景后校验项目。",
+        "es": "Usa plantillas para gráficos, títulos y pantallas.\nValida el proyecto al añadir una escena.",
+        "ja": "グラフ、タイトル、画面のテンプレートを使います。\nシーンを追加したらプロジェクトを検証します。",
+        "ko": "차트, 제목, 화면 템플릿을 사용합니다.\n장면을 추가한 뒤 프로젝트를 검증합니다."
+      },
+      "category": "material",
+      "audience": {
+        "en": "Film creators",
+        "zh-CN": "视频创作者",
+        "es": "Creadores de vídeo",
+        "ja": "映像制作者",
+        "ko": "영상 제작자"
+      },
+      "ease": 5,
+      "difficulty": 1,
+      "cost": "free"
+    }
+  }
+}

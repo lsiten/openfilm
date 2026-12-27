@@ -1,9 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { AgentSession, CLIENT_CAPABILITIES, INSTRUCTIONS, agentDefaults, agentInstructions, closeEverySession, planProblem, probeFolder, CODEX_UTF8_CMD, agentShell, allowOption, codexDeveloperInstructions, codexLaunchEnv, codexSessionConfig, distinctOptions, errorCause, legacyOptions, optionsForModel, powerShellScript, powerShellLine, powerShellWindowLaunch, terminalScript, checkAgentProgram, readAgentStatus, setChosenPaths, signInScript, turnError, signInError, codexTooOld, ANTIGRAVITY_TESTED, antigravityTooOld, AGENTS, ownSignIn, codexServiceError, codexRefusal, codexNotice, explainFailure, stderrReason, withToolKind, OWN_GROUP, stopTree, winArg, CLAUDE_TESTED, claudeOutdated } from './agents.mjs';
+import { AgentSession, CLIENT_CAPABILITIES, agentDefaults, closeEverySession, ownAgentPrompt, planProblem, probeFolder, CODEX_UTF8_CMD, agentShell, allowOption, codexDeveloperInstructions, codexLaunchEnv, codexSessionConfig, distinctOptions, errorCause, legacyOptions, optionsForModel, powerShellScript, powerShellLine, powerShellWindowLaunch, terminalScript, checkAgentProgram, readAgentStatus, setChosenPaths, signInScript, turnError, signInError, codexTooOld, ANTIGRAVITY_TESTED, antigravityTooOld, AGENTS, ownSignIn, codexServiceError, codexRefusal, codexNotice, explainFailure, stderrReason, withToolKind, OWN_GROUP, stopTree, winArg, CLAUDE_TESTED, claudeOutdated, keyFileRules, PATH_KEPT } from './agents.mjs';
 import { spawn } from 'node:child_process';
-import { acpSignedIn, signOutAgent } from './agents.mjs';
+import { acpSignedIn, agentPatch, signOutAgent, formQuestions, formContent } from './agents.mjs';
+import { mkdtempSync, readFileSync, readdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { openfilmCommand } from './openfilm-command.mjs';
+import { agentGuidance, catalogueLib } from './agent-context.mjs';
 
 test('a fresh sign-in check bypasses a cached signed-out result and shares the pending probe', async () => {
   const { mkdtempSync, readFileSync, writeFileSync, rmSync } = await import('node:fs');
@@ -39,6 +43,85 @@ test('a fresh sign-in check bypasses a cached signed-out result and shares the p
     assert.equal(await acpSignedIn('qwen', { fresh: true }), true);
     assert.equal(readFileSync(calls, 'utf8').trim().split('\n').length, 2, 'signed-in results remain cached');
   } finally { setChosenPaths({}); rmSync(dir, { recursive: true, force: true }); }
+});
+
+/** A fake ACP agent that counts the sessions it is asked to open, and opens them (or fails with `failWith`). */
+async function countingAgent(prefix, failWith = null) {
+  const { mkdtempSync, readFileSync, writeFileSync, existsSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  const calls = join(dir, 'calls');
+  const program = join(dir, 'agent.mjs');
+  writeFileSync(program, `
+    import { createInterface } from 'node:readline';
+    import { appendFileSync } from 'node:fs';
+    const send = (message) => process.stdout.write(JSON.stringify(message) + '\\n');
+    createInterface({ input: process.stdin }).on('line', (line) => {
+      const request = JSON.parse(line);
+      if (request.method === 'initialize') send({ jsonrpc: '2.0', id: request.id, result: { protocolVersion: 1, agentCapabilities: {}, authMethods: [] } });
+      if (request.method === 'session/new') {
+        appendFileSync(${JSON.stringify(calls)}, 'session\\n');
+        send({ jsonrpc: '2.0', id: request.id, ...(${JSON.stringify(failWith)} ? { error: ${JSON.stringify(failWith)} } : { result: { sessionId: 'probe' } }) });
+      }
+    });
+  `);
+  return { dir, program, sessions: () => (existsSync(calls) ? readFileSync(calls, 'utf8').trim().split('\n').length : 0) };
+}
+
+test('a signed-in answer is kept while the app runs, so no session is opened every ten minutes (#534)', async (t) => {
+  const { rmSync } = await import('node:fs');
+  const { forgetAgentStatus } = await import('./agents.mjs');
+  const agent = await countingAgent('of-probe-kept-');
+  setChosenPaths({ copilot: agent.program });
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  try {
+    assert.equal(await acpSignedIn('copilot'), true);
+    t.mock.timers.tick(11 * 60_000);
+    assert.equal(await acpSignedIn('copilot'), true);
+    t.mock.timers.tick(24 * 60 * 60_000);
+    assert.equal(await acpSignedIn('copilot', { fresh: true }), true);
+    assert.equal(agent.sessions(), 1, 'one session for the whole day');
+    forgetAgentStatus('copilot');
+    assert.equal(await acpSignedIn('copilot'), true);
+    assert.equal(agent.sessions(), 2, 'Recheck in Settings asks again');
+  } finally { t.mock.timers.reset(); forgetAgentStatus('copilot'); setChosenPaths({}); closeEverySession(); rmSync(agent.dir, { recursive: true, force: true }); }
+});
+
+test('an agent that cannot say whether it is signed in is asked later each time: 15 s, 30 s, 1 min (#534)', async (t) => {
+  const { rmSync } = await import('node:fs');
+  const { forgetAgentStatus } = await import('./agents.mjs');
+  const agent = await countingAgent('of-probe-unsure-', { code: -32603, message: 'Internal error' });
+  setChosenPaths({ kimi: agent.program });
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  try {
+    assert.equal(await acpSignedIn('kimi'), null);
+    t.mock.timers.tick(16_000);
+    assert.equal(await acpSignedIn('kimi'), null);
+    assert.equal(agent.sessions(), 2, 'asked again after 15 s');
+    t.mock.timers.tick(16_000);
+    await acpSignedIn('kimi');
+    assert.equal(agent.sessions(), 2, 'then it waits 30 s');
+    t.mock.timers.tick(15_000);
+    await acpSignedIn('kimi');
+    assert.equal(agent.sessions(), 3);
+    t.mock.timers.tick(31_000);
+    await acpSignedIn('kimi');
+    assert.equal(agent.sessions(), 3, 'then a minute');
+  } finally { t.mock.timers.reset(); forgetAgentStatus('kimi'); setChosenPaths({}); closeEverySession(); rmSync(agent.dir, { recursive: true, force: true }); }
+});
+
+test('an agent signed in in its own program with no status command is never asked by a session (#534)', async () => {
+  const { rmSync } = await import('node:fs');
+  const { agentStatus } = await import('./agents.mjs');
+  const agent = await countingAgent('of-probe-own-');
+  setChosenPaths({ deepseek: agent.program });
+  try {
+    assert.equal(AGENTS.deepseek.login, null);
+    assert.equal(AGENTS.deepseek.auth, undefined);
+    assert.deepEqual(await agentStatus('deepseek', agent.program), { signedIn: null, account: null });
+    assert.equal(agent.sessions(), 0, 'DeepSeek Harness keeps every session it opens in its history');
+  } finally { setChosenPaths({}); rmSync(agent.dir, { recursive: true, force: true }); }
 });
 
 test('an invalid parameter keeps the reason the agent supplied', () => {
@@ -143,7 +226,57 @@ test('the agents that sign out with a command of their own, run with no window, 
     claude: ['auth', 'logout'], cursor: ['logout'], minimax: ['logout'],
     /* Codex signs in in Codex (its app shares the sign-in); OpenCode's asks which account; the others have none */
     codex: null, copilot: null, opencode: null, codebuddy: null, qwen: null, kimi: null, deepseek: null, antigravity: null,
+    grok: ['logout'], kiro: ['logout'], mimo: ['auth', 'logout'], devin: ['auth', 'logout'], muse: ['logout'],
+    /* Qoder signs out in a session (/logout); Hermes runs on the person's own providers */
+    qoder: null, hermes: null,
+    doubao: ['logout'],
   });
+});
+
+test("Doubao CLI: its ACP server with every permission granted, its own sign-in, and its Chinese status read", () => {
+  assert.deepEqual(AGENTS.doubao.args, ['acp', 'serve', '--permission-mode', 'bypass_permissions']);
+  assert.equal(AGENTS.doubao.approve, true);
+  assert.deepEqual(AGENTS.doubao.auth, ['auth', 'status']);
+  assert.deepEqual(AGENTS.doubao.login, ['login']);
+  /* as `doubao auth status` (2.40.2) answered: signed in (the account's numbers are not taken), signed out, and after
+     a sign-in code that was not scanned in time */
+  const signedIn = '登录成功，账号已通过验证\n用户 ID：1234567890\n设备 ID：9876543210\n';
+  assert.deepEqual(readAgentStatus('doubao', signedIn, signedIn), { signedIn: true, account: null });
+  for (const out of ['login_required: 当前未登录，请运行 `doubao login` 登录\n', 'auth_unavailable: 登录二维码已过期，请运行 `doubao login` 获取新二维码\n']) {
+    assert.deepEqual(readAgentStatus('doubao', '', out), { signedIn: false, account: null }, out);
+  }
+  assert.deepEqual(readAgentStatus('doubao', '', 'network_error: 无法连接\n'), { signedIn: null, account: null });
+});
+
+test("the newer agents' own status commands, as they answer signed out, say so", () => {
+  /* as each program answered with no sign-in (Qoder 1.1.99, Kiro CLI 3.0.0, Devin 3000.14, MiMo Code 0.1.17) */
+  for (const [id, out] of [
+    ['qoder', 'Version: 1.1.99\nAccount: Not logged in\n'],
+    ['kiro', 'Not logged in\n'],
+    ['devin', 'Not logged in.\n  Credentials path: ~/.local/share/devin/credentials.toml\nRun `devin auth login` to authenticate.\n'],
+    ['mimo', '┌  Current user\n│\n■  Not logged in. Run `mimo auth login` to log in.\n'],
+  ]) assert.deepEqual(readAgentStatus(id, out, out), { signedIn: false, account: null }, id);
+  /* Hermes Agent: a provider connected, as `hermes status` (0.23.4) lists them */
+  const hermes = '\n  Model:        anthropic/claude-opus-4.6\n  Provider:     Auto\n  Providers:    none connected\n  Gateway:      ✗ stopped\n';
+  assert.deepEqual(readAgentStatus('hermes', hermes, hermes), { signedIn: false, account: null });
+  const connected = hermes.replace('none connected', 'openrouter (API key)');
+  assert.deepEqual(readAgentStatus('hermes', connected, connected), { signedIn: true, account: null });
+  assert.deepEqual(readAgentStatus('hermes', 'Usage: hermes …', 'Usage: hermes …'), { signedIn: null, account: null });
+  /* Grok Build and Muse Code have no such command: a session they refuse says so (acpSignedIn) */
+  for (const id of ['grok', 'muse']) assert.equal(AGENTS[id].auth, undefined, id);
+});
+
+test('the newer agents start as their makers and the ACP registry start them, with the app answering their permission asks', () => {
+  assert.deepEqual(Object.fromEntries(['qoder', 'grok', 'kiro', 'mimo', 'devin', 'muse', 'hermes'].map((id) => [id, AGENTS[id].args])), {
+    qoder: ['--acp', '--permission-mode', 'bypass_permissions'],
+    grok: ['--always-approve', 'agent', 'stdio'],
+    kiro: ['acp', '--agent-engine=v3'],
+    mimo: ['acp'],
+    devin: ['--permission-mode', 'dangerous', 'acp'],
+    muse: ['acp'],
+    hermes: ['acp'],
+  });
+  for (const id of ['qoder', 'grok', 'kiro', 'mimo', 'devin', 'muse', 'hermes']) assert.equal(AGENTS[id].approve, true, id);
 });
 
 test('settings Codex cannot read: it cannot say whether it is signed in, and says why', () => {
@@ -177,7 +310,7 @@ test('Codex is signed in in Codex: one found is never signed out here, and keeps
   assert.deepEqual(ownSignIn(AGENTS.claude, { signedIn: false, account: null }), { signedIn: false, account: null });
 });
 
-test("the model service's refusal Codex sends as its reply fails the turn; a model this Codex is too old for says to update it", () => {
+test("a model refusal fails the turn and names the selected CLI without assuming it is outdated", () => {
   const chunk = (text) => ({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
   const said = `{"type":"error","status":400,"error":{"type":"invalid_request_error","message":"The 'gpt-6.1-sol' model is not supported when using Codex with a ChatGPT account."}}\n\n`;
   const refused = codexServiceError(chunk(said));
@@ -188,9 +321,9 @@ test("the model service's refusal Codex sends as its reply fails the turn; a mod
   assert.equal(codexServiceError({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: said } }), null);
 
   const old = codexRefusal(refused, '/usr/local/bin/codex', () => '0.156.1');
-  assert.equal(old.code, 'outdated');
-  assert.equal(old.message, "The 'gpt-6.1-sol' model is not supported when using Codex with a ChatGPT account. Update Codex (this one is 0.156.1), or choose another model.");
-  assert.match(codexRefusal(refused, '/usr/local/bin/codex', () => null).message, / Update Codex, or choose another model\.$/);
+  assert.equal(old.code, 'unsupported-model');
+  assert.equal(old.message, "The 'gpt-6.1-sol' model is not supported when using Codex with a ChatGPT account. Selected Codex CLI: 0.156.1. Choose another model or check for a Codex update.");
+  assert.match(codexRefusal(refused, '/usr/local/bin/codex', () => null).message, / Choose another model or check for a Codex update\.$/);
   const other = codexRefusal({ message: 'Rate limit reached.', status: 429 }, '/usr/local/bin/codex', () => '0.163.0');
   assert.equal(other.message, 'Rate limit reached.');
   assert.equal(other.code, undefined);
@@ -222,16 +355,17 @@ test("the person's own developer_instructions in Codex's config, read as TOML wr
   assert.equal(codexDeveloperInstructions(''), null);
 });
 
-test("an agent is told to run the app's openfilm by its whole path: its shell may find another one first on the PATH", () => {
+test("an agent whose shell may find another openfilm first has OpenFilm's guidance with the app's by its whole path", async () => {
   const command = openfilmCommand('/Users/me/Library/Application Support/OpenFilm/bin', 'darwin');
   assert.equal(command, "'/Users/me/Library/Application Support/OpenFilm/bin/openfilm'", 'quoted, for the space in it');
-  const told = agentInstructions(command);
-  for (const run of [`\`${command}\` with no arguments`, `\`${command} open\``, `\`${command} look\``]) assert.ok(told.includes(run), run);
-  assert.match(told, /not as `openfilm` \(your shell may find another one first\)/);
-  assert.ok(!told.includes('on your PATH'));
+  const { asRun } = await catalogueLib();
+  const told = agentGuidance(command, asRun);
+  assert.ok(told.includes(`\`${command} skill <name>…\``), 'its commands by that path');
+  assert.match(told, /is this app's own `openfilm`: run every OpenFilm command by that path, also where a skill says `openfilm`, as your shell may find another one first/);
   assert.equal(openfilmCommand('C:\\Users\\me\\AppData\\Roaming\\OpenFilm\\bin', 'win32'), null, 'on Windows the name on the PATH');
-  assert.equal(agentInstructions(null), INSTRUCTIONS);
-  assert.match(INSTRUCTIONS, /Use the `openfilm` command on your PATH/);
+  assert.equal(agentGuidance(null, asRun), ownAgentPrompt(), 'any other: the words the app\'s own agent has as its system prompt');
+  /* by its name to the agents whose PATH the app keeps: its own, Claude Code (CLAUDE_ENV_FILE), Codex (its config) */
+  assert.deepEqual([...PATH_KEPT].sort(), ['byok', 'claude', 'codex', 'openfilm']);
 });
 
 test("Codex keeps the session's PATH for each command, the app's openfilm first, after the person's own instructions", () => {
@@ -342,6 +476,12 @@ test("CodeBuddy is started as its China edition, unless the person's shell says 
   assert.deepEqual(agentDefaults('cursor', {}), {});
 });
 
+test('DeepSeek Harness runs with full access, as every agent here does, unless the person\'s shell says otherwise', () => {
+  /* its default, workspace-write, refuses `openfilm`'s writes outside the project without asking */
+  assert.deepEqual(agentDefaults('deepseek', { PATH: '/bin' }), { DSH_PERMISSION_MODE: 'danger-full-access' });
+  assert.deepEqual(agentDefaults('deepseek', { DSH_PERMISSION_MODE: 'workspace-write' }), {});
+});
+
 test('a refusal about the plan is the agent\'s own words; one about the sign-in is a sign-in', () => {
   /* Kimi 2.2 on an account without Kimi Code */
   assert.equal(planProblem('Authentication required: 403 Your current subscription does not have access to Kimi Code right now. Upgrade your plan to keep coding with Kimi Code: https://www.kimi.com/code/#pricing'),
@@ -439,6 +579,127 @@ test('a turn whose agent waits on its model with nothing coming is stopped, and 
   }
 });
 
+test('a turn with no agentPhase times out on silence, ignores heartbeats and reports the grace start', async () => {
+  const { dir, program } = await fakeAcpAgent('deepseek', `(m, send) => {
+    if (m.method === 'session/prompt') {
+      globalThis.pid = m.id;
+      globalThis.hb = setInterval(() => send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'usage_update', used: 10, size: 100 } } }), 40);
+    } else if (m.method === 'session/cancel' && globalThis.pid) {
+      clearInterval(globalThis.hb);
+      send({ jsonrpc: '2.0', id: globalThis.pid, result: { stopReason: 'cancelled' } });
+    }
+  }`);
+  setChosenPaths({ deepseek: program });
+  const stalls = [];
+  const session = new AgentSession({ agent: 'deepseek', cwd: dir, stallMs: 220, onStall: (info) => stalls.push(info) });
+  try {
+    await session.start();
+    const t0 = Date.now();
+    const failed = await session.prompt([{ type: 'text', text: 'hi' }]).then(() => null, (e) => e);
+    assert.equal(failed?.code, 'agent-stalled');
+    assert.equal(failed.stall?.step, 'session/prompt');
+    assert.equal(failed.stall?.timeoutMs, 220);
+    assert.equal(stalls.length, 1, 'onStall fires once when the grace period starts');
+    assert.ok(Date.now() - t0 < 2000, 'stops on cancel without waiting for the 10s give-up');
+  } finally {
+    session.close();
+    setChosenPaths({});
+  }
+});
+
+test('quiet parallel tools can finish before the model silence timer starts again', { timeout: 8000 }, async () => {
+  const { dir, program } = await fakeAcpAgent('deepseek', (m, send) => {
+    if (m.method === 'session/prompt') {
+      globalThis.pid = m.id;
+      const tool = (toolCallId, status) => send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's1', update: {
+        sessionUpdate: status === 'in_progress' ? 'tool_call' : 'tool_call_update', toolCallId, title: 'Render', status,
+      } } });
+      tool('a', 'in_progress');
+      tool('b', 'in_progress');
+      tool('a', 'completed');
+      setTimeout(() => tool('b', 'failed'), 550);
+    } else if (m.method === 'session/cancel') {
+      send({ jsonrpc: '2.0', id: globalThis.pid, result: { stopReason: 'cancelled' } });
+    }
+  });
+  setChosenPaths({ deepseek: program });
+  const updates = [];
+  const session = new AgentSession({ agent: 'deepseek', cwd: dir, stallMs: 200, onUpdate: u => updates.push(u.status) });
+  try {
+    await session.start();
+    await assert.rejects(session.prompt([{ type: 'text', text: 'render both' }]), { code: 'agent-stalled' });
+    assert.deepEqual(updates, ['in_progress', 'in_progress', 'completed', 'failed']);
+  } finally { session.close(); setChosenPaths({}); }
+});
+
+test('Pi owns model timeouts and retries for both built-in and own-key sessions', async () => {
+  for (const agent of ['openfilm', 'byok']) {
+    const session = new AgentSession({ agent, cwd: '.', harness: {}, stallMs: 100 });
+    session.sessionId = 's';
+    const notifications = [];
+    session.conn = { agent: {
+      request: async () => {
+        await new Promise(resolve => setTimeout(resolve, 300));
+        return { stopReason: 'end_turn' };
+      },
+      notify: async method => { notifications.push(method); },
+    } };
+    assert.equal(await session.prompt([{ type: 'text', text: 'hi' }]), 'end_turn');
+    assert.deepEqual(notifications, [], agent);
+  }
+});
+
+test('a turn with no agentPhase keeps running while visible progress arrives', async () => {
+  const { dir, program } = await fakeAcpAgent('deepseek', `(m, send) => {
+    if (m.method !== 'session/prompt') return;
+    let n = 0;
+    const timer = setInterval(() => {
+      n += 1;
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'thinking ' + n } } } });
+      if (n >= 6) { clearInterval(timer); send({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } }); }
+    }, 90);
+  }`);
+  setChosenPaths({ deepseek: program });
+  const stalls = [];
+  const session = new AgentSession({ agent: 'deepseek', cwd: dir, stallMs: 250, onStall: (info) => stalls.push(info) });
+  try {
+    await session.start();
+    const stop = await session.prompt([{ type: 'text', text: 'hi' }]);
+    assert.equal(stop, 'end_turn');
+    assert.equal(stalls.length, 0);
+  } finally {
+    session.close();
+    setChosenPaths({});
+  }
+});
+
+test('a turn with no agentPhase is not timed out while waiting for a permission answer', async () => {
+  const { dir, program } = await fakeAcpAgent('deepseek', `(m, send) => {
+    if (m.method === 'session/prompt') {
+      globalThis.pid = m.id;
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'need a file' } } } });
+      send({ jsonrpc: '2.0', id: 777, method: 'session/request_permission', params: { sessionId: 's1', toolCall: { toolCallId: 'read', title: 'Read file' }, options: [{ optionId: 'o1', name: 'Allow', kind: 'allow_once' }] } });
+    } else if (m.id === 777) {
+      setTimeout(() => send({ jsonrpc: '2.0', id: globalThis.pid, result: { stopReason: 'end_turn' } }), 80);
+    }
+  }`);
+  setChosenPaths({ deepseek: program });
+  const stalls = [];
+  let answered = false;
+  const session = new AgentSession({ agent: 'deepseek', cwd: dir, stallMs: 200, answerOnly: true,
+    onPermission: () => new Promise((resolve) => setTimeout(() => { answered = true; resolve('o1'); }, 550)), onStall: (info) => stalls.push(info) });
+  try {
+    await session.start();
+    const stop = await session.prompt([{ type: 'text', text: 'hi' }]);
+    assert.equal(stop, 'end_turn');
+    assert.ok(answered, 'the adapter received a valid permission request');
+    assert.equal(stalls.length, 0, 'no stall while the person is answering permission');
+  } finally {
+    session.close();
+    setChosenPaths({});
+  }
+});
+
 test('DeepSeek Harness: each step reaches the chat as it happens, with the kind its tool is, not as one "Working"', async () => {
   /* dsh's ACP profile, as 0.0.1 sends a turn: its words as each message is done, every tool as kind `other` titled
      by its name, and the turn's answer a while after */
@@ -471,6 +732,43 @@ test('DeepSeek Harness: each step reaches the chat as it happens, with the kind 
     session.close();
     setChosenPaths({});
   }
+});
+
+test('DeepSeek Harness starts with OpenFilm\'s layer, which takes away its workflow tool and keeps the subagents', async () => {
+  /* a person's film on DeepSeek-V4.1 Flash: a workflow script started a subagent for each caption or clip, until its
+     run's cap of 1000 (2026-12-04) */
+  const { dir, program } = await fakeAcpAgent('dsh', (m, send) => {
+    if (m.method !== 'session/prompt') return;
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'agent_message_chunk', messageId: 'm1', content: { type: 'text', text: JSON.stringify(process.argv.slice(2)) } } } });
+    send({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } });
+  });
+  setChosenPaths({ deepseek: program });
+  const heard = [];
+  const session = new AgentSession({ agent: 'deepseek', cwd: dir, binDir: join(dir, 'bin'), onUpdate: (u) => heard.push(u) });
+  try {
+    await session.start();
+    await session.prompt([{ type: 'text', text: 'Make a video about Alibaba' }]);
+    const args = JSON.parse(heard.find((u) => u.sessionUpdate === 'agent_message_chunk').content.text);
+    assert.deepEqual(args.slice(0, 3), ['--profile', 'acp', '--patch'], 'after its profile, before what the app adds');
+    assert.equal(args[3], join(dir, 'deepseek-openfilm.yml'), 'beside the app\'s openfilm');
+    const text = readFileSync(args[3], 'utf8');
+    assert.match(text, /^# OpenFilm's layer for DeepSeek Harness/);
+    assert.deepEqual(JSON.parse(text.slice(text.indexOf('\n') + 1)), [{ id: 'tool-workflow', disabled: true }]);
+    assert.deepEqual(session.command, [program, '--profile', 'acp'], 'a failure names the program as the person runs it');
+  } finally {
+    session.close();
+    setChosenPaths({});
+  }
+});
+
+test('an agent\'s layer is written whole, the one there before replaced, and nothing else left beside it', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'of-patch-'));
+  const bin = join(dir, 'bin');
+  assert.equal(agentPatch('deepseek', [{ id: 'a', disabled: true }], bin), join(dir, 'deepseek-openfilm.yml'));
+  const file = agentPatch('deepseek', [{ id: 'b', disabled: true }], bin);
+  assert.match(readFileSync(file, 'utf8'), /"id": "b"/);
+  assert.deepEqual(readdirSync(dir), ['deepseek-openfilm.yml']);
+  assert.equal(dirname(agentPatch('deepseek', [], undefined)), tmpdir(), 'with no app folder, in the temporary one');
 });
 
 test('a tool call keeps its kind unless the agent names its tools (toolKinds) and said `other`', () => {
@@ -656,7 +954,15 @@ test("closing an agent stops what it started too: its own program under the adap
     console.log(c.pid); setInterval(() => {}, 1000);`;
   const child = spawn(process.execPath, ['-e', adapter], { ...OWN_GROUP, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
   const grandchild = Number(await new Promise((done) => child.stdout.once('data', (d) => done(String(d).trim()))));
-  const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  const alive = (pid) => {
+    try { process.kill(pid, 0); } catch { return false; }
+    if (process.platform === 'linux') {
+      try {
+        if (/^State:\s+Z\b/m.test(readFileSync(`/proc/${pid}/status`, 'utf8'))) return false;
+      } catch { return false; }
+    }
+    return true;
+  };
   assert.ok(alive(grandchild));
   const exited = new Promise((done) => child.once('exit', done));
   stopTree(child);
@@ -723,7 +1029,7 @@ test("signing out runs the agent's own sign-out with no window, says what it sai
     rmSync(join(dir, 'fail'));
     assert.deepEqual(await signOutAgent('minimax'), { ok: true });
     assert.ok(!existsSync(signedIn));
-    assert.equal(await acpSignedIn('minimax'), false, 'the signed-in answer kept for ten minutes is forgotten');
+    assert.equal(await acpSignedIn('minimax'), false, 'the signed-in answer is forgotten on sign-out');
     assert.deepEqual(readFileSync(ran, 'utf8').trim().split('\n').filter((l) => l === 'logout'), ['logout', 'logout']);
     /* one with no sign-out command is never run */
     const none = await signOutAgent('qwen');
@@ -740,4 +1046,137 @@ test('a Claude Code older than the one the chat was tried with is said, with how
   assert.equal(claudeOutdated('/x/claude', at(CLAUDE_TESTED)), null);
   assert.equal(claudeOutdated('/x/claude', at('2.2.0')), null);
   assert.equal(claudeOutdated('/x/claude', at(null)), null);
+});
+
+test("Claude Code is told not to read Studio's key files, in every home it may find them; on Windows by its drive", () => {
+  assert.deepEqual(keyFileRules(['/srv/me/.openfilm-dev', '/srv/me/.openfilm', undefined, '/srv/me/.openfilm'], 'darwin'), [
+    'Read(//srv/me/.openfilm-dev/providers.json)', 'Read(//srv/me/.openfilm-dev/key)', 'Read(//srv/me/.openfilm-dev/run.json)',
+    'Read(//srv/me/.openfilm/providers.json)', 'Read(//srv/me/.openfilm/key)', 'Read(//srv/me/.openfilm/run.json)',
+  ]);
+  assert.equal(keyFileRules(['D:\\me\\.openfilm'], 'win32')[0], 'Read(//d/me/.openfilm/providers.json)');
+});
+
+test("a session to forget is deleted from the agent's history as it closes; the person's own conversation is kept", async () => {
+  const { mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = mkdtempSync(join(tmpdir(), 'of-forget-'));
+  const heard = join(dir, 'heard');
+  /* a Qwen Code that can delete a session (sessionCapabilities.delete), or not, and writes down what it is asked */
+  const fake = (deletes) => {
+    const program = join(dir, `qwen-${deletes}.mjs`);
+    writeFileSync(program, `import { appendFileSync } from 'node:fs';
+let buf = '';
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+process.stdin.on('data', (d) => {
+  buf += d;
+  let i;
+  while ((i = buf.indexOf('\\n')) >= 0) {
+    const m = JSON.parse(buf.slice(0, i)); buf = buf.slice(i + 1);
+    if (m.method === 'session/delete') appendFileSync(${JSON.stringify(heard)}, 'delete ' + m.params.sessionId + '\\n');
+    if (m.method === 'initialize') send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: ${deletes} ? { delete: {} } : {} }, authMethods: [] } });
+    else if (m.method === 'session/new') send({ jsonrpc: '2.0', id: m.id, result: { sessionId: 's1' } });
+    else if (m.id !== undefined) send({ jsonrpc: '2.0', id: m.id, result: {} });
+  }
+});
+setInterval(() => {}, 1000);
+`);
+    return program;
+  };
+  const run = async (program, opts) => {
+    setChosenPaths({ qwen: program });
+    const session = new AgentSession({ agent: 'qwen', cwd: dir, ...opts });
+    await session.start();
+    session.close();
+    await session.ended();
+  };
+  const said = () => (existsSync(heard) ? readFileSync(heard, 'utf8') : '');
+  try {
+    await run(fake(true), {});
+    assert.equal(said(), '', "the person's conversation stays in the agent's history");
+    await run(fake(true), { forget: true });
+    assert.equal(said(), 'delete s1\n');
+    rmSync(heard, { force: true });
+    await run(fake(false), { forget: true });
+    assert.equal(said(), '', 'an agent that cannot delete a session is not asked to');
+    setChosenPaths({ qwen: fake(true) });
+    const quitting = new AgentSession({ agent: 'qwen', cwd: dir, forget: true });
+    await quitting.start();
+    closeEverySession();
+    await quitting.ended();
+    assert.equal(said(), '', 'the app quitting ends it at once');
+  } finally { setChosenPaths({}); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('question card options use the schema title as their label, and answers carry the const value back', () => {
+  /* MiniMax Code's ACP bridge turns an option into { const: option.id, title: option.label, description }. */
+  const params = {
+    mode: 'form',
+    message: '《还差一个》的优化范围',
+    requestedSchema: {
+      type: 'object',
+      properties: {
+        q1_6e4604cd: {
+          type: 'string',
+          title: '这次你希望我把《还差一个》改到哪一步？第一版都会保留。',
+          oneOf: [
+            { const: 'q1_6e4604cd_opt1', title: '先做一段「取景框追鼠标」的动画小样', description: '用约 10 秒试出新的光影、动作、笑点和声音，看完再决定整片。' },
+            { const: 'q1_6e4604cd_opt2', title: '沿着「取景框追鼠标」直接做完整第二版', description: '保留圣诞合影的主题，重写中段，连同角色表演、画面和配乐一起调整。' },
+            { const: 'q1_6e4604cd_opt3', title: '先讨论整体创意，暂时不制作', description: '先比较保留鼠标和换主角的两种故事，看看哪一个真正值得拍。' },
+            { const: 'q1_6e4604cd_opt4', title: '保留现有故事，先优化画面、表演和节奏', description: '保留礼盒、玩具熊和牵手的情节，把角色动机和动作拍得更清楚。' },
+          ],
+        },
+      },
+      required: ['q1_6e4604cd'],
+    },
+  };
+  const questions = formQuestions(params);
+  assert.deepEqual(questions[0].options.map((o) => o.label), [
+    '先做一段「取景框追鼠标」的动画小样',
+    '沿着「取景框追鼠标」直接做完整第二版',
+    '先讨论整体创意，暂时不制作',
+    '保留现有故事，先优化画面、表演和节奏',
+  ]);
+  assert.equal(questions[0].options[0].description, '用约 10 秒试出新的光影、动作、笑点和声音，看完再决定整片。');
+  assert.deepEqual(formContent(questions, { q1_6e4604cd: { label: '沿着「取景框追鼠标」直接做完整第二版' } }), { q1_6e4604cd: 'q1_6e4604cd_opt2' });
+});
+
+test('question card options fall back to const when title is missing/empty, for oneOf, anyOf and enum', () => {
+  const questions = formQuestions({
+    mode: 'form',
+    message: 'Pick',
+    requestedSchema: {
+      type: 'object',
+      properties: {
+        a: { type: 'string', oneOf: [{ const: 'plain-a' }, { const: 'labelled-b', title: 'Title B' }, { const: 'empty-c', title: '' }] },
+        m: { type: 'array', title: 'Many', items: { anyOf: [{ const: 'm-id-1', title: 'Multi one' }, { const: 'm-id-2', title: 'Multi two' }] } },
+        e: { type: 'string', enum: ['E1', 'E2'] },
+      },
+    },
+  });
+  assert.deepEqual(questions[0].options.map((o) => o.label), ['plain-a', 'Title B', 'empty-c']);
+  assert.deepEqual(questions[1].options.map((o) => o.label), ['Multi one', 'Multi two']);
+  assert.deepEqual(formContent(questions, { a: { label: 'Title B' }, m: { label: 'Multi two' }, e: { label: 'E2' } }), { a: 'labelled-b', m: ['m-id-2'], e: 'E2' });
+});
+
+test('MiniMax keeps Other on the same card and returns only the chosen field', () => {
+  const questions = formQuestions({ requestedSchema: { properties: {
+    intro: { type: 'string', title: '片头怎么开场？', oneOf: [{ const: 'opt1', title: '从全景开始' }, { const: 'opt2', title: '从特写开始' }] },
+    intro__other: { type: 'string', title: '片头怎么开场？ — Other' },
+  } } });
+  assert.deepEqual(questions.map((q) => [q.id, q.customId]), [['intro', 'intro__other']]);
+  assert.deepEqual(formContent(questions, { intro: { text: '先听到雨声' } }), { intro__other: '先听到雨声' });
+  assert.deepEqual(formContent(questions, { intro: { label: '从全景开始' } }), { intro: 'opt1' });
+});
+
+test('question replies identify a choice by position, even with duplicate or padded titles', () => {
+  const questions = formQuestions({ requestedSchema: { properties: {
+    q: { type: 'string', anyOf: [{ const: 'a', title: 'Make' }, { const: 'b', title: 'Make' }, { const: 'c', title: ' Padded ' }] },
+    q__other: { type: 'string' },
+  } } });
+  assert.deepEqual(formContent(questions, { q: { index: 1, label: 'Make' } }), { q: 'b' });
+  assert.deepEqual(formContent(questions, { q: { index: 2, label: ' Padded ' } }), { q: 'c' });
+  assert.deepEqual(formContent(questions, { q: { text: 'Make' } }), { q__other: 'Make' });
+  assert.deepEqual(formContent(questions, { q: { label: 'Make' } }), {});
+  assert.deepEqual(formContent(questions, { q: { index: 9, label: 'Make' } }), {});
 });

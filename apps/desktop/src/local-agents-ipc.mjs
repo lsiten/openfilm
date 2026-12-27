@@ -15,8 +15,9 @@
  *                                    sent after the text to an agent that takes pictures (the text names their files
  *                                    either way); `model` beside the stopReason: the model that answered, for an
  *                                    agent whose session names none (Copilot's, from its record)
- *   desktop:local-agents:steer       { key, text, images? } → { ok, outcome }   a message sent while a turn runs,
- *                                    into that turn (ok: it joined it); the page sends it as a turn of its own if not
+ *   desktop:local-agents:steer       { key, text, images?, turnId? } → { ok, outcome }   a message sent while a turn
+ *                                    runs, into that turn (ok: it joined it); the page sends it as a turn of its own if
+ *                                    not. `turnId`: the message's own turn, whose the files its tools change are then
  *   desktop:local-agents:adopt       { key, turnId | null, meta? }   what the agent does with nobody having written (a
  *                                    background task of its own came back) is the page's turn `turnId`: written in its
  *                                    log from the first of it (kept since the last turn), until null
@@ -36,25 +37,34 @@
  * reload in the middle of a turn loses nothing: the running turn (the page's meta and every event since) is kept
  * here until the reloaded page takes it, and the reloaded page takes the session up again by its id. One left idle
  * for IDLE_MS closes (its process goes); the conversation is resumed from the agent's own record on its next turn.
+ * So does one whose turn the person's own agent refused before saying or doing anything, once that turn is over: its
+ * next message starts the agent afresh, signed in as it is then.
  *
- * Every turn is also written down as it happens, in the project's `.film/logs/<turn>.jsonl` (chat-store.mjs):
+ * Every turn is also written down as it happens, in the project's `.openfilm/logs/<turn>.jsonl` (chat-store.mjs):
  * the prompt and the session it ran in (what the agent was started and opened with, `opened`), each message exactly
  * as the agent got it (`sent`: the app's words before the first one's too; pictures kept apart, by file), every event
  * above, each answer the page gave, how it ended. Once a turn ends, the requests the agent made to its model are read
  * from its own record (agent-records.mjs), or from the log it was started with in Developer mode (agent-logs.mjs),
- * into `.film/logs/<turn>.model.jsonl`, as the app's own agent writes its own.
+ * into `.openfilm/logs/<turn>.model.jsonl`, as the app's own agent writes its own.
  */
 import { randomUUID } from 'node:crypto';
-import { join } from 'node:path';
+import { relative, resolve } from 'node:path';
+import { Worker } from 'node:worker_threads';
 import { recordProblem, problemsFile } from 'openfilm/problems';
 import { LOG_SETTLE_MS } from './agent-logs.mjs';
-import { RECORDED_AGENTS, agentRecordCalls, compactCalls, recordedModel } from './agent-records.mjs';
+import { RECORDED_AGENTS, recordedModel } from './agent-records.mjs';
 import { skillStore } from './agent-skills.mjs';
 import { AGENTS, AgentSession, HARNESS_AGENTS, isAgentId, isChatAgent, listAgents, openAgentSignIn, optionsForModel, probeFolder } from './agents.mjs';
-import { loggedBlocks, logsDir, openLog, writeModelLog } from './chat-store.mjs';
+import { logFile, loggedBlocks, openLog } from './chat-store.mjs';
 import { loginShellVariables } from './environment.mjs';
+import { quickAsk } from './agent-quick-ask.mjs';
+import { lightestEffort } from './effort-levels.mjs';
+import { turnOutcome } from './turn-notices.mjs';
+import { readOnlyCommand } from './read-only-command.mjs';
 
 const TURN_LOG_MAX = 5000;
+/** how long a question or permission waits for an answer before the system tells the person (noticeAsking) */
+const ASK_NOTICE_MS = 1500;
 /** what the agent sends between turns, kept for a turn of its own the page may open for it */
 const BETWEEN_TURNS_MAX = 500;
 /** a session nobody has spoken in for this long closes; how often that is looked at */
@@ -62,6 +72,8 @@ const IDLE_MS = 20 * 60_000;
 const IDLE_CHECK_MS = 60_000;
 /** how long after its turn a session whose skills changed closes: the page has settled the turn by then */
 const STALE_CLOSE_MS = 3000;
+/** Give an adapter time to acknowledge cancellation before closing its session. */
+const STOP_GRACE_MS = 1200;
 /** the pictures one message may carry (the page's PROMPT_PICTURES_MAX), and how big each (base64, at most 2000 px a side) */
 const PROMPT_IMAGES_MAX = 20;
 const PROMPT_IMAGE_MAX_CHARS = 8 * 1024 * 1024;
@@ -69,18 +81,26 @@ const IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 
 /** how long after a turn the agent's own record is read: its last lines may still be on their way to the file */
 const RECORD_SETTLE_MS = 800;
+/** where a record is read (agent-record-worker.mjs), and the most memory that may take */
+const RECORD_WORKER = new URL('./agent-record-worker.mjs', import.meta.url);
+const RECORD_WORKER_MB = 2048;
 
 /**
  * The agent's requests to its model from `from` to `to` (ms), read from its own record (or `agentLog`, the log it was
- * started with) into the turn's model log. Never throws: a record that cannot be read leaves the turn without one.
+ * started with) into the turn's model log, in a worker thread, so a long record never holds up the window. Never
+ * throws: a record that cannot be read leaves the turn without one, and the reason is logged.
  */
-export async function keepAgentRecord({ agent, sessionId, cwd, turnId, from, to, agentLog = null, log = () => {}, settleMs = LOG_SETTLE_MS[agent] ?? RECORD_SETTLE_MS }) {
+export async function keepAgentRecord({ agent, sessionId, cwd, turnId, from, to, agentLog = null, log = () => {}, settleMs = LOG_SETTLE_MS[agent] ?? RECORD_SETTLE_MS, env = null }) {
   if (!RECORDED_AGENTS.includes(agent) || !sessionId || !turnId) return;
   try {
     await new Promise((done) => setTimeout(done, settleMs));
-    const env = await loginShellVariables({ staleOk: true });
-    const found = agentRecordCalls({ agent, sessionId, cwd, from, to, env, log: agentLog });
-    if (found?.calls.length) writeModelLog(cwd, turnId, compactCalls(found.calls));
+    const workerData = { agent, sessionId, cwd, turnId, from, to, env: env ?? await loginShellVariables({ staleOk: true }), agentLog };
+    await new Promise((done, fail) => {
+      const worker = new Worker(RECORD_WORKER, { workerData, resourceLimits: { maxOldGenerationSizeMb: RECORD_WORKER_MB } });
+      worker.once('message', (m) => (m?.error ? fail(new Error(m.error)) : done(undefined)));
+      worker.once('error', fail);
+      worker.once('exit', (code) => (code ? fail(new Error(`the record's reader stopped (${code})`)) : done(undefined)));
+    });
   } catch (e) {
     log(`agent record ${turnId}: ${e instanceof Error ? e.message : String(e)}\n`);
   }
@@ -126,13 +146,56 @@ export function sentError(e) {
  * is.
  * @param {{ agent: string, cwd: string, session?: any }} entry @param {string} step @param {any} e @param {string | null} [turnId]
  */
+/**
+ * The files an agent's tool call says it changes, as Studio's turn journal is told them (turn-journal.mjs `touch`): an
+ * edit's, a removal's or a move's (ACP's locations, the paths of its diffs, its input's path), and '*' for a command,
+ * which may change any, but for one known to change none (read-only-command.mjs: `ls`, `cat`, `rg`, …). Each is said
+ * as the call first names it and again as it ends (the journal takes a write to be the turn's whose call was running
+ * then); the updates between, which stream its progress, say nothing. `calls`: what is known of each call by its id
+ * (its kind and whether its command only reads, as its first update said them: later ones may not).
+ * @param {any} update @param {Map<string, { kind?: string, readOnly?: boolean, said: Set<string> }>} calls @returns {string[]}
+ */
+export function toolTouches(update, calls) {
+  if (update?.sessionUpdate !== 'tool_call' && update?.sessionUpdate !== 'tool_call_update') return [];
+  const id = update.toolCallId == null ? '' : String(update.toolCallId);
+  let call = calls.get(id);
+  if (!call) {
+    call = { said: new Set() };
+    calls.set(id, call);
+    if (calls.size > 500) calls.delete(calls.keys().next().value);
+  }
+  if (typeof update.kind === 'string') call.kind = update.kind;
+  const command = update.rawInput && typeof update.rawInput === 'object' ? update.rawInput.command : undefined;
+  if (call.kind === 'execute' && call.readOnly === undefined && command != null) call.readOnly = readOnlyCommand(command);
+  /** @type {string[]} */
+  const named = [];
+  const add = (/** @type {unknown} */ value) => { if (typeof value === 'string' && value && !named.includes(value)) named.push(value); };
+  if (call.kind === 'execute') { if (!call.readOnly) add('*'); }
+  else {
+    for (const c of Array.isArray(update.content) ? update.content : []) if (c?.type === 'diff') add(c.path);
+    if (call.kind === 'edit' || call.kind === 'delete' || call.kind === 'move') {
+      if (Array.isArray(update.locations)) for (const loc of update.locations) add(loc?.path);
+      const input = update.rawInput && typeof update.rawInput === 'object' ? update.rawInput : {};
+      add(input.path); add(input.file_path); add(input.filePath);
+    }
+  }
+  const ends = update.status === 'completed' || update.status === 'failed';
+  const out = ends ? [...new Set([...call.said, ...named])] : named.filter((p) => !call.said.has(p));
+  for (const p of named) call.said.add(p);
+  return out;
+}
+
 export function agentProblem(entry, step, e, turnId = null) {
+  const log = logFile(entry.cwd, turnId);
   const failure = entry.session?.failure?.() ?? {};
   const stderr = String(failure.stderr ?? entry.session?.stderr ?? '').trim().split(/\r?\n/).slice(-5).join('\n');
+  const connection = HARNESS_AGENTS.includes(entry.agent) ? sentError(e)?.data?.modelConnection : null;
+  const what = e instanceof Error ? e.message : String(e);
   return {
     area: 'agent', agent: AGENTS[entry.agent]?.label ?? (entry.agent === 'byok' ? 'Own key' : entry.agent), agentId: entry.agent,
-    what: e instanceof Error ? e.message : String(e), step: failure.step ?? e?.step ?? step, ...(e?.code != null ? { code: String(e.code) } : {}),
-    project: entry.cwd, ...(turnId ? { log: join(logsDir(entry.cwd), `${turnId.replace(/:/g, '-')}.jsonl`) } : {}),
+    what: connection ? `${what} ${JSON.stringify(connection)}` : what,
+    step: failure.step ?? e?.step ?? step, ...(connection?.code || e?.code != null ? { code: connection?.code ?? String(e.code) } : {}),
+    project: entry.cwd, ...(log ? { log } : {}),
     ...(failure.program ? { program: failure.program } : {}), ...(stderr ? { stderr } : {}), ...(failure.ownLogs ? { ownLogs: failure.ownLogs } : {}),
   };
 }
@@ -142,22 +205,32 @@ export function agentProblem(entry, step, e, turnId = null) {
  * `harness(id)` gives the app's own agent ('byok') what it runs with (agent-roster.mjs), resolved as
  * each session starts.
  * `onWorking` hears the folders agents are working in (a turn running there) each time they change; `onAsking` the
- * folders where an agent waits for the person's answer.
+ * folders where an agent waits for the person's answer. `onTurn` hears each turn done or stopped by an error (not one
+ * the person stopped) and each time an agent asks the person something, for the system's notifications (turn-notices.mjs).
  * `logDir()`, as each session starts: the folder for the logs an agent is started with (Developer mode on), or null.
  * `skills`: where the app keeps its record of skills (`dataDir`) and the person's own skills (`mine`): each session has its maker's skills and MCP servers, OpenFilm's skills, and of the person's own those let
- * in (agent-skills.mjs).
- * @param {{ trusted: (event: any) => boolean, binDir?: string | null, fallbackDir?: string | null, env?: Record<string, string>,
- *           harness?: (id: string) => Promise<any>, onWorking?: (folders: string[]) => void, onAsking?: (folders: string[]) => void, onConnectionResult?: (id: string, error: unknown | null) => void, logDir?: () => string | null,
- *           skills?: { dataDir: string, mine: string } | null }} opts
+ * in (agent-skills.mjs); with the browser's door of its project (`browserDoorFor`), where its `openfilm browser …`
+ * commands go.
+ * @param {{ trusted: (event: any) => boolean, openSignIn?: typeof openAgentSignIn, binDir?: string | null, fallbackDir?: string | null, env?: Record<string, string>,
+ *           harness?: (id: string) => Promise<any>, onWorking?: (folders: string[]) => void, onAsking?: (folders: string[]) => void, onTurn?: (turn: { kind: 'done' | 'failed' | 'asking', agent: string, cwd: string, meta: any, error?: string }) => void, onConnectionResult?: (id: string, error: unknown | null) => void, logDir?: () => string | null,
+ *           skills?: { dataDir: string, mine: string, browserDoorFor?: (sender: import('electron').WebContents, agent: string, conversation?: string) => Promise<{ name: string, type: string, url: string } | null> } | null, isAgentUpdating?: (id: string) => boolean,
+ *           onTouch?: (touch: { cwd: string, turnId: string, paths: string[], call: string, ends: boolean, at: number }) => void }} opts
+ *   `onTouch`: the files a turn's agent says a tool call of its changes (toolTouches), for Studio's journal of who wrote
+ *   what: the call's id, whether it ended, and when the agent said it.
  */
-export function registerLocalAgentIpc(ipcMain, { trusted, binDir = null, fallbackDir = null, env = {}, harness = async () => null, log = () => {}, onWorking = () => {}, onAsking = () => {}, onConnectionResult = (_agent, _error) => {}, logDir = () => null, skills = null }) {
+export function registerLocalAgentIpc(ipcMain, { trusted, openSignIn = openAgentSignIn, binDir = null, fallbackDir = null, env = {}, harness = async () => null, log = () => {}, onWorking = () => {}, onAsking = () => {}, onTurn = (_turn) => {}, onConnectionResult = (_agent, _error) => {}, logDir = () => null, skills = null, isAgentUpdating = () => false, onTouch = (_touch) => {} }) {
   const harnessFor = async (agent) => (HARNESS_AGENTS.includes(agent) ? harness(agent) : undefined);
   const skillRecord = skills ? skillStore(skills.dataDir) : null;
   /* what went wrong, kept in Studio's home with Studio's own problems (openfilm's problems.mjs), for its report */
   const problems = env.OPENFILM_HOME ? problemsFile(env.OPENFILM_HOME) : undefined;
   const noteProblem = (entry, step, e, turnId = null) => recordProblem(agentProblem(entry, step, e, turnId), { file: problems });
   /** a session's skills and MCP servers: OpenFilm's, and of the person's own those let in (agent-skills.mjs) */
-  const skillsFor = (agent) => (skills && skillRecord ? { ...skills, allowed: skillRecord.allowed(agent), mcpAllowed: skillRecord.mcpAllowed(agent) } : null);
+  /* and the browser's door of the project of the page that starts it (browser-door.mjs), where there is one */
+  /* the browser's door is the conversation's own: each conversation drives its own tab (browser-door.mjs) */
+  const skillsFor = (agent, sender = null, conversation = undefined) => (skills && skillRecord ? {
+    ...skills, allowed: skillRecord.allowed(agent), mcpAllowed: skillRecord.mcpAllowed(agent),
+    ...(skills.browserDoorFor && sender ? { browserFor: () => skills.browserDoorFor(sender, agent, conversation) } : {}),
+  } : null);
   /** @type {Map<string, { session: AgentSession, sender: import('electron').WebContents, pending: Map<string, (answer: any) => void>, agent: string, cwd: string, turn: any }>} */
   const sessions = new Map();
   let activePrompts = 0;
@@ -173,6 +246,7 @@ export function registerLocalAgentIpc(ipcMain, { trusted, binDir = null, fallbac
   });
 
   const send = (entry, key, payload) => {
+    if (entry.turn?.stopRequested && !entry.turn.done && payload.kind !== 'exit') return;
     /* anything it says counts as use: a session working on its own is not idle */
     entry.lastUsed = Date.now();
     if (entry.turn && !entry.turn.done) { const { kind, ...fields } = payload; entry.turn.file.write(kind, fields); }
@@ -191,9 +265,16 @@ export function registerLocalAgentIpc(ipcMain, { trusted, binDir = null, fallbac
     }
     if (!entry.sender.isDestroyed()) entry.sender.send('desktop:local-agents:event', { key, ...payload });
   };
+  /* an agent's question or permission, told by the system once it is still waiting a moment later: the page answers at
+     once one it has no turn for (one asked between turns), and that one is not the person's to answer */
+  const noticeAsking = (entry, requestId) => setTimeout(() => {
+    if (entry.pending.has(requestId) && !entry.closing) onTurn({ kind: 'asking', agent: entry.agent, cwd: entry.cwd, meta: entry.turn?.meta ?? null });
+  }, ASK_NOTICE_MS).unref?.();
   const close = (key) => {
     const entry = sessions.get(key);
     if (!entry) return;
+    /* closed here (quitting, the agent disconnected): its turn's end is not one to tell the person of */
+    entry.closing = true;
     for (const answer of entry.pending.values()) answer(null);
     entry.session.close();
     sessions.delete(key);
@@ -205,7 +286,7 @@ export function registerLocalAgentIpc(ipcMain, { trusted, binDir = null, fallbac
   handle('desktop:local-agents:sign-in', (_event, opts) => {
     const agent = opts?.agent;
     if (!isAgentId(agent)) return { ok: false, error: `Unknown agent: ${String(agent)}` };
-    return openAgentSignIn(agent);
+    return openSignIn(agent);
   });
 
   /* disconnected in the app: its sessions here close; its own sign-in is not the app's to end */
@@ -222,7 +303,7 @@ export function registerLocalAgentIpc(ipcMain, { trusted, binDir = null, fallbac
     let session;
     try {
       let options = null;
-      session = new AgentSession({ agent, cwd: probeFolder(), binDir, fallbackDir, env, harness: await harnessFor(agent),
+      session = new AgentSession({ agent, cwd: probeFolder(), binDir, fallbackDir, env, harness: await harnessFor(agent), forget: true,
         onUpdate: (update) => { if (update?.sessionUpdate === 'config_option_update') options = update.configOptions ?? null; } });
       let info = await session.start();
       if (options) info = { ...info, configOptions: options };
@@ -248,10 +329,11 @@ export function registerLocalAgentIpc(ipcMain, { trusted, binDir = null, fallbac
     /* the turn it starts for: a start that fails is written in that turn's log, as a prompt that fails is */
     const meta = opts?.meta && typeof opts.meta === 'object' ? opts.meta : null;
     if (!isChatAgent(agent)) return { ok: false, error: `Unknown agent: ${String(agent)}` };
+    if (isAgentUpdating(agent)) return { ok: false, code: 'agent-updating', error: 'This agent is updating. Wait for it to finish, then try again.' };
     if (typeof cwd !== 'string' || !cwd) return { ok: false, error: 'Missing project folder.' };
     lastAgent = agent;
     /* the conversation still open here (the page was reloaded): taken up as it is, no second process */
-    const open = resume ? [...sessions].find(([, e]) => e.agent === agent && e.cwd === cwd && e.info?.sessionId === resume && e.sender === event.sender) : null;
+    const open = resume ? [...sessions].find(([, e]) => !e.stale && e.agent === agent && e.cwd === cwd && e.info?.sessionId === resume && e.sender === event.sender) : null;
     if (open) {
       open[1].lastUsed = Date.now();
       return { ok: true, key: open[0], info: { ...open[1].info, resumed: true, authMethods: [], mcp: false } };
@@ -259,6 +341,8 @@ export function registerLocalAgentIpc(ipcMain, { trusted, binDir = null, fallbac
     const key = randomUUID();
     const pending = new Map();
     const entry = { sender: event.sender, pending, session: null, agent, cwd, turn: null, lastUsed: Date.now() };
+    /** @type {Map<string, { kind?: string, said: Set<string> }>} each tool call's, by its id (toolTouches) */
+    const toolCalls = new Map();
     try {
       entry.session = new AgentSession({
         agent,
@@ -268,22 +352,43 @@ export function registerLocalAgentIpc(ipcMain, { trusted, binDir = null, fallbac
         fallbackDir,
         /* its name to Studio, by the chat's conversation: the `openfilm` commands it runs say so, and Studio tells it
            once what the person changed while it worked (openfilm's studio/client.mjs agentName) */
-        env: { ...env, OPENFILM_AGENT: `app:${typeof meta?.sessionId === 'string' && meta.sessionId ? meta.sessionId : key}` },
+        env: {
+          ...env,
+          OPENFILM_AGENT: `app:${typeof meta?.sessionId === 'string' && meta.sessionId ? meta.sessionId : key}`,
+          /* A diagnostic film beside the project is a new project to the library scanner. Give each
+             session its own path in the preview cache, protected from cleanup while the agent works. */
+          OPENFILM_SCRATCH: resolve(cwd, '.openfilm', 'cache', 'look', 'checks', key),
+        },
         logDir: logDir(),
-        skills: skillsFor(agent),
+        skills: skillsFor(agent, event.sender, typeof meta?.sessionId === 'string' && meta.sessionId ? meta.sessionId : key),
         harness: await harnessFor(agent),
-        onUpdate: (update) => send(entry, key, { kind: 'update', update }),
+        onUpdate: (update) => {
+          if (entry.info && update.sessionUpdate === 'config_option_update' && Array.isArray(update.configOptions)) {
+            entry.info.configOptions = update.configOptions;
+          }
+          /* the files its tools change, said to Studio for the turn running (who wrote what: turn-journal.mjs) */
+          const turnId = entry.turn && !entry.turn.done ? entry.turn.touches ?? entry.turn.meta?.turnId : null;
+          const paths = typeof turnId === 'string' ? toolTouches(update, toolCalls) : [];
+          if (paths.length) {
+            onTouch({ cwd, turnId, paths, call: String(update.toolCallId ?? ''), ends: update.status === 'completed' || update.status === 'failed', at: Date.now() });
+          }
+          send(entry, key, { kind: 'update', update });
+        },
         onPermission: (params) => new Promise((resolve) => {
+          if (entry.turn?.stopRequested && !entry.turn.done) { resolve(null); return; }
           const requestId = randomUUID();
           pending.set(requestId, (optionId) => { pending.delete(requestId); tellAsking(); resolve(optionId); });
           send(entry, key, { kind: 'permission', requestId, params });
           tellAsking();
+          noticeAsking(entry, requestId);
         }),
         onQuestion: (ask) => new Promise((resolve) => {
+          if (entry.turn?.stopRequested && !entry.turn.done) { resolve(null); return; }
           const requestId = randomUUID();
           pending.set(requestId, (answers) => { pending.delete(requestId); tellAsking(); resolve(answers); });
           send(entry, key, { kind: 'question', requestId, ...ask });
           tellAsking();
+          noticeAsking(entry, requestId);
         }),
         onExit: (info) => {
           /* ended by itself (not closed here), and not well: a problem */
@@ -296,6 +401,7 @@ export function registerLocalAgentIpc(ipcMain, { trusted, binDir = null, fallbac
           const file = entry.turn && !entry.turn.done ? entry.turn.file : entry.adopted;
           file?.write('sent', { ...sent, prompt: loggedBlocks(cwd, sent.prompt) });
         },
+        onStall: (info) => send(entry, key, { kind: 'stalled', ...info }),
       });
       sessions.set(key, entry);
       event.sender.once('destroyed', () => close(key));
@@ -322,16 +428,22 @@ export function registerLocalAgentIpc(ipcMain, { trusted, binDir = null, fallbac
     const key = opts?.key;
     const entry = sessions.get(key);
     if (!entry) return { ok: false, error: 'This session has ended.' };
+    if (isAgentUpdating(entry.agent)) return { ok: false, code: 'agent-updating', error: 'This agent is updating. Wait for it to finish, then try again.' };
     const meta = opts?.meta && typeof opts.meta === 'object' ? opts.meta : null;
+    const recovering = meta?.recovery === true;
+    const recover = recovering && !meta?.handoff;
+    if (recovering && entry.running > 0) {
+      return { ok: false, error: 'This agent cannot resume the task in its current state.' };
+    }
     const file = meta ? openLog(entry.cwd, meta.turnId, (e) => log(`turn log ${meta.turnId}: ${e.message}\n`)) : null;
-    const turn = meta ? { meta, log: [], done: null, file } : null;
+    const turn = meta ? { meta, log: [], done: null, file, stopRequested: false, stopTimer: null } : null;
     const text = String(opts?.text ?? '');
     /* an agent that takes no pictures is given none: the text names each one's file, which it can open itself */
     const images = entry.info?.promptCapabilities?.image ? imageBlocks(opts?.images) : [];
     entry.between = [];
     if (turn) {
       entry.turn = turn;
-      file.write('prompt', { agent: entry.agent, cwd: entry.cwd, session: entry.info ?? null, opened: entry.session.opened ?? null, meta, text, images: images.length });
+      file.write(recovering ? 'resume' : 'prompt', { agent: entry.agent, cwd: entry.cwd, session: entry.info ?? null, opened: entry.session.opened ?? null, meta, text, images: images.length });
     }
     const from = Date.now();
     activePrompts++;
@@ -342,18 +454,34 @@ export function registerLocalAgentIpc(ipcMain, { trusted, binDir = null, fallbac
     /* the error as the agent sent it (ACP's code, message and data), for the turn log */
     let raw = null;
     try {
-      result = { ok: true, stopReason: await entry.session.prompt([{ type: 'text', text }, ...images], { turnId: meta?.turnId }) };
+      const blocks = recover && HARNESS_AGENTS.includes(entry.agent) ? [] : [{ type: 'text', text }, ...images];
+      const stopReason = await entry.session.prompt(blocks, { turnId: meta?.turnId, recover });
+      result = { ok: true, stopReason: turn?.stopRequested ? 'cancelled' : stopReason };
     } catch (e) {
-      connectionError = e;
-      /* `balance`: the service the app's own agent runs on has no balance left (agents.mjs), and where to top it up */
-      result = { ok: false, error: e instanceof Error ? e.message : String(e), ...(e?.balance ? { balance: e.balance } : {}) };
-      raw = sentError(e);
-      if (!e?.balance) noteProblem(entry, 'prompt', e, meta?.turnId ?? null);
+      if (turn?.stopRequested) {
+        result = { ok: true, stopReason: 'cancelled' };
+      } else {
+        connectionError = e;
+        /* `balance`: the service the app's own agent runs on has no balance left (agents.mjs), and where to top it up */
+        raw = sentError(e);
+        const modelConnection = HARNESS_AGENTS.includes(entry.agent) ? raw?.data?.modelConnection : null;
+        result = { ok: false, error: e instanceof Error ? e.message : String(e), ...(e?.balance ? { balance: e.balance } : {}),
+          ...(modelConnection ? { modelConnection } : {}) };
+        if (!e?.balance) noteProblem(entry, 'prompt', e, meta?.turnId ?? null);
+        if (e?.code === 'agent-stalled') {
+          const path = logFile(entry.cwd, meta?.turnId);
+          const stall = { ...e.stall, phase: 'stopped', ...(path ? { log: relative(entry.cwd, path) } : {}) };
+          result = { ...result, code: 'agent-stalled', stall, sessionClosed: true };
+          close(key); /* a timed-out adapter may still hold the turn: next send opens a clean session */
+        }
+      }
     } finally {
+      clearTimeout(turn?.stopTimer);
       activePrompts--;
       entry.running -= 1;
       onWorking(working());
     }
+    if (turn?.stopRequested && sessions.get(key) !== entry) result = { ...result, sessionClosed: true };
     if (!result.ok || (result.stopReason?.stopReason !== 'cancelled' && result.stopReason !== 'cancelled')) onConnectionResult(entry.agent, connectionError);
     /* GitHub Copilot, its session naming no model (on some accounts): the one that answered, as its own record says,
        for the turn's footer */
@@ -362,6 +490,13 @@ export function registerLocalAgentIpc(ipcMain, { trusted, binDir = null, fallbac
       if (model) result = { ...result, model };
     }
     entry.lastUsed = Date.now();
+    /* A turn one of the person's own agents refused before it said or did anything (`spoke`: its sign-in, its plan or
+       quota, its service): its process goes once the turn is over, and the next message starts the agent afresh, the
+       conversation taken up again from its own record. A process reads its sign-in as it starts and keeps it, so what
+       the person put right outside the app meanwhile was never seen: Google Antigravity's account, switched in its
+       desktop app, which has the same sign-in as its agy.
+       One that failed partway keeps its process, and whatever the agent still has running there */
+    const refused = !result.ok && isAgentId(entry.agent) && entry.session?.spoke === false;
     if (turn) {
       /* a turn that failed: the error as the agent sent it, the step it stopped at, its program and what its process
          last wrote to stderr say why */
@@ -374,6 +509,17 @@ export function registerLocalAgentIpc(ipcMain, { trusted, binDir = null, fallbac
       void keepAgentRecord({ agent: entry.agent, sessionId: entry.info?.sessionId, cwd: entry.cwd, turnId: meta.turnId, from, to: entry.turnEnded, agentLog: entry.session.opened?.log, log });
       /* the page that asked may be gone (reloaded): say it on the channel too */
       if (!entry.sender.isDestroyed()) entry.sender.send('desktop:local-agents:event', { key, kind: 'done', turnId: meta.turnId, ...result });
+      /* done or stopped by an error, for a notification while the window is not in front; not one the person stopped */
+      const outcome = turnOutcome(result);
+      if (outcome && !entry.closing) onTurn({ kind: outcome, agent: entry.agent, cwd: entry.cwd, meta, ...(result.ok ? {} : { error: result.error }) });
+    }
+    /* refused at once: closed once the page has settled the turn, unless it is spoken to again meanwhile, waits on an
+       answer, or has taken up work of its own */
+    if (refused && !entry.stale) {
+      const at = entry.lastUsed;
+      setTimeout(() => {
+        if (sessions.get(key) === entry && entry.lastUsed === at && !(entry.running > 0) && entry.pending.size === 0 && !entry.adopted) close(key);
+      }, STALE_CLOSE_MS);
     }
     return result;
   });
@@ -381,7 +527,8 @@ export function registerLocalAgentIpc(ipcMain, { trusted, binDir = null, fallbac
   /* the turns a (reloaded) page should put back: still running, or finished and not yet taken */
   handle('desktop:local-agents:running', () => [...sessions]
     .filter(([, entry]) => entry.turn)
-    .map(([key, entry]) => ({ key, agent: entry.agent, cwd: entry.cwd, meta: entry.turn.meta, done: entry.turn.done, events: entry.turn.log })));
+    .map(([key, entry]) => ({ key, agent: entry.agent, cwd: entry.cwd, meta: entry.turn.meta, info: entry.info,
+      stopping: entry.turn.stopRequested, done: entry.turn.done, events: entry.turn.log })));
 
   handle('desktop:local-agents:ack', (_event, opts) => {
     const entry = sessions.get(opts?.key);
@@ -403,6 +550,8 @@ export function registerLocalAgentIpc(ipcMain, { trusted, binDir = null, fallbac
     noted(opts, 'steer', { text, images: images.length, prompt: loggedBlocks(entry.cwd, [{ type: 'text', text }, ...images]) });
     const outcome = await entry.session.steer([{ type: 'text', text }, ...images]);
     noted(opts, 'steer-answer', { outcome });
+    /* what its tools change from now on is the joined message's turn's (onTouch) */
+    if (outcome === 'injected' && entry.turn && typeof opts?.turnId === 'string' && opts.turnId) entry.turn.touches = opts.turnId;
     return { ok: outcome === 'injected', outcome };
   });
 
@@ -427,8 +576,23 @@ export function registerLocalAgentIpc(ipcMain, { trusted, binDir = null, fallbac
   });
 
   handle('desktop:local-agents:cancel', async (_event, opts) => {
+    const key = opts?.key;
+    const entry = sessions.get(key);
+    if (!entry) return { ok: true };
+    if (opts?.turnId && entry.turn?.meta.turnId !== opts.turnId && entry.adopted?.turnId !== opts.turnId) return { ok: true };
+    const turn = entry.turn;
+    if (entry.running > 0 && turn && !turn.done) {
+      if (turn.stopRequested) return { ok: true };
+      turn.stopRequested = true;
+      turn.stopTimer = setTimeout(() => {
+        if (sessions.get(key) === entry && entry.turn === turn && entry.running > 0) close(key);
+      }, STOP_GRACE_MS);
+      turn.stopTimer.unref?.();
+    }
     noted(opts, 'cancel', {});
-    await sessions.get(opts?.key)?.session.cancel();
+    const cancel = entry.session.cancel();
+    for (const answer of entry.pending.values()) answer(null);
+    await cancel;
     return { ok: true };
   });
 
@@ -437,7 +601,9 @@ export function registerLocalAgentIpc(ipcMain, { trusted, binDir = null, fallbac
     const entry = sessions.get(opts?.key);
     if (!entry) return { ok: false, error: 'This session has ended.' };
     try {
-      return { ok: true, result: await entry.session.setConfigOption(String(opts.configId), opts.value) };
+      const result = await entry.session.setConfigOption(String(opts.configId), opts.value);
+      if (entry.info && Array.isArray(result?.configOptions)) entry.info.configOptions = result.configOptions;
+      return { ok: true, result };
     } catch (e) {
       return { ok: false, error: e instanceof Error ? e.message : String(e) };
     }
@@ -472,6 +638,11 @@ export function registerLocalAgentIpc(ipcMain, { trusted, binDir = null, fallbac
   idle.unref?.();
 
   return {
+    /** Quiet sessions for the shared background catalog; never reused by a conversation. */
+    openProbeSession: async (agent, onOptions) => new AgentSession({
+      agent, cwd: probeFolder(), binDir, fallbackDir, env, harness: await harnessFor(agent), forget: true,
+      onUpdate: (update) => { if (update?.sessionUpdate === 'config_option_update') onOptions(update.configOptions); },
+    }),
     isBusy: () => activePrompts > 0,
     working,
     /** the agent the chat last started a conversation with, or null */
@@ -479,23 +650,67 @@ export function registerLocalAgentIpc(ipcMain, { trusted, binDir = null, fallbac
     /**
      * One question answered by `agent`'s own model, with no chat: Studio's own work that needs a model (translating
      * subtitles). A session of its own in an empty folder, where the agent may do nothing but answer (`answerOnly`: every
-     * permission refused; every question skipped); its words, whole. `signal` stops it.
-     * @param {string} agent @param {string} text @param {AbortSignal} [signal] @returns {Promise<string>}
+     * permission refused; every question skipped); its words, whole, and each piece as it comes to `onText`. `signal`
+     * stops it. `light`: quick work (translating), so with no effort among `options` the model thinks at its lightest
+     * (effort-levels.mjs), off where it offers that; OpenFilm's own agent's model is then asked straight, with no
+     * session (agent-quick-ask.mjs).
+     * @param {string} agent @param {string} text @param {AbortSignal} [signal]
+     * @param {Record<string, string | number | boolean>} [options]
+     * @param {import('./studio.mjs').WritingImage[]} [images] @param {(piece: string) => void} [onText]
+     * @param {{ light?: boolean }} [how]
+     * @returns {Promise<string>}
      */
-    ask: async (agent, text, signal) => {
+    ask: async (agent, text, signal, options = {}, images = [], onText, { light = false } = {}) => {
       if (!isChatAgent(agent)) throw new Error(`Unknown agent: ${String(agent)}`);
+      /* quick work of words alone for OpenFilm's own agent: its model asked straight, without starting the agent */
+      if (light && agent === 'openfilm' && !images.length) {
+        const answer = await quickAsk({ harness: await harnessFor(agent), options, text, signal, onText, light });
+        if (answer !== null) return answer;
+      }
       let said = '';
       const session = new AgentSession({
-        agent, cwd: probeFolder(), binDir, fallbackDir, env, harness: await harnessFor(agent), answerOnly: true,
-        onUpdate: (update) => { if (update?.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') said += update.content.text ?? ''; },
+        agent, cwd: probeFolder(), binDir, fallbackDir, env, harness: await harnessFor(agent), answerOnly: true, forget: true,
+        onUpdate: (update) => {
+          if (update?.sessionUpdate !== 'agent_message_chunk' || update.content?.type !== 'text' || !update.content.text) return;
+          said += update.content.text;
+          onText?.(update.content.text);
+        },
         onQuestion: async () => null,
       });
       const stop = () => { void session.cancel().catch(() => {}); session.close(); };
       signal?.addEventListener('abort', stop, { once: true });
       try {
-        await session.start();
+        const info = await session.start();
+        if (images.length && !info.promptCapabilities?.image) {
+          throw new Error('This agent does not accept image or video references. Choose one that supports images.');
+        }
+        const pictures = imageBlocks(images);
+        if (pictures.length !== images.length) throw new Error('Could not attach all reference images.');
+        let config = info.configOptions ?? [];
+        const modelId = config.find((option) => option.category === 'model')?.id;
+        const picked = Object.entries(options).sort(([a], [b]) => Number(b === modelId) - Number(a === modelId));
+        for (const [id, value] of picked) {
+          signal?.throwIfAborted();
+          const option = config.find((entry) => entry.id === id);
+          if (!option || !(['model', 'thought_level', 'speed'].includes(option.category)
+            || /^(fast|fast-mode|speed)$/i.test(option.id) || /\b(fast|speed)\b/i.test(option.name))) {
+            throw new Error(`The agent no longer offers ${id}.`);
+          }
+          if (option.currentValue === value) continue;
+          const result = await session.setConfigOption(id, value);
+          config = result?.configOptions ?? config;
+        }
+        /* quick work with no effort chosen: the model's lightest (its options as they are for the model now set) */
+        const effort = config.find((option) => option.category === 'thought_level');
+        if (light && effort && !(effort.id in options)) {
+          const lightest = lightestEffort((effort.options ?? []).map((choice) => choice?.value));
+          if (lightest != null && lightest !== effort.currentValue) {
+            signal?.throwIfAborted();
+            await session.setConfigOption(effort.id, lightest).catch(() => {});
+          }
+        }
         signal?.throwIfAborted();
-        await session.prompt([{ type: 'text', text }]);
+        await session.prompt([{ type: 'text', text }, ...pictures]);
         return said;
       } finally {
         signal?.removeEventListener('abort', stop);
@@ -503,6 +718,20 @@ export function registerLocalAgentIpc(ipcMain, { trusted, binDir = null, fallbac
       }
     },
     closeAll: () => [...sessions.keys()].forEach(close),
+    isAgentBusy: (agent) => [...sessions.values()].some((entry) => entry.agent === agent && entry.running > 0),
+    /**
+     * A project folder about to be renamed or deleted: its sessions between turns close (each agent's process works in
+     * the folder, and Windows will not move it under that), and their processes are waited for. A session mid-turn or
+     * waiting for an answer stays: the move is refused for it as before. After a rename, its next turn starts in the
+     * new folder.
+     */
+    release: async (/** @type {string} */ folder) => {
+      const norm = (/** @type {string} */ p) => (process.platform === 'win32' ? resolve(p).toLowerCase() : resolve(p));
+      const same = (/** @type {string} */ p) => norm(p) === norm(folder);
+      const closing = [...sessions].filter(([, e]) => e.session && same(e.cwd) && !(e.running > 0) && !(e.turn && !e.turn.done) && e.pending.size === 0);
+      for (const [key] of closing) close(key);
+      await Promise.all(closing.map(([, e]) => e.session.ended()));
+    },
     /** an agent disconnected in Settings: its sessions close */
     closeAgent: (agent) => { for (const [key, entry] of [...sessions]) if (entry.agent === agent) close(key); },
     /**

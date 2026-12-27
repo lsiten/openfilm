@@ -23,12 +23,31 @@
     "paths": {
       "@/*": [
         "src/*"
+      ],
+      "openfilm/studio": [
+        "src/studio/index.ts"
+      ],
+      "openfilm/studio/base": [
+        "src/studio/base.ts"
+      ],
+      "openfilm/studio/react": [
+        "src/studio/react.ts"
+      ],
+      "openfilm/color": [
+        "../../src/color/index.mjs"
+      ],
+      "openfilm/make": [
+        "./src/lib/make.ts"
+      ],
+      "openfilm/studio/ui": [
+        "src/studio/ui.ts"
       ]
     }
   },
   "include": [
     "src",
-    "vite.config.ts"
+    "vite.config.ts",
+    "workbenches.ts"
   ],
   "exclude": [
     "src/**/*.test.ts"

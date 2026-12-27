@@ -22,18 +22,32 @@ test("Studio lists OpenFilm's own skills first, in their order, installed, and o
     body: body ? JSON.stringify(body) : undefined,
   });
   const listed = async () => (await (await api('/api/skills')).json()).skills;
-  const core = (await listed()).slice(0, 4);
-  assert.deepEqual(core.map((s) => [s.uid, s.as, s.core, s.installed]), [
-    ['openfilm/edit', 'openfilm-edit', true, true], ['openfilm/media', 'openfilm-media', true, true], ['openfilm/canvas', 'openfilm-canvas', true, true],
-    ['openfilm/atelier', 'openfilm-atelier', true, true],
-  ]);
-  assert.equal(core[0].shown.title['zh-CN'], '剪辑');
-  assert.ok((await listed()).slice(4).every((s) => !s.core), 'the library\'s are not');
-  for (const uid of ['openfilm/canvas', 'openfilm/atelier']) {
-    const path = `/api/skills/${encodeURIComponent(uid)}`;
-    assert.equal((await api(`${path}/on`, { method: 'PUT', body: { on: false } })).status, 200);
-    assert.equal((await listed()).find((s) => s.uid === uid).off, true);
-    assert.equal((await api(`${path}/installed`, { method: 'PUT', body: { installed: false } })).status, 404, 'never uninstalled');
-    assert.equal((await api(path, { method: 'DELETE' })).status, 404, 'never removed');
-  }
+  const skills = await listed();
+  const core = skills.filter((s) => s.core);
+  assert.deepEqual(core.map((s) => [s.uid, s.as, s.installed]), [
+    ['openfilm/film', 'openfilm-film', true], ['openfilm/cut', 'openfilm-cut', true], ['openfilm/media', 'openfilm-media', true],
+    ['openfilm/canvas', 'openfilm-canvas', true], ['openfilm/sound', 'openfilm-sound', true], ['openfilm/browser', undefined, true], ['openfilm/atelier', 'openfilm-atelier', true],
+    ['openfilm/blender', undefined, true], ['openfilm/davinci-resolve', undefined, true], ['openfilm/jianying', undefined, true],
+    ['openfilm/box', undefined, true], ['openfilm/asana', undefined, true], ['openfilm/shopify', undefined, true],
+    ['openfilm/baidu-netdisk', undefined, true], ['openfilm/iqiyihao', undefined, true], ['openfilm/wecom', undefined, true],
+  ], 'the browser and the connectors that bring a skill (to an app on this computer, through a company’s command line) not got yet: their skills listed, given to no agent');
+  assert.equal(core[0].shown.title['zh-CN'], '影片');
+  assert.deepEqual(skills.slice(0, core.length), core, 'OpenFilm’s own skills precede the library’s');
+  /* a skill whose plugin is off is listed without an agent command, as its plugin's, until the plugin is on again */
+  assert.equal((await api('/api/plugins/canvas', { method: 'PUT', body: { on: false } })).status, 200);
+  assert.deepEqual((await listed()).filter((s) => s.uid === 'openfilm/canvas').map((s) => [s.uid, s.as, s.off, s.plugin])[0], ['openfilm/canvas', undefined, true, 'canvas']);
+  assert.equal((await api('/api/plugins/canvas', { method: 'PUT', body: { on: true } })).status, 200);
+  /* a connector through a company's command line is got as any plugin is, and an agent has its skill from then on */
+  assert.equal((await api('/api/plugins/box', { method: 'PUT', body: { on: true } })).status, 200);
+  assert.deepEqual((await listed()).filter((s) => s.uid === 'openfilm/box').map((s) => [s.as, s.off]), [['openfilm-box', undefined]]);
+  assert.equal((await api('/api/skills/openfilm%2Fcanvas/on', { method: 'PUT', body: { on: false } })).status, 200);
+  assert.equal((await listed()).find((s) => s.uid === 'openfilm/canvas').off, true);
+  assert.equal((await api('/api/skills/openfilm%2Fcanvas/installed', { method: 'PUT', body: { installed: false } })).status, 404, 'never uninstalled');
+  assert.equal((await api('/api/skills/openfilm%2Fcanvas', { method: 'DELETE' })).status, 404, 'never removed');
+
+  const atelier = '/api/skills/openfilm%2Fatelier';
+  assert.equal((await api(`${atelier}/on`, { method: 'PUT', body: { on: false } })).status, 200);
+  assert.equal((await listed()).find((s) => s.uid === 'openfilm/atelier').off, true);
+  assert.equal((await api(`${atelier}/installed`, { method: 'PUT', body: { installed: false } })).status, 404);
+  assert.equal((await api(atelier, { method: 'DELETE' })).status, 404);
 });

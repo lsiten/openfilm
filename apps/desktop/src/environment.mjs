@@ -25,6 +25,11 @@ const OS_KEYS = ['HOME', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR', 'LANG', 'TZ', 'SS
 const WIN_KEYS = ['SystemRoot', 'SystemDrive', 'windir', 'ComSpec', 'PATHEXT', 'TEMP', 'TMP', 'USERPROFILE', 'USERNAME', 'USERDOMAIN',
   'HOMEDRIVE', 'HOMEPATH', 'APPDATA', 'LOCALAPPDATA', 'ProgramData', 'ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432',
   'CommonProgramFiles', 'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE', 'OS'];
+/** what a Linux program needs to reach its display server, D-Bus session, audio server and XDG folders */
+const LINUX_KEYS = ['DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY', 'DBUS_SESSION_BUS_ADDRESS',
+  'XDG_RUNTIME_DIR', 'XDG_SESSION_TYPE', 'XDG_CURRENT_DESKTOP', 'DESKTOP_SESSION',
+  'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME', 'XDG_DATA_DIRS', 'XDG_CONFIG_DIRS',
+  'GTK_THEME', 'GDK_SCALE', 'GDK_DPI_SCALE', 'QT_QPA_PLATFORM', 'PULSE_SERVER'];
 const windows = process.platform === 'win32';
 const isLocaleKey = (key) => /^LC_[A-Z_]+$/.test(key);
 const BASE_PATH = '/usr/bin:/bin:/usr/sbin:/sbin';
@@ -104,13 +109,17 @@ export const PATH_SEP = windows ? ';' : ':';
 /** PATH from an environment, whatever its case (Windows calls it Path). */
 export const pathOf = (env) => env.PATH ?? env.Path ?? Object.entries(env).find(([k]) => k.toLowerCase() === 'path')?.[1] ?? '';
 
-/** The OS identity variables only (HOME, USER, LOGNAME, SHELL, TMPDIR, LANG, LC_*, TZ). */
-export function osEnvironment(source = process.env, { home = homedir(), shell = accountShell() } = {}) {
+/** The OS identity variables only (HOME, USER, LOGNAME, SHELL, TMPDIR, LANG, LC_*, TZ, plus platform session keys). */
+export function osEnvironment(source = process.env, { home = homedir(), shell = accountShell(), platform = process.platform } = {}) {
+  const win = platform === 'win32';
+  const linux = platform === 'linux';
   const env = {};
   for (const [key, value] of Object.entries(source)) {
-    if (typeof value === 'string' && value && (OS_KEYS.includes(key) || isLocaleKey(key) || (windows && WIN_KEYS.some((k) => k.toLowerCase() === key.toLowerCase())))) env[key] = value;
+    if (typeof value === 'string' && value && (OS_KEYS.includes(key) || isLocaleKey(key)
+      || (win && WIN_KEYS.some((k) => k.toLowerCase() === key.toLowerCase()))
+      || (linux && LINUX_KEYS.includes(key)))) env[key] = value;
   }
-  if (windows) return env;
+  if (win) return env;
   env.HOME ??= home;
   /* opened from the Dock there is no SHELL; the account still knows the person's login shell */
   if (!env.SHELL && shell) env.SHELL = shell;
@@ -400,6 +409,19 @@ export function proxyVariables(found) {
 }
 
 /**
+ * What Node's own fetch needs to take the proxy in `env` (Studio's, which reaches the image and video services with
+ * it): Node goes direct whatever HTTPS_PROXY says unless NODE_USE_ENV_PROXY is set. This computer never goes through
+ * the proxy, whatever NO_PROXY the person wrote. None: {}.
+ */
+export function nodeProxyVariables(env) {
+  const value = (name) => Object.entries(env).find(([key, v]) => key.toLowerCase() === name && v)?.[1];
+  if (!value('https_proxy') && !value('http_proxy')) return {};
+  const own = String(value('no_proxy') ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+  const noProxy = [...new Set([...own, 'localhost', '127.0.0.1', '::1'])].join(',');
+  return { NODE_USE_ENV_PROXY: '1', NO_PROXY: noProxy, no_proxy: noProxy };
+}
+
+/**
  * The person's variables, with the system's proxy (`proxy`, proxyVariables') unless they set one themselves; a
  * NO_PROXY of theirs stays.
  */
@@ -453,7 +475,7 @@ export async function loginShellEnvironment(options = {}) {
 }
 
 /** What scripts/start.mjs passes on to Electron besides the OS identity: this app's own switches. */
-export const LAUNCHER_FLAGS = ['OPENFILM_DESKTOP_FLAVOR', 'OPENFILM_DESKTOP_CAPTURE', 'OPENFILM_EXAMPLES_INDEX', 'OPENFILM_API_URL', 'ELECTRON_ENABLE_LOGGING', 'ELECTRON_ENABLE_STACK_DUMPING'];
+export const LAUNCHER_FLAGS = ['OPENFILM_DESKTOP_FLAVOR', 'OPENFILM_DEV_LANE', 'OPENFILM_DESKTOP_CAPTURE', 'OPENFILM_EXAMPLES_INDEX', 'OPENFILM_COMMUNITY_LIBRARY_URL', 'OPENFILM_API_URL', 'ELECTRON_ENABLE_LOGGING', 'ELECTRON_ENABLE_STACK_DUMPING', 'ELECTRON_OZONE_PLATFORM_HINT'];
 
 /** Electron's environment when run from source: the OS identity, the login shell's PATH, LAUNCHER_FLAGS. */
 export function launcherEnvironment(source, path) {

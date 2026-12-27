@@ -5,6 +5,7 @@
  */
 import React from 'react';
 import { createPortal } from 'react-dom';
+import { onFocusLeft } from '../lib/focus-left';
 
 function keepFocus(e: React.MouseEvent) {
   e.preventDefault();
@@ -18,30 +19,39 @@ export function Popover({
   open,
   onOpenChange,
   trigger,
+  anchorRef,
   children,
   placement = 'bottom',
   align = 'start',
+  clampToViewport = false,
   layer = 10000,
   block = false,
+  onEscapeKeyDown,
 }: {
   open: boolean;
   onOpenChange: (v: boolean) => void;
   trigger: React.ReactNode;
+  /** A shared toolbar control whose bounds position the panel. */
+  anchorRef?: React.RefObject<HTMLElement | null>;
   children: React.ReactNode;
   placement?: 'top' | 'bottom' | 'auto';
   /** end: align the panel's right edge to the trigger's right edge (avoids overflow for triggers near the right side of the screen); center: under its middle. */
   align?: 'start' | 'end' | 'center';
+  /** Keep the measured card inside the viewport even when its aligned edge leaves too little room. */
+  clampToViewport?: boolean;
   /** its z-index: above a dialog it opens in */
   layer?: number;
   /** the trigger takes the width it is given (a field), not only its own */
   block?: boolean;
+  /** A nested menu can consume Escape to close only its own submenu first. */
+  onEscapeKeyDown?: (event: KeyboardEvent) => void;
 }) {
   const ref = React.useRef<HTMLDivElement | null>(null);
   const panelRef = React.useRef<HTMLDivElement | null>(null);
   const [panelStyle, setPanelStyle] = React.useState<React.CSSProperties | null>(null);
 
   const update = React.useCallback(() => {
-    const el = ref.current;
+    const el = anchorRef?.current ?? ref.current;
     if (!el) return;
     const r = el.getBoundingClientRect();
     const gap = 6;
@@ -60,12 +70,15 @@ export function Popover({
     const openUp = placement === 'top'
       || (placement === 'auto' && below < need && above > below);
     const room = Math.max(0, openUp ? above : below);
-    const x = align === 'end' ? '-100%' : align === 'center' ? '-50%' : '0%';
+    const anchorX = align === 'end' ? r.right : align === 'center' ? r.left + r.width / 2 : r.left;
+    const x = align === 'end' ? 1 : align === 'center' ? 0.5 : 0;
+    const width = clampToViewport ? inner?.offsetWidth : undefined;
+    const left = width ? Math.max(pad, Math.min(anchorX - x * width, window.innerWidth - pad - width)) : anchorX;
     setPanelStyle({
       position: 'fixed',
-      left: align === 'end' ? r.right : align === 'center' ? r.left + r.width / 2 : r.left,
+      left,
       top: openUp ? r.top - gap : r.bottom + gap,
-      transform: `translate(${x}, ${openUp ? '-100%' : '0%'})`,
+      transform: `translate(${width ? 0 : -x * 100}%, ${openUp ? '-100%' : '0%'})`,
       zIndex: layer,
       /* Hand the remaining height on this side to the card: it uses the value as its own
          max-height, so the scroll viewport is inside the card and the rounded corners and border
@@ -73,7 +86,7 @@ export function Popover({
       ['--popover-max-h' as string]: `${room}px`,
       overflow: 'visible',
     });
-  }, [placement, align, layer]);
+  }, [anchorRef, placement, align, clampToViewport, layer]);
 
   React.useLayoutEffect(() => {
     if (!open) {
@@ -116,23 +129,32 @@ export function Popover({
    */
   const latest = React.useRef(onOpenChange);
   latest.current = onOpenChange;
+  const escape = React.useRef(onEscapeKeyDown);
+  escape.current = onEscapeKeyDown;
   React.useEffect(() => {
     if (!open) return;
     const close = (e: Event) => {
       const t = e.target as Node;
       if (e.type === 'pointerdown' && (ref.current?.contains(t) || panelRef.current?.contains(t))) return;
+      /* a popup menu opened from the panel (globals.css .of-menu, portaled to body: a saved layout's ⋯) is the panel's own */
+      if (e.type === 'pointerdown' && t instanceof Element && t.closest('.of-menu')) return;
       latest.current(false);
     };
     /* first, and said to be handled: Esc closes the popover, not a dialog it is in */
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') { e.preventDefault(); latest.current(false); }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        if (escape.current) escape.current(e);
+        else latest.current(false);
+      }
     };
     window.addEventListener('pointerdown', close, true);
-    window.addEventListener('blur', close);
+    /* a click into a frame or the app's Browser; not another app (a screenshot tool takes the focus) */
+    const stopLeft = onFocusLeft(() => latest.current(false));
     window.addEventListener('keydown', onKey, true);
     return () => {
       window.removeEventListener('pointerdown', close, true);
-      window.removeEventListener('blur', close);
+      stopLeft();
       window.removeEventListener('keydown', onKey, true);
     };
   }, [open]);
@@ -148,12 +170,15 @@ export function Popover({
       </div>
     ) : null;
 
+  const portal = typeof document !== 'undefined' && panel ? createPortal(panel, document.body) : null;
+  /* no trigger of its own (a field's suggestions, under `anchorRef`, opened by typing): nothing in the layout */
+  if (trigger == null) return <div ref={ref} className="contents">{portal}</div>;
   return (
     <div ref={ref} className={block ? 'flex min-w-0 flex-1' : 'inline-flex w-fit'}>
       <div className={block ? 'flex min-w-0 flex-1' : 'inline-flex w-fit'} onMouseDown={keepFocus} onClick={() => onOpenChange(!open)}>
         {trigger}
       </div>
-      {typeof document !== 'undefined' && panel ? createPortal(panel, document.body) : null}
+      {portal}
     </div>
   );
 }

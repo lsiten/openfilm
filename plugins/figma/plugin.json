@@ -1,0 +1,218 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "figma",
+  "description": "Designs from Figma: the agent reads your frames, colours and type to make titles, covers and graphics that match.",
+  "author": {
+    "name": "OpenFilm",
+    "url": "https://openfilm.dev"
+  },
+  "homepage": "https://openfilm.dev",
+  "repository": "https://github.com/openfilm/openfilm/tree/main/plugins/figma",
+  "license": "MIT",
+  "extensions": {
+    "dev.openfilm": {
+      "order": 28,
+      "icon": "plug",
+      "title": {
+        "en": "Figma",
+        "zh-CN": "Figma",
+        "ja": "Figma",
+        "ko": "Figma",
+        "es": "Figma"
+      },
+      "summary": {
+        "en": "Designs from Figma: the agent reads your frames, colours and type to make titles, covers and graphics that match.",
+        "zh-CN": "从 Figma 拿设计：智能体读你的画框、颜色和字体，做出一致的标题、封面和图形。",
+        "ja": "Figma のデザインから：フレーム・色・書体を読み、そろったタイトル・カバー・グラフィックを作ります。",
+        "ko": "Figma 디자인에서: 프레임·색·글꼴을 읽어 같은 느낌의 타이틀·커버·그래픽을 만듭니다.",
+        "es": "Diseños de Figma: el agente lee tus marcos, colores y tipografía para hacer títulos, portadas y gráficos a juego."
+      },
+      "details": {
+        "en": "When to use it: your title cards, covers or brand look are designed in Figma. It takes the Figma desktop app and a Dev or Full seat on a paid plan.\nHow: In Figma, open a design file, press Shift D for Dev Mode and click \"Enable desktop MCP server\" in the MCP server section on the right. Then Connect here: no sign-in. Select a frame in Figma and just ask in the chat, for example \"Make the opening titles from the frame I selected in Figma\". It works while Figma is open, and only reads your designs.",
+        "zh-CN": "什么时候用：标题卡、封面或品牌视觉是在 Figma 里设计的。要有 Figma 桌面版，以及付费方案里的 Dev 或 Full 席位。\n怎么用：在 Figma 里打开一个设计文件，按 Shift D 进入 Dev Mode，在右侧 MCP server 一栏点「Enable desktop MCP server」。再回到这里点「连接」，不用登录。之后在 Figma 里选中一个画框，在对话里直接说，比如「用我在 Figma 里选中的画框做片头标题」。Figma 开着的时候才能用，它只读你的设计，不改动。",
+        "ja": "使うとき：タイトルカードやカバー、ブランドの見た目を Figma でデザインしているとき。Figma のデスクトップアプリと、有料プランの Dev または Full シートが必要です。\n使い方：Figma でデザインファイルを開き、Shift D で Dev Mode にして、右側の MCP server 欄で「Enable desktop MCP server」を押します。次にここで「接続」（サインインは不要）。あとは Figma でフレームを選び、チャットで頼むだけ。例：「Figma で選んだフレームからオープニングタイトルを作って」。使えるのは Figma を開いている間だけで、デザインは読むだけです。",
+        "ko": "언제: 타이틀 카드, 커버, 브랜드 디자인을 Figma에서 만들 때. Figma 데스크톱 앱과 유료 요금제의 Dev 또는 Full 시트가 필요합니다.\n사용법: Figma에서 디자인 파일을 열고 Shift D로 Dev Mode로 바꾼 뒤, 오른쪽 MCP server 항목에서 \"Enable desktop MCP server\"를 누르세요. 그다음 여기서 「연결」을 누르면 됩니다(로그인 불필요). 이제 Figma에서 프레임을 선택하고 대화에서 바로 말하면 됩니다. 예: \"Figma에서 선택한 프레임으로 오프닝 타이틀을 만들어 줘\". Figma가 열려 있는 동안만 쓸 수 있고 디자인을 읽기만 합니다.",
+        "es": "Cuándo: tus rótulos, portadas o la imagen de marca están diseñados en Figma. Hace falta la app de escritorio de Figma y un puesto Dev o Full en un plan de pago.\nCómo: en Figma, abre un archivo de diseño, pulsa Shift D para entrar en Dev Mode y haz clic en «Enable desktop MCP server» en la sección MCP server de la derecha. Luego conecta aquí, sin iniciar sesión. Selecciona un marco en Figma y pídelo en el chat, por ejemplo «Haz los títulos de apertura con el marco que he seleccionado en Figma». Funciona mientras Figma está abierto y solo lee tus diseños."
+      },
+      "examples": {
+        "zh-CN": [
+          {
+            "say": "用我在 Figma 里选中的画框做片头标题",
+            "does": "读那个画框的排版、字体和颜色，做出一样的动态标题。"
+          },
+          {
+            "say": "字幕用我在 Figma 里选中的画框的颜色和字体",
+            "does": "读那个画框的颜色和文字样式，按它改字幕。"
+          }
+        ],
+        "en": [
+          {
+            "say": "Make the opening titles from the frame I selected in Figma",
+            "does": "Reads that frame's layout, type and colours and builds animated titles that match."
+          },
+          {
+            "say": "Use the colours and fonts of the selected Figma frame for the captions",
+            "does": "Reads the frame's colours and text styles and restyles the captions with them."
+          }
+        ],
+        "ja": [
+          {
+            "say": "Figma で選んだフレームからオープニングタイトルを作って",
+            "does": "そのフレームのレイアウト・書体・色を読み、同じ見た目の動くタイトルを作ります。"
+          },
+          {
+            "say": "字幕は Figma で選んだフレームの色とフォントで",
+            "does": "そのフレームの色とテキストスタイルを読み、字幕をそれに合わせます。"
+          }
+        ],
+        "ko": [
+          {
+            "say": "Figma에서 선택한 프레임으로 오프닝 타이틀을 만들어 줘",
+            "does": "그 프레임의 레이아웃·글꼴·색을 읽고 같은 느낌의 움직이는 타이틀을 만듭니다."
+          },
+          {
+            "say": "자막은 Figma에서 선택한 프레임의 색과 글꼴로 해 줘",
+            "does": "그 프레임의 색과 텍스트 스타일을 읽고 자막을 거기에 맞춥니다."
+          }
+        ],
+        "es": [
+          {
+            "say": "Haz los títulos de apertura con el marco que he seleccionado en Figma",
+            "does": "Lee la composición, tipografía y colores de ese marco y crea títulos animados a juego."
+          },
+          {
+            "say": "Usa los colores y fuentes del marco seleccionado en Figma en los subtítulos",
+            "does": "Lee los estilos de color y texto del marco y adapta los subtítulos."
+          }
+        ]
+      },
+      "showcase": {
+        "highlights": {
+          "zh-CN": [
+            {
+              "icon": "image",
+              "title": "画框变镜头",
+              "text": "把一个画框的排版做成标题或封面。"
+            },
+            {
+              "icon": "palette",
+              "title": "你的样式",
+              "text": "颜色、字体和间距取自你的变量。"
+            },
+            {
+              "icon": "layers",
+              "title": "分层拿来",
+              "text": "文字、形状和图片各自分开。"
+            },
+            {
+              "icon": "search",
+              "title": "选中画框",
+              "text": "在 Figma 里选中，再说要做什么。"
+            }
+          ],
+          "en": [
+            {
+              "icon": "image",
+              "title": "Frames into shots",
+              "text": "Turns a frame's layout into a title or a cover."
+            },
+            {
+              "icon": "palette",
+              "title": "Your styles",
+              "text": "Colours, type and spacing from your variables."
+            },
+            {
+              "icon": "layers",
+              "title": "Pieces apart",
+              "text": "Text, shapes and pictures come in as separate pieces."
+            },
+            {
+              "icon": "search",
+              "title": "Pick the frame",
+              "text": "Select it in Figma, then ask."
+            }
+          ],
+          "ja": [
+            {
+              "icon": "image",
+              "title": "フレームをカットに",
+              "text": "フレームのレイアウトをタイトルやカバーに。"
+            },
+            {
+              "icon": "palette",
+              "title": "あなたのスタイル",
+              "text": "色・書体・余白を変数から。"
+            },
+            {
+              "icon": "layers",
+              "title": "要素ごとに",
+              "text": "文字・図形・画像を別々に取り込みます。"
+            },
+            {
+              "icon": "search",
+              "title": "フレームを選ぶ",
+              "text": "Figma で選んで、頼むだけ。"
+            }
+          ],
+          "ko": [
+            {
+              "icon": "image",
+              "title": "프레임을 장면으로",
+              "text": "프레임 레이아웃을 타이틀이나 커버로."
+            },
+            {
+              "icon": "palette",
+              "title": "나만의 스타일",
+              "text": "색·글꼴·간격을 변수에서."
+            },
+            {
+              "icon": "layers",
+              "title": "요소별로",
+              "text": "글자·도형·이미지를 따로 가져옵니다."
+            },
+            {
+              "icon": "search",
+              "title": "프레임 선택",
+              "text": "Figma에서 선택하고 말하세요."
+            }
+          ],
+          "es": [
+            {
+              "icon": "image",
+              "title": "Marcos a planos",
+              "text": "Convierte la composición de un marco en título o portada."
+            },
+            {
+              "icon": "palette",
+              "title": "Tus estilos",
+              "text": "Colores, tipografía y espacios de tus variables."
+            },
+            {
+              "icon": "layers",
+              "title": "Por piezas",
+              "text": "Texto, formas e imágenes llegan por separado."
+            },
+            {
+              "icon": "search",
+              "title": "Elige el marco",
+              "text": "Selecciónalo en Figma y pídelo."
+            }
+          ]
+        }
+      },
+      "about": "reads the frame the person selected in the Figma app open on this computer: its layout, styles and variables (Figma's own desktop MCP server)",
+      "category": "picture",
+      "difficulty": 2,
+      "ease": 4,
+      "cost": "free",
+      "audience": {
+        "en": "Teams whose designs live in Figma",
+        "zh-CN": "设计稿在 Figma 里的团队",
+        "ja": "デザインが Figma にあるチーム",
+        "ko": "디자인이 Figma에 있는 팀",
+        "es": "Equipos que diseñan en Figma"
+      },
+      "on": false
+    }
+  }
+}

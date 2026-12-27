@@ -77,7 +77,7 @@ export function publicActivity(name: string, args: unknown): AgentActivity | nul
  * is recognized; one not recognized is `working`.
  */
 function hostedToolName(name: string): string {
-  return name.replace(/^mcp__[a-z0-9-]+?(?:__|\.)/i, '');
+  return name.replace(/^mcp__[a-z0-9_-]+?(?:__|\.)/i, '');
 }
 
 /**
@@ -130,8 +130,8 @@ export interface AgentAsk {
   options: Array<{ label: string; description?: string }>;
   /** The person's answer, when one came in this turn. */
   answer?: string;
-  /** How it ended; absent while it waits. */
-  status?: 'answered' | 'skipped' | 'timeout';
+  /** How it ended; absent while it waits. 'closed': the card was closed without answering, the agent still waits. */
+  status?: 'answered' | 'skipped' | 'closed' | 'timeout';
 }
 
 /** The longest answer (the tool clips at the same length). */

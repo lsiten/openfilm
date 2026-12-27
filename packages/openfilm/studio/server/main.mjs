@@ -33,8 +33,7 @@ for (const level of /** @type {const} */ (['log', 'warn', 'error'])) {
 if (process.env.OPENFILM_STUDIO_WORKER !== '1') await supervise();
 
 const { startStudio } = await import('./server.mjs');
-const { closePageFrames } = await import('./pageframes.mjs');
-const { closeBrowsers } = await import('../../src/host.mjs');
+const { closeBrowsers } = await import('../../src/browser.mjs');
 const { recordProblem } = await import('../../src/problems.mjs');
 
 /* A browser's pipe that breaks (Playwright then throws where nothing can catch it) ends only the work on that browser:
@@ -43,7 +42,8 @@ const { recordProblem } = await import('../../src/problems.mjs');
 process.on('uncaughtException', (e) => {
   console.error('uncaught:', e);
   recordProblem({ area: 'studio', step: 'uncaught', what: String(e?.message ?? e) });
-  if (/playwright-core/.test(String(e?.stack ?? ''))) { void closePageFrames().catch(() => {}); void closeBrowsers(); return; }
+  /* what drew in them (the film's page frames) lets go of them as they disconnect */
+  if (/playwright-core/.test(String(e?.stack ?? ''))) { void closeBrowsers(); return; }
   process.exit(1);
 });
 process.on('unhandledRejection', (e) => {
@@ -66,7 +66,7 @@ const stop = async () => {
    ranges for Hyper-V and WSL, and refuses them with EACCES): any free one does, the CLI finds it through run.json */
 const taken = (/** @type {unknown} */ e) => ['EADDRINUSE', 'EACCES'].includes(/** @type {NodeJS.ErrnoException} */ (e).code ?? '');
 try {
-  studio = await startStudio({ port, advertise: true, onQuit: stop }).catch((e) => {
+  studio = await startStudio({ port, advertise: true, onQuit: stop, indexMedia: true }).catch((e) => {
     if (!port || !taken(e)) throw e;
     /* started again after an end: another Studio took the port meanwhile, and it is the one to use */
     if (process.env.OPENFILM_STUDIO_RESTARTED === '1') {
@@ -74,7 +74,7 @@ try {
       process.exit(0);
     }
     console.error(`port ${port} is not free; Studio takes another`);
-    return startStudio({ port: 0, advertise: true, onQuit: stop });
+    return startStudio({ port: 0, advertise: true, onQuit: stop, indexMedia: true });
   });
 } catch (e) {
   console.error(e);

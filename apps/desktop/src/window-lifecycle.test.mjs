@@ -9,6 +9,7 @@ class Window extends EventEmitter {
   fullScreen = false;
   fullScreenRequests = [];
   hide() { this.visible = false; }
+  minimize() { this.minimized = true; }
   show() { this.visible = true; }
   isDestroyed() { return this.destroyed; }
   isFullScreen() { return this.fullScreen; }
@@ -93,6 +94,52 @@ test('Windows and Linux window close still follows the existing quit path', () =
   assert.equal(saved, 1);
 });
 
+test('Windows minimizes while Studio is busy and closes normally when idle', async () => {
+  const win = new Window();
+  const ready = Promise.withResolvers();
+  let checks = 0;
+  keepWindowOnClose(win, { mac: false, isQuitting: () => false, save: () => {},
+    shouldMinimize: () => ++checks === 1 ? ready.promise : false });
+  win.close();
+  win.close();
+  assert.equal(win.destroyed, false, 'the window stays open while Studio answers');
+  ready.resolve(true);
+  await new Promise(setImmediate);
+  assert.equal(checks, 1);
+  assert.equal(win.minimized, true);
+  assert.equal(win.destroyed, false);
+  win.close();
+  await new Promise(setImmediate);
+  assert.equal(win.destroyed, true);
+});
+
+test('Windows: × puts the window in the notification area while its mark is there, and Quit still closes it', async () => {
+  const win = new Window();
+  let quitting = false, told = 0, minimizeAsked = 0, inTray = true;
+  keepWindowOnClose(win, { mac: false, isQuitting: () => quitting, save: () => {}, toTray: () => inTray, onTray: () => told++,
+    shouldMinimize: () => { minimizeAsked++; return false; } });
+  win.close();
+  assert.equal(win.destroyed, false);
+  assert.equal(win.visible, false, 'hidden, not quit');
+  assert.equal(told, 1);
+  assert.equal(minimizeAsked, 0, 'busy or not, it goes to the notification area');
+  win.show();
+  /* turned off in Settings (or no mark made): the old way */
+  inTray = false;
+  win.close();
+  await new Promise(setImmediate);
+  assert.equal(minimizeAsked, 1);
+  assert.equal(win.destroyed, true, 'idle: closed, as before');
+  /* Quit (the menu, the mark's menu, the computer shutting down) */
+  inTray = true;
+  quitting = true;
+  const quitWin = new Window();
+  keepWindowOnClose(quitWin, { mac: false, isQuitting: () => quitting, save: () => {}, toTray: () => inTray, onTray: () => told++ });
+  quitWin.close();
+  assert.equal(quitWin.destroyed, true);
+  assert.equal(told, 1);
+});
+
 for (const platform of ['darwin', 'win32', 'linux']) {
   test(`Close Tab on ${platform} closes a project, and only macOS closes an empty window`, () => {
     const win = new Window(), closed = [];
@@ -149,3 +196,30 @@ for (const fail of [false, true]) {
     assert.equal(stopped, 1);
   });
 }
+
+test('Windows × asks before the notification area while not said for good: kept running, quit, or left as it was', async () => {
+  const run = async (choice) => {
+    const win = new Window();
+    let asked = 0, quit = 0, tray = 0, answer;
+    keepWindowOnClose(win, {
+      mac: false, isQuitting: () => false, save: () => {}, toTray: () => true, onTray: () => tray++, quit: () => quit++,
+      chooseOnClose: () => { asked++; return new Promise((resolve) => { answer = resolve; }); },
+    });
+    win.close();
+    win.close();
+    assert.equal(asked, 1, 'asked once while the question is open');
+    assert.equal(win.visible, true, 'nothing happens before the answer');
+    answer(choice);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    return { visible: win.visible, destroyed: win.destroyed, quit, tray };
+  };
+  assert.deepEqual(await run('tray'), { visible: false, destroyed: false, quit: 0, tray: 1 });
+  assert.deepEqual(await run('quit'), { visible: true, destroyed: false, quit: 1, tray: 0 });
+  assert.deepEqual(await run('stay'), { visible: true, destroyed: false, quit: 0, tray: 0 });
+  /* said for good: straight to the notification area */
+  const win = new Window();
+  let tray = 0;
+  keepWindowOnClose(win, { mac: false, isQuitting: () => false, save: () => {}, toTray: () => true, onTray: () => tray++, chooseOnClose: () => null });
+  win.close();
+  assert.deepEqual([win.visible, tray], [false, 1]);
+});

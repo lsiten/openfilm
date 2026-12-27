@@ -1,19 +1,23 @@
 // @ts-check
 /**
- * A page of a project read and written as text, for what Studio writes into a page (layers pasted, the editor's
- * lib/layer-paste). Each read says the page's `rev`; a write names the rev it was made from and is refused when the
- * page changed since (the agent wrote it meanwhile), so nothing written by someone else is written over. A page
- * written where there was none (`expect: null`) is a new one; `text: null` takes a page away (to the trash). A page is
- * written back in the encoding it has.
+ * A page of a project read and written as text, for what Studio writes into a page (layers pasted, the edit's
+ * plugins/edit/src/lib/layer-paste), and a color file the same way (a clip's grade set in the inspector, its
+ * lib/clip-color). Each read says the page's `rev`; a write names the rev it was made from and is refused when the page
+ * changed since (the agent wrote it meanwhile), so nothing written by someone else is written over. A page written
+ * where there was none (`expect: null`) is a new one; `text: null` takes a page away (to the trash). A page is written
+ * back in the encoding it has.
  */
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { mkdir, readFile } from 'node:fs/promises';
+import { dirname, relative, sep } from 'node:path';
 import { FileError, inside, trashFile } from './files.mjs';
-import { filesWritten } from './person-edits.mjs';
+import { writeAtomic } from './atomic.mjs';
+import { fromPlugins, wroteForPerson } from './plugin-hooks.mjs';
 
-const PAGE = /\.html?$/i;
+/* a page, a color transform file (src/color), and the film's description (README.md at the project's top, its 说明
+   in the Community, written in Publish's Details): what Studio writes as text into a project */
+const PAGE = /\.(html?|ctf|clf|cube)$|^readme\.md$/i;
 
 /** A page's rev: what a write names to say which page it was made from (its bytes, whatever they say). */
 export const revOf = (/** @type {string | Buffer} */ bytes) => createHash('sha1').update(bytes).digest('hex');
@@ -40,7 +44,7 @@ function encode(text, bytewise, rel) {
 
 /** @param {string} root @param {unknown} rel */
 function pagePath(root, rel) {
-  if (typeof rel !== 'string' || !PAGE.test(rel)) throw new FileError('a page of the project (.html), please');
+  if (typeof rel !== 'string' || !PAGE.test(rel)) throw new FileError('a page (.html), a color file (.ctf, .clf, .cube) or the README.md of the project, please');
   return inside(root, rel);
 }
 
@@ -64,21 +68,29 @@ export async function readPage(root, rel) {
  */
 export async function writePage(root, rel, text, expect, { undo = false } = {}) {
   const abs = pagePath(root, rel);
+  const cleanRel = relative(root, abs).split(sep).join('/');
   const bytes = existsSync(abs) ? await readFile(abs) : null;
   const now = bytes ? revOf(bytes) : null;
   if (now !== expect) {
     throw new FileError(expect == null ? `${rel} is there already` : `${rel} was changed since (by the agent, or in another window)`, 409);
   }
   if (text == null) {
-    if (bytes) await trashFile(root, /** @type {string} */ (rel));
-    filesWritten(root, { [/** @type {string} */ (rel)]: bytes }, { [/** @type {string} */ (rel)]: null }, { undo });
+    if (bytes) await trashFile(root, cleanRel);
+    wroteForPerson(root, { [cleanRel]: bytes }, { [cleanRel]: null }, { undo });
     return { rev: null };
   }
   if (typeof text !== 'string') throw new FileError('the page\'s text, please');
-  const out = encode(text, bytes ? decode(bytes).bytewise : false, /** @type {string} */ (rel));
+  const bytewise = bytes ? decode(bytes).bytewise : false;
+  /* what a library refuses as a whole text write (the film library checks film.html with readFilmFile and UTF-8) is refused before anything is written */
+  for (const { value } of await fromPlugins('validateTextFile')) {
+    if (typeof value !== 'function') continue;
+    const refused = await value(cleanRel, text, { bytewise });
+    if (refused) throw new FileError(refused.message ?? String(refused), refused.status ?? 422);
+  }
+  const out = encode(text, bytewise, cleanRel);
   await mkdir(dirname(abs), { recursive: true });
-  await writeFile(abs, out);
+  await writeAtomic(abs, out);
   /* kept over an agent's write of the page from an older copy (person-edits.mjs), as the bytes written */
-  filesWritten(root, { [/** @type {string} */ (rel)]: bytes }, { [/** @type {string} */ (rel)]: out }, { undo });
+  wroteForPerson(root, { [cleanRel]: bytes }, { [cleanRel]: out }, { undo });
   return { rev: revOf(out) };
 }

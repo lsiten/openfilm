@@ -17,7 +17,7 @@ const settle = (url: string) => new Promise<void>((done) => {
   onerror: (() => void) | null = null;
   set src(url: string) { asked.push(url); void settle(url).then(() => (url.includes('broken') ? this.onerror : this.onload)?.()); }
 };
-const { MEDIA_IN_FLIGHT, mediaFetch, mediaImage } = await import('./media-queue.ts');
+const { LIBRARY_PICTURES_IN_FLIGHT, MEDIA_IN_FLIGHT, holdMediaQueue, mediaFetch, mediaImage } = await import('./media-queue.ts');
 
 const tick = () => new Promise((done) => setTimeout(done, 0));
 const answer = async (url: string) => { answers.get(url)!(); await tick(); await tick(); };
@@ -61,27 +61,155 @@ test('a picture that does not load says so, and is asked for again next time', a
   assert.deepEqual(asked, ['broken-1', 'broken-1']);
 });
 
-test('web pages, drawn one at a time by the server, go one at a time; a media file\'s go beside them', async () => {
+test('web pages\' pictures, drawn a few at a time by the server, go two at a time; a media file\'s go beside them', async () => {
   asked.length = 0;
   const page = (n: number) => `/media?what=frame&path=scene-${n}.html`;
-  const got = [mediaImage(page(1)), mediaImage(page(2)), mediaFetch('/media?what=wave&path=assets/song.mp3')];
+  const got = [mediaImage(page(1)), mediaImage(page(2)), mediaImage(page(3)), mediaFetch('/media?what=wave&path=assets/song.mp3')];
   await tick();
-  assert.deepEqual(asked, [page(1), '/media?what=wave&path=assets/song.mp3'], 'the sound is not behind the pages');
+  assert.deepEqual(asked, [page(1), page(2), '/media?what=wave&path=assets/song.mp3'], 'two pages, and the sound is not behind them');
   await answer(page(1));
-  assert.deepEqual(asked, [page(1), '/media?what=wave&path=assets/song.mp3', page(2)]);
+  assert.deepEqual(asked, [page(1), page(2), '/media?what=wave&path=assets/song.mp3', page(3)]);
   await answer('/media?what=wave&path=assets/song.mp3');
   await answer(page(2));
+  await answer(page(3));
   await Promise.all(got);
 });
 
-test('a page\'s pictures go before its facts', async () => {
+test('a page\'s pictures do not wait behind a page\'s facts: one that is long in saying them holds no thumbnail', async () => {
   asked.length = 0;
   const p = (what: string, n: number) => `/media?what=${what}&path=scene-${n}.html`;
-  const got = [mediaImage(p('poster', 1)), mediaFetch(p('probe', 2)), mediaImage(p('poster', 3))];
+  /* the facts of a page that will not answer for a long while, asked first; then pictures, and other facts */
+  const got = [mediaFetch(p('probe', 1)), mediaImage(p('poster', 2)), mediaFetch(p('probe', 3)), mediaImage(p('frame', 4)), mediaImage(p('frame', 5))];
   await tick();
-  await answer(p('poster', 1));
-  assert.deepEqual(asked, [p('poster', 1), p('poster', 3)]);
-  await answer(p('poster', 3));
-  await answer(p('probe', 2));
+  assert.deepEqual(asked, [p('probe', 1), p('poster', 2), p('frame', 4)], 'pictures are asked for beside the facts');
+  await answer(p('poster', 2));
+  assert.deepEqual(asked, [p('probe', 1), p('poster', 2), p('frame', 4), p('frame', 5)], 'the pictures go on, two at a time, while the facts are still out');
+  await answer(p('frame', 4));
+  await answer(p('frame', 5));
+  assert.deepEqual(asked, [p('probe', 1), p('poster', 2), p('frame', 4), p('frame', 5)], 'the other facts wait for the first');
+  await answer(p('probe', 1));
+  await answer(p('probe', 3));
   await Promise.all(got);
+});
+
+test('visible cards go before timeline thumbnails and background scans', async () => {
+  asked.length = 0;
+  /* this line's own count: the pages before it went beside the files, in lines of their own */
+  most = 0;
+  const got = [
+    mediaFetch('scan-running-1', undefined, 'background'),
+    mediaFetch('scan-running-2', undefined, 'background'),
+    mediaFetch('scan-waiting', undefined, 'background'),
+    mediaImage('timeline-frame'),
+    mediaImage('visible-card', undefined, 'visible'),
+  ];
+  await tick();
+  assert.deepEqual(asked, ['scan-running-1', 'scan-running-2']);
+  await answer('scan-running-1');
+  assert.equal(asked.at(-1), 'visible-card');
+  await answer('scan-running-2');
+  assert.equal(asked.at(-1), 'timeline-frame');
+  await answer('visible-card');
+  assert.equal(asked.at(-1), 'scan-waiting');
+  await answer('timeline-frame');
+  await answer('scan-waiting');
+  await Promise.all(got);
+  assert.equal(most, MEDIA_IN_FLIGHT);
+});
+
+test('playback holds queued pictures, strips and scans while letting probes use the freed connections', async () => {
+  asked.length = 0;
+  most = 0;
+  const running = [mediaImage('running-picture'), mediaFetch('running-scan', undefined, 'background')];
+  const queued = [
+    mediaFetch('scan-after-play', undefined, 'background'),
+    mediaImage('normal-picture'),
+    mediaFetch('visible-strip', undefined, 'thumbnail'),
+    mediaImage('visible-picture', undefined, 'visible'),
+  ];
+  const release = holdMediaQueue();
+  const another = holdMediaQueue();
+  const probes = [mediaFetch('normal-probe'), mediaFetch('visible-probe', undefined, 'visible')];
+  await answer('running-picture');
+  await answer('running-scan');
+  assert.deepEqual(asked, ['running-picture', 'running-scan', 'visible-probe', 'normal-probe']);
+  release();
+  release();
+  await answer('visible-probe');
+  await answer('normal-probe');
+  assert.equal(out, 0, 'the second hold still applies');
+  another();
+  await tick();
+  assert.deepEqual(asked.slice(4), ['visible-strip', 'visible-picture']);
+  await answer('visible-strip');
+  await answer('visible-picture');
+  assert.deepEqual(asked.slice(6), ['normal-picture', 'scan-after-play']);
+  await answer('normal-picture');
+  await answer('scan-after-play');
+  await Promise.all([...running, ...probes, ...queued]);
+  assert.equal(most, MEDIA_IN_FLIGHT);
+});
+
+test('holds also cover idle page lines and recheck whether a picture is wanted on each resume', async () => {
+  asked.length = 0;
+  const page = (n: number) => `/media?what=frame&path=held-${n}.html`;
+  const scan = '/media?what=probe&path=held-scan.html';
+  const probe = '/media?what=probe&path=held-probe.html';
+  const release = holdMediaQueue();
+  let wanted = true;
+  const stale = mediaImage(page(0), () => wanted);
+  const shared = mediaImage(page(1), () => wanted);
+  const again = mediaImage(page(1));
+  const queued = [mediaImage(page(2)), mediaImage(page(3)), mediaFetch(scan, undefined, 'background')];
+  const active = mediaFetch(probe);
+  await tick();
+  assert.deepEqual(asked, [probe]);
+  await answer(probe);
+  wanted = false;
+  release();
+  assert.equal(await stale, null);
+  await tick();
+  assert.deepEqual(asked, [probe, scan, page(1), page(2)]);
+  const resume = holdMediaQueue();
+  await answer(page(1));
+  await answer(page(2));
+  await answer(scan);
+  assert.equal(out, 0);
+  resume();
+  await tick();
+  assert.equal(asked.at(-1), page(3));
+  await answer(page(3));
+  assert.deepEqual(await Promise.all([shared, again]), [true, true]);
+  await Promise.all([...queued, active]);
+});
+
+test('the library\'s own pictures: many at a time in the desktop app, in turn with the others in a browser', async () => {
+  const poster = (where: string, n: number) => `/api/library/file?path=community/v1/sticker/${where}-${n}/poster.png`;
+  asked.length = 0;
+  const few = [mediaImage(poster('browser', 1)), mediaImage(poster('browser', 2)), mediaImage(poster('browser', 3))];
+  await tick();
+  assert.equal(asked.length, MEDIA_IN_FLIGHT);
+  for (let n = 1; n <= 3; n++) await answer(poster('browser', n));
+  await Promise.all(few);
+  const page = globalThis as { window?: unknown };
+  try {
+    /* an app that does not say it takes as many is a browser in this */
+    page.window = { openfilmHost: {} };
+    asked.length = 0;
+    const two = [1, 2, 3].map((n) => mediaImage(poster('older', n)));
+    await tick();
+    assert.equal(asked.length, MEDIA_IN_FLIGHT);
+    for (let n = 1; n <= 3; n++) await answer(poster('older', n));
+    await Promise.all(two);
+    page.window = { openfilmHost: { manyConnections: true } };
+    asked.length = 0;
+    const many = Array.from({ length: LIBRARY_PICTURES_IN_FLIGHT + 4 }, (_, n) => mediaImage(poster('app', n)));
+    /* a file of the person's own still finds its place at once: another line */
+    const own = mediaImage('/api/saved/media?what=poster&path=saved/a.jpg');
+    await tick();
+    assert.equal(asked.length, LIBRARY_PICTURES_IN_FLIGHT + 1);
+    assert.equal(asked.at(-1), '/api/saved/media?what=poster&path=saved/a.jpg');
+    while (answers.size) await answer([...answers.keys()][0]!);
+    assert.ok((await Promise.all([...many, own])).every((had) => had === true));
+  } finally { delete page.window; }
 });

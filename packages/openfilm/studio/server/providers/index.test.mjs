@@ -3,27 +3,30 @@ import assert from 'node:assert/strict';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { chooseProvider, listProviders, shownChoices } from './index.mjs';
+import { takesNoKey } from './catalog.mjs';
+import { chooseProvider, listProviders, servicesReady, shownChoices } from './index.mjs';
 
 /* OpenFilm's service is asked what it offers: nowhere here (a port that refuses at once) */
 process.env.OPENFILM_API_URL ??= 'http://127.0.0.1:9';
 
-before(() => {
+before(async () => {
+  /* the services, from their plugins */
+  await servicesReady();
   /* this machine's own keys must not decide these */
   process.env.OPENFILM_HOME = mkdtempSync(join(tmpdir(), 'of-routing-'));
-  for (const name of ['ELEVENLABS_API_KEY', 'OPENAI_API_KEY', 'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'FAL_KEY', 'PEXELS_API_KEY', 'PIXABAY_API_KEY', 'BRAVE_API_KEY', 'TAVILY_API_KEY', 'GROQ_API_KEY', 'AZURE_SPEECH_KEY', 'DOUBAO_ASR_API_KEY', 'MIMO_API_KEY', 'KEENABLE_API_KEY']) delete process.env[name];
+  for (const name of ['ELEVENLABS_API_KEY', 'OPENAI_API_KEY', 'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'FAL_KEY', 'PEXELS_API_KEY', 'PIXABAY_API_KEY', 'BRAVE_API_KEY', 'TAVILY_API_KEY', 'GROQ_API_KEY', 'AZURE_SPEECH_KEY', 'DOUBAO_ASR_API_KEY', 'MIMO_API_KEY', 'KEENABLE_API_KEY', 'FIRECRAWL_API_KEY']) delete process.env[name];
 });
 
 const settings = (keys = {}, use = {}) => ({ keys, use, model: {} });
 const id = async (promise) => (await promise)?.id ?? null;
 
-test('the own-key providers, then Local services, in the order Settings lists them', () => {
-  assert.deepEqual(listProviders().map((p) => p.id), ['elevenlabs', 'inworld', 'cartesia', 'openai', 'google', 'fal', 'openrouter', 'pexels', 'pixabay', 'brave', 'tavily', 'groq', 'azure', 'doubao', 'mimo', 'keenable', 'openfilm', 'local']);
+test('the own-key providers, then Local services and ComfyUI, in the order Settings lists them', () => {
+  assert.deepEqual(listProviders().map((p) => p.id), ['elevenlabs', 'inworld', 'cartesia', 'openai', 'google', 'fal', 'openrouter', 'volcengine', 'pexels', 'pixabay', 'brave', 'tavily', 'groq', 'azure', 'doubao', 'dashscope', 'mimo', 'keenable', 'fishaudio', 'firecrawl', 'wikimedia-commons', 'nasa', 'internet-archive', 'openfilm', 'local', 'comfyui']);
 });
 
-test('each provider paid with a key of its own links its own pricing page; OpenFilm\'s service and Local services none', () => {
+test('each provider paid with a key of its own links its own pricing page; OpenFilm\'s service, Local services and the public collections none', () => {
   for (const p of listProviders()) {
-    if (p.signIn || p.ready) assert.equal(p.pricingUrl, undefined, p.id);
+    if (p.signIn || takesNoKey(p)) assert.equal(p.pricingUrl, undefined, p.id);
     else assert.match(p.pricingUrl ?? '', /^https:\/\//, p.id);
   }
 });
@@ -43,11 +46,11 @@ test('the person\'s choice serves while it can; a key gone serves nothing', asyn
 });
 
 test('voices always come from the provider that does voice-over, whatever else can list them', async () => {
-  const keys = { elevenlabs: 'xi-0123456789', openai: 'sk-0123456789' };
-  for (const use of [{ tts: 'openai' }, { tts: 'elevenlabs' }]) {
+  const keys = { elevenlabs: 'xi-0123456789', google: 'AIza-0123456789' };
+  for (const use of [{ tts: 'google' }, { tts: 'elevenlabs' }]) {
     assert.equal(await id(chooseProvider('voice', { settings: settings(keys, use) })), await id(chooseProvider('tts', { settings: settings(keys, use) })));
   }
-  assert.equal(await id(chooseProvider('voice', { via: 'openai', settings: settings(keys) })), 'openai');
+  assert.equal(await id(chooseProvider('voice', { via: 'google', settings: settings(keys) })), 'google');
 });
 
 test('--via names one: it must exist, do the verb and have a key, or it says why', async () => {
@@ -61,6 +64,9 @@ test('--via names one: it must exist, do the verb and have a key, or it says why
 test('a keyless provider serves nothing until the person connects it; connected without a key it serves with none', async () => {
   assert.equal(await id(chooseProvider('web-search', { settings: settings({}, { 'web-search': 'keenable' }) })), null);
   await assert.rejects(chooseProvider('web-fetch', { via: 'keenable', settings: settings() }), /Keenable is not connected.*no key needed.*KEENABLE_API_KEY/);
+  /* one that takes no key at all names no variable for it */
+  await assert.rejects(chooseProvider('image-search', { via: 'nasa', settings: settings() }), /NASA is not connected.*no key needed\.$/);
+  assert.equal(await id(chooseProvider('image-search', { settings: settings({ nasa: '' }, { 'image-search': 'nasa' }) })), 'nasa');
   const connected = settings({ keenable: '' }, { 'web-search': 'keenable' });
   assert.equal(await id(chooseProvider('web-search', { settings: connected })), 'keenable');
   assert.equal(await id(chooseProvider('web-fetch', { settings: connected })), 'keenable');

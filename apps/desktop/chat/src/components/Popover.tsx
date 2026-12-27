@@ -8,6 +8,7 @@ import React from 'react';
 import { createPortal } from 'react-dom';
 import { useChatMenu } from '@/lib/chat-menu';
 import { chatLayer } from '@/lib/chat-layer';
+import { onFocusLeft } from 'openfilm/studio-ui/lib/focus-left.ts';
 
 export function keepFocus(e: React.MouseEvent) {
   e.preventDefault();
@@ -40,6 +41,7 @@ export function Popover({
   children,
   placement = 'bottom',
   align = 'start',
+  anchorRef,
   insideRefs = EMPTY_INSIDE_REFS,
   bare = false,
 }: {
@@ -50,6 +52,8 @@ export function Popover({
   placement?: 'top' | 'bottom' | 'auto';
   /** end: the panel's right edge aligns with the trigger's (keeps triggers near the right edge on screen). */
   align?: 'start' | 'end';
+  /** The visible trigger when its margins extend it outside the wrapper. */
+  anchorRef?: React.RefObject<HTMLElement | null>;
   insideRefs?: Array<React.RefObject<HTMLElement | null>>;
   /** bare: no card styling on the panel (children draw their own, e.g. several cards side by side). */
   bare?: boolean;
@@ -60,7 +64,7 @@ export function Popover({
   const [panelStyle, setPanelStyle] = React.useState<React.CSSProperties | null>(null);
 
   const update = React.useCallback(() => {
-    const el = ref.current;
+    const el = anchorRef?.current ?? ref.current;
     if (!el) return;
     const r = el.getBoundingClientRect();
     const gap = 6;
@@ -95,7 +99,7 @@ export function Popover({
             overscrollBehavior: 'contain',
           }),
     });
-  }, [placement, align, bare]);
+  }, [placement, align, anchorRef, bare]);
 
   React.useLayoutEffect(() => {
     if (!open) {
@@ -152,11 +156,12 @@ export function Popover({
       latest.current.onOpenChange(false);
     };
     window.addEventListener('pointerdown', close, true);
-    window.addEventListener('blur', close);
+    /* a click into a frame or the app's Browser; not another app (a screenshot tool takes the focus) */
+    const stopLeft = onFocusLeft(() => latest.current.onOpenChange(false));
     window.addEventListener('keydown', onKey);
     return () => {
       window.removeEventListener('pointerdown', close, true);
-      window.removeEventListener('blur', close);
+      stopLeft();
       window.removeEventListener('keydown', onKey);
     };
   }, [open]);
@@ -166,19 +171,9 @@ export function Popover({
       <div
         ref={panelRef}
         data-popover-panel="true"
-        style={
-          bare
-            ? panelStyle
-            : {
-                minWidth: 140,
-                ...panelStyle,
-                background: 'var(--bg-raised)',
-                border: '1px solid var(--border-strong)',
-                borderRadius: 16,
-                boxShadow: '0 16px 40px -8px rgba(0,0,0,0.4), 0 4px 12px rgba(0,0,0,0.18)',
-                overflowY: 'auto',
-              }
-        }
+        /* not bare: the popup menu's card (Studio's globals.css .of-menu) */
+        className={bare ? undefined : 'of-menu'}
+        style={bare ? panelStyle : { minWidth: 140, ...panelStyle, overflowY: 'auto' }}
       >
         {children}
       </div>

@@ -1,21 +1,39 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { INSTRUCTIONS, STUDIO_REFERENCES, ownAgentPrompt } from './agents.mjs';
+import { ownAgentPrompt } from './agents.mjs';
+import { agentGuidance, catalogueLib } from './agent-context.mjs';
+import { agentTools } from './pi-config.mjs';
 
 const count = (text, part) => text.split(part).length - 1;
 
-test("the app's own agent's prompt is short: where it is and how it talks; how a film is made is in OpenFilm's skills", () => {
+test("the app's own agent's prompt is OpenFilm's system prompt for an agent in the app: where it is and how it talks; how any work is done is in the skills", () => {
   const prompt = ownAgentPrompt();
-  assert.ok(prompt.split(/\s+/).length < 300, 'a page, not the manual');
-  assert.ok(!prompt.includes('<manual>') && !prompt.includes('## film.html'), 'the manual is not carried: its skills are');
-  assert.ok(prompt.includes('`openfilm-edit`'));
-  assert.ok(!prompt.includes(INSTRUCTIONS), 'not the words for another agent');
-  assert.equal(count(prompt, STUDIO_REFERENCES), 1, 'how Studio is pointed at, once');
+  assert.ok(prompt.split(/\s+/).length < 500, 'a few lines');
+  for (const word of ['## film.html', 'window.film', '`edit`', 'openfilm film look', 'openfilm look', 'openfilm render', 'openfilm media get']) assert.ok(!prompt.includes(word), `nothing of one kind of work: ${word}`);
+  assert.equal(count(prompt, 'numbered links after their message'), 1, 'how Studio is pointed at, once: the system prompt says it');
   assert.equal(count(prompt, 'Reply in the language'), 1);
-  assert.match(prompt, /already open beside this chat/);
-  assert.ok(!prompt.includes('openfilm render'), 'the person exports from Studio');
+  assert.match(prompt, /Studio is open beside this chat/);
+  assert.match(prompt, /diagnostic copies.*OPENFILM_SCRATCH.*Never put them beside the project or open them in Studio/);
+  assert.match(prompt, /Read those a task needs, whole, before you start: `openfilm skill <name>…` prints them, several at once\./);
+  for (const word of ['npx', 'openfilm open']) assert.ok(!prompt.includes(word), `nothing a desktop agent never runs: ${word}`);
 });
 
-test('every agent is told how to point at Studio', () => {
-  assert.ok(INSTRUCTIONS.endsWith(STUDIO_REFERENCES));
+test('another agent has the same guidance, in its own system prompt or its first message: nothing of how a film is made, nothing it never runs here', async () => {
+  const { asRun } = await catalogueLib();
+  const guidance = agentGuidance(null, asRun);
+  assert.equal(guidance, ownAgentPrompt());
+  for (const word of ['window.film', 'openfilm look', 'npx', 'openfilm open', '#t=']) assert.ok(!guidance.includes(word), word);
+});
+
+test("the app's own agent's system prompt is one text, byte for byte, whatever its project, skills and plugins: they are told in the conversation", () => {
+  /* what a session is given (agents.mjs open: OPENFILM_PI's systemPrompt) takes nothing of the session */
+  assert.equal(ownAgentPrompt.length, 0, 'it is given nothing that could make it differ');
+  const a = ownAgentPrompt();
+  assert.equal(ownAgentPrompt(), a);
+  for (const word of ['openfilm-film', 'openfilm-edit', 'Read a skill after', 'plugins not on', '<skills>', '<cwd>', 'project_instructions']) assert.ok(!a.includes(word), word);
+});
+
+test("the app's own agent has five tools, the same in every session: a plugin's actions, the browser and the connectors are commands", () => {
+  assert.deepEqual(agentTools('darwin'), ['read', 'bash', 'edit', 'write', 'ask']);
+  assert.deepEqual(agentTools('win32'), ['read', 'powershell', 'edit', 'write', 'ask']);
 });

@@ -26,9 +26,10 @@ import {
 } from '@openfilm/shared';
 import type { Turn } from '@openfilm/shared';
 import type { Balance } from '@/lib/balance';
-import { chatTurns, putChatTurn, type SavedTurn } from '@/lib/chat-store';
+import { chatTurns, putChatTurn, readableTranscript, type SavedTurn } from '@/lib/chat-store';
 import { withConversationSoFar } from '@/lib/conversation-so-far';
 import { app } from '../app-bridge';
+import { withLocalReferences } from '../studio-refs';
 import { translate } from '@/i18n';
 import { isEmptyBackgroundTurn, opensUnprompted } from '@/lib/unprompted';
 import { baseName, titleFile } from '@/lib/step-file';
@@ -37,12 +38,14 @@ import {
   desktopBridge,
   type LocalAgentAnswer,
   type LocalAgentEvent,
+  type LocalAgentFailure,
   type LocalAgentId,
   type LocalAgentRunningTurn,
   type LocalAgentTurnMeta,
   type LocalAgentQuestion,
   type LocalAgentSessionInfo,
   type PromptImage,
+  type LocalStall,
 } from '@/lib/desktop-bridge';
 
 /** These turns exist only on this machine: anything that would ask the server about an id must recognize them and skip it. */
@@ -276,8 +279,10 @@ export interface LocalRunState {
   /** A permission request waiting for the user's answer, or null. */
   permission: { requestId: string; title: string; options: Array<{ optionId: string; name: string; kind: string }> } | null;
   /** The question it asked the user (Claude Code's AskUserQuestion, Codex's request_user_input), waiting for an answer, or null. */
-  question: { requestId: string; callId: string; questions: LocalAgentQuestion[] } | null;
+  question: { requestId: string; callId: string; questions: LocalAgentQuestion[]; closed?: boolean } | null;
   error: string | null;
+  /** live timeout state: drawn as one compact status row in place of StatusLine (not the big Notice card) */
+  stall: LocalStall | null;
   /** the service the app's own agent runs on had no balance left for this turn (lib/balance); then `error` is null */
   balance: Balance | null;
 }
@@ -287,16 +292,28 @@ type Listener = () => void;
 /** One local agent turn: the transcript and some state, both external stores, so only subscribers re-render. */
 export class LocalAgentTurn {
   items: TranscriptItem[] = [];
-  state: LocalRunState = { thinking: false, revision: 0, permission: null, question: null, error: null, balance: null };
+  state: LocalRunState = { thinking: false, revision: 0, permission: null, question: null, error: null, balance: null, stall: null };
   private listeners = new Set<Listener>();
   private part = 0;
   private lastWasText = false;
+  interrupted = false;
   /* Each paragraph accumulates its full text here. The panel's merge (mergeStreamText) is made for whole
      snapshots and drops a chunk already present in the text as a repeat, so a lone space in ACP's small
      deltas could vanish ("the5-second"). Handing over the whole paragraph, it is taken as is. */
   private partText = new Map<number, string>();
 
-  constructor(readonly turnId: string, readonly agent: LocalAgentId, readonly turnNo: number) {}
+  constructor(readonly turnId: string, readonly agent: LocalAgentId, readonly turnNo: number, saved: TranscriptItem[] = []) {
+    this.items = saved;
+    for (const item of saved) {
+      const part = /^text:\d+:(\d+)$/.exec(item.id);
+      if (part) this.part = Math.max(this.part, Number(part[1]) + 1);
+      const thought = /^thought:\d+:(\d+)$/.exec(item.id);
+      if (thought) this.thoughtNo = Math.max(this.thoughtNo, Number(thought[1]));
+    }
+    this.recoveryPrefix = saved.length ? `resume-${saved.length}:` : '';
+  }
+
+  private readonly recoveryPrefix: string;
 
   readonly store: LocalTranscriptStore = {
     get: () => this.items,
@@ -321,6 +338,9 @@ export class LocalAgentTurn {
   apply(update: AcpUpdate): void {
     this.lastEventAt = Date.now();
     const kind = update.sessionUpdate;
+    if (this.recoveryPrefix && (kind === 'tool_call' || kind === 'tool_call_update') && update.toolCallId != null) {
+      update = { ...update, toolCallId: this.recoveryPrefix + String(update.toolCallId) };
+    }
     const closed = kind !== 'agent_thought_chunk' && this.closeThought();
     if (kind === 'tool_call' || kind === 'agent_thought_chunk' || kind === 'plan' || kind === 'notice') {
       if (this.lastWasText) this.part += 1;
@@ -432,7 +452,7 @@ export class LocalAgentTurn {
         content: String(entry.content).trim(),
         status: entry.status === 'completed' || entry.status === 'in_progress' ? entry.status : 'pending',
       }));
-    const id = `plan:${this.turnNo}`;
+    const id = `plan:${this.turnNo}:${this.recoveryPrefix}`;
     if (this.items.some((item) => item.id === id)) this.patchItem(id, { plan });
     else if (plan.length) this.items = [...this.items, { id, kind: 'plan', plan, turnNo: this.turnNo, pending: false, startedAt: Date.now() }];
     this.emit();
@@ -443,7 +463,14 @@ export class LocalAgentTurn {
    * is not part of the reply, so it gets its own row.
    */
   private agentNotice(update: AcpUpdate): void {
-    const { title, description } = update as { title?: unknown; description?: unknown };
+    const { title, description, _meta } = update as {
+      title?: unknown; description?: unknown; _meta?: { openfilm?: { noticeKey?: unknown } };
+    };
+    const noticeKey = _meta?.openfilm?.noticeKey;
+    if (noticeKey === 'composer.modelTimeoutRetry' || noticeKey === 'composer.modelConnectionRetry') {
+      this.notice(noticeKey);
+      return;
+    }
     const text = [title, description]
       .filter((s): s is string => typeof s === 'string' && s.trim() !== '')
       .map((s) => s.trim())
@@ -484,19 +511,32 @@ export class LocalAgentTurn {
    * A note the platform leaves in this turn (`noticeKey` is an i18n key), such as an attachment that could
    * not be put in the project folder. One per key.
    */
-  notice(noticeKey: string): void {
-    const id = `notice:${this.turnNo}:${noticeKey}`;
+  notice(noticeKey: string, detail?: string): void {
+    const id = `notice:${this.turnNo}:${this.recoveryPrefix}${noticeKey}`;
     if (this.items.some((item) => item.id === id)) return;
-    this.items = [...this.items, { id, kind: 'notice', noticeKey, turnNo: this.turnNo, pending: false, startedAt: Date.now() }];
+    this.items = [...this.items, { id, kind: 'notice', noticeKey, detail, turnNo: this.turnNo, pending: false, startedAt: Date.now() }];
     this.emit();
   }
 
   /** Ends the turn: finalizes any text and acts still open. */
-  seal(): void {
+  seal(stall?: LocalStall): void {
     this.closeThought();
-    this.items = this.items.map((item) => (item.pending ? { ...item, pending: false } : item));
-    this.state = { ...this.state, thinking: false, permission: null, question: null };
+    this.items = this.items.map((item) => {
+      if (item.ask?.status === 'closed') return { ...item, pending: false, ask: { ...item.ask, status: undefined } };
+      return item.pending ? { ...item, pending: false } : item;
+    });
+    /* A cancellation request can race a normal answer. Only a confirmed timeout leaves the row. */
+    const finalStall = stall && !this.interrupted
+      ? { ...stall, phase: 'stopped' as const, manualStopped: this.state.stall?.manualStopped }
+      : null;
+    this.state = { ...this.state, thinking: false, permission: null, question: null, stall: finalStall };
     this.emit();
+  }
+
+  interrupt(): void {
+    if (this.interrupted) return;
+    this.interrupted = true;
+    this.seal();
   }
 
   /**
@@ -508,6 +548,7 @@ export class LocalAgentTurn {
     const first = questions[0];
     if (!first) return;
     const ask = { question: first.question, options: first.options };
+    if (toolCallId != null) toolCallId = this.recoveryPrefix + toolCallId;
     const existing = toolCallId != null && this.items.some((item) => item.id === `act:${toolCallId}`);
     const callId = existing ? toolCallId! : `ask:${requestId}`;
     this.closeThought();
@@ -526,6 +567,28 @@ export class LocalAgentTurn {
     }
     if (this.synthetic.has(callId)) this.items = reduceTranscript(this.items, { type: 'agent-act-done', callId });
     this.state = { ...this.state, question: null };
+    this.emit();
+  }
+
+  /** The card's x: closes the card here only, so the agent stays waiting for a reply from the person. */
+  closeQuestion(): void {
+    const q = this.state.question;
+    if (!q || q.closed) return;
+    const id = `act:${q.callId}`;
+    const item = this.items.find((entry) => entry.id === id);
+    if (item?.ask) this.patchItem(id, { ask: { ...item.ask, status: 'closed' as const } });
+    this.items = reduceTranscript(this.items, { type: 'agent-act-done', callId: q.callId });
+    this.state = { ...this.state, question: { ...q, closed: true } };
+    this.emit();
+  }
+
+  resumeQuestion(): void {
+    const q = this.state.question;
+    if (!q?.closed) return;
+    const id = `act:${q.callId}`;
+    const item = this.items.find((entry) => entry.id === id);
+    if (item?.ask) this.patchItem(id, { pending: true, endedAt: undefined, ask: { ...item.ask, status: undefined } });
+    this.state = { ...this.state, question: { ...q, closed: false } };
     this.emit();
   }
 
@@ -553,26 +616,6 @@ const sessions = new Map<string, LiveSession>();
  */
 export function forgetLocalAgentSessions(agent: LocalAgentId): void {
   for (const [k, s] of sessions) if (s.agent === agent) sessions.delete(k);
-}
-/* ── how full the agent's context is (ACP usage_update): tokens in the conversation now, of its context window, as
-   the agent's own chat shows it. By session: each conversation has its own. ── */
-
-export interface AgentContext { used: number; size: number }
-
-const contextByKey = new Map<string, AgentContext>();
-const contextListeners = new Set<() => void>();
-const tellContext = () => { for (const listener of contextListeners) listener(); };
-
-/** How full the agent's context is in this conversation, once its session has said; null before. */
-export function useAgentContext(projectId: string, conversation: string, agent: LocalAgentId): AgentContext | null {
-  return React.useSyncExternalStore(
-    (listener) => { contextListeners.add(listener); return () => { contextListeners.delete(listener); }; },
-    () => {
-      const session = sessions.get(`${projectId}:${conversation}:${agent}`);
-      return session ? contextByKey.get(session.key) ?? null : null;
-    },
-    () => null,
-  );
 }
 
 /* ── the agent working with nobody having written: a background task of its own that ended after its turn (a
@@ -663,7 +706,7 @@ function dispatch(turn: LocalAgentTurn, event: Record<string, unknown> & { kind:
 }
 
 /** Recovered turns (see recoverLocalAgentTurns) wait on the shell's `done` for their key. */
-const doneWaiters = new Map<string, (result: { ok: true; stopReason: string } | { ok: false; error: string; balance?: Balance }) => void>();
+const doneWaiters = new Map<string, (result: { ok: true; stopReason: string } | LocalAgentFailure) => void>();
 /** what to do when a turn's first event comes: the agent has the message (runLocalAgentTurn's `onStarted`) */
 const startedHooks = new Map<LocalAgentTurn, () => void>();
 const started = (turn: LocalAgentTurn) => { const hook = startedHooks.get(turn); startedHooks.delete(turn); hook?.(); };
@@ -682,29 +725,40 @@ function listen(): void {
       return;
     }
     if (event.kind === 'update' && event.update.sessionUpdate === 'usage_update') {
-      const { used, size, _meta } = event.update as { used?: unknown; size?: unknown; _meta?: Record<string, unknown> };
-      if (typeof used === 'number' && typeof size === 'number' && size > 0) { contextByKey.set(event.key, { used, size }); tellContext(); }
+      const { _meta } = event.update as { _meta?: Record<string, unknown> };
       /* the agent's result for work it took up by itself (Claude Code says where it came from): that turn is done */
       const origin = _meta?.['_claude/origin'] as { kind?: unknown } | undefined;
       if (origin && origin.kind !== 'human' && unprompted.has(event.key)) endUnprompted(event.key);
       return;
     }
     const turn = turnByKey.get(event.key);
+    if (event.kind === 'stalled') {
+      if (turn && !turn.interrupted) turn.patch({ stall: { phase: 'stopping', step: event.step, waitedMs: event.waitedMs, timeoutMs: event.timeoutMs, agentLabel: event.agentLabel } });
+      return;
+    }
     if (event.kind === 'done') {
+      if (event.sessionClosed) for (const [id, session] of sessions) if (session.key === event.key) sessions.delete(id);
       const waiter = doneWaiters.get(event.key);
       if (waiter) {
         doneWaiters.delete(event.key);
-        waiter(event.ok ? { ok: true, stopReason: event.stopReason ?? 'end_turn' }
-          : { ok: false, error: event.error ?? 'The agent stopped.', ...(event.balance ? { balance: event.balance } : {}) });
+        waiter(event.ok ? { ok: true, stopReason: event.stopReason ?? 'end_turn' } : event);
       }
       return;
     }
     if (event.kind === 'exit') {
       endUnprompted(event.key);
       for (const [k, s] of sessions) if (s.key === event.key) sessions.delete(k);
-      if (turn && !turn.state.error) turn.patch({ error: 'The agent stopped unexpectedly.' });
+      if (turn && !turn.interrupted && !turn.state.error && !turn.state.stall) {
+        turn.seal();
+        turn.patch({ error: 'The agent stopped unexpectedly.' });
+      }
       const waiter = doneWaiters.get(event.key);
       if (waiter) { doneWaiters.delete(event.key); waiter({ ok: false, error: 'The agent stopped unexpectedly.' }); }
+      return;
+    }
+    if (turn?.interrupted) {
+      if (event.kind === 'permission') void bridge.answerPermission(event.key, event.requestId, null);
+      else if (event.kind === 'question') void bridge.answerQuestion?.(event.key, event.requestId, null);
       return;
     }
     if (turn && unprompted.has(event.key)) stillUnprompted(event.key);
@@ -737,13 +791,13 @@ export function localAgentTurn(turnId: string): LocalAgentTurn | null {
 }
 
 /** Opens a turn: registered first, so the project page can subscribe the moment it shows the turn. */
-export function createLocalAgentTurn(turnId: string, agent: LocalAgentId, turnNo = 0): LocalAgentTurn {
-  const turn = new LocalAgentTurn(turnId, agent, turnNo);
+export function createLocalAgentTurn(turnId: string, agent: LocalAgentId, turnNo = 0, saved?: TranscriptItem[]): LocalAgentTurn {
+  const turn = new LocalAgentTurn(turnId, agent, turnNo, saved);
   turns.set(turnId, turn);
   return turn;
 }
 
-const IDLE: LocalRunState = { thinking: false, revision: 0, permission: null, question: null, error: null, balance: null };
+const IDLE: LocalRunState = { thinking: false, revision: 0, permission: null, question: null, error: null, balance: null, stall: null };
 const NOOP_SUB = () => () => {};
 
 /**
@@ -768,6 +822,8 @@ export async function runLocalAgentTurn({
   projectId,
   conversation,
   resume = null,
+  renewForSources = false,
+  localSources,
   agent,
   cwd,
   text,
@@ -776,20 +832,26 @@ export async function runLocalAgentTurn({
   onSessionInfo,
   onOptions,
   onStarted,
+  onDispatch,
   meta,
   images,
+  isStopped,
 }: {
   projectId: string;
   /** the chat's conversation: each has its own session of the agent's */
   conversation: string;
   /** the agent's own id of this conversation, from a turn before (ProjectSessionItem.agentSessions) */
   resume?: string | null;
+  /** Refresh legacy Codex instructions, carrying recent history into the replacement session. */
+  renewForSources?: boolean;
+  localSources?: string;
   agent: LocalAgentId;
   cwd: string;
   text: string;
   turn: LocalAgentTurn;
   /** the pictures of the message's references, for an agent that takes pictures */
   images?: PromptImage[];
+  isStopped?: () => boolean;
   /** Handed to the shell with the prompt: what a reloaded page needs to put this turn back. */
   meta?: LocalAgentTurnMeta;
   /** Options the user picked in the model menu (configId → value), set one by one once the session is open. */
@@ -798,6 +860,7 @@ export async function runLocalAgentTurn({
   onOptions?: (options: LocalAgentSessionInfo['configOptions']) => void;
   /** Called once the agent has the message: its first event of the turn, or the turn's end without one. */
   onStarted?: () => void;
+  onDispatch?: () => void;
 }): Promise<{ stopReason: string; lastTurnId: string }> {
   const bridge = desktopBridge()?.localAgents;
   if (!bridge) throw new Error('This needs the OpenFilm Mac app.');
@@ -808,20 +871,27 @@ export async function runLocalAgentTurn({
 
   const sessionKey = `${projectId}:${conversation}:${agent}`;
   let session = sessions.get(sessionKey);
-  if (!session || session.cwd !== cwd) {
-    const started = await bridge.start(agent, cwd, resume, meta);
+  if (!session || session.cwd !== cwd || renewForSources) {
+    const started = await bridge.start(agent, cwd, renewForSources ? null : resume, meta);
     if (!started.ok) {
       throw Object.assign(new Error(started.error), { code: started.code, install: started.install });
     }
+    if (renewForSources && session && session.key !== started.key) await bridge.close(session.key).catch(() => {});
     session = { key: started.key, agent, cwd, info: started.info, projectId, conversation };
     sessions.set(sessionKey, session);
-    tellContext();
-    onSessionInfo?.(started.info);
     /* its session of this conversation not taken up again: a new one, told what was said so far, and the person told */
     if (resume && (!started.info.resumed || started.info.sessionId !== resume)) {
-      text = withConversationSoFar(loadLocalAgentTurns(projectId, conversation).filter((x) => x.turn.id !== turn.turnId), text);
-      turn.notice('agent.sessionNotResumed');
+      if (meta?.recovery && !meta.handoff) {
+        sessions.delete(sessionKey);
+        await bridge.close(started.key).catch(() => {});
+        startedHooks.delete(turn);
+        if (current === turn) current = null;
+        throw new Error(translate('composer.recoveryUnavailable'));
+      }
+      if (!meta?.handoff) text = withConversationSoFar(loadLocalAgentTurns(projectId, conversation).filter((x) => x.turn.id !== turn.turnId), text);
+      turn.notice(renewForSources ? 'agent.localSourcesReady' : 'agent.sessionNotResumed');
     }
+    onSessionInfo?.(started.info);
   }
   /* a turn the agent was working on by itself ends as the person writes */
   endUnprompted(session.key);
@@ -835,7 +905,9 @@ export async function runLocalAgentTurn({
   const key = session.key;
   /* A message sent while it ran may have joined this turn. */
   const last = () => turnByKey.get(key) ?? turn;
+  let stall: LocalStall | undefined;
   try {
+    if (isStopped?.()) return { stopReason: 'cancelled', lastTurnId: turn.turnId };
     const setOption = async ([configId, value]: [string, unknown]) => {
       const option = live.info.configOptions?.find((o) => o.id === configId);
       if (!option) return;
@@ -860,22 +932,28 @@ export async function runLocalAgentTurn({
     for (const entry of picked.filter(isModel)) await setOption(entry);
     for (const entry of picked.filter((entry) => !isModel(entry))) await setOption(entry);
     onOptions?.(live.info.configOptions);
+    if (isStopped?.()) return { stopReason: 'cancelled', lastTurnId: turn.turnId };
 
-    /* where it is and how to work (the project, the `openfilm` manual, Studio already open) it was told when the
-       session started (apps/desktop src/agents.mjs INSTRUCTIONS): the message goes as the person wrote it */
-    const r = await bridge.prompt(key, text, meta, images?.length ? images : undefined);
+    /* where it is and how to work, the skills given and what changed since, the app tells it with the message (apps/desktop
+       src/agent-context.mjs): the message goes as the person wrote it */
+    onDispatch?.();
+    const r = await bridge.prompt(key, withLocalReferences(text, localSources), meta, images?.length ? images : undefined);
     /* The answer to the prompt can overtake its last updates (the closing words of its reply): stop
        listening only once they have stopped coming, or the saved reply ends mid-sentence. */
-    await drain(last());
-    if (!r.ok) throw Object.assign(new Error(r.error), { lastTurnId: last().turnId }, r.balance ? { balance: r.balance } : {});
+    if (!last().interrupted) await drain(last());
+    if (r.sessionClosed && sessions.get(sessionKey)?.key === key) sessions.delete(sessionKey);
+    if (!r.ok) {
+      stall = r.stall;
+      throw Object.assign(new Error(r.error), { lastTurnId: last().turnId, code: r.code, stall, balance: r.balance, modelConnection: r.modelConnection });
+    }
     started(turn);
     turn.model = last().model = r.model ?? null;
     return { stopReason: r.stopReason, lastTurnId: last().turnId };
   } finally {
     startedHooks.delete(turn);
     const ended = last();
-    turn.seal();
-    ended.seal();
+    if (turn !== ended) turn.seal();
+    ended.seal(stall);
     turnByKey.delete(key);
     turnEndedAt.set(key, Date.now());
     if (current === turn || current === ended) current = null;
@@ -903,7 +981,7 @@ export async function steerLocalAgentTurn(fromTurnId: string, next: LocalAgentTu
   const key = [...turnByKey].find(([, t]) => t.turnId === fromTurnId)?.[0];
   if (!bridge?.steer || !key) return false;
   turns.set(next.turnId, next);
-  const r = await bridge.steer(key, text, images?.length ? images : undefined).catch(() => null);
+  const r = await bridge.steer(key, text, images?.length ? images : undefined, next.turnId).catch(() => null);
   const from = turnByKey.get(key);
   if (!r?.ok || !from || from.turnId !== fromTurnId) return false;
   await drain(from, 150, 1000);
@@ -918,7 +996,7 @@ export interface RecoveredLocalTurn {
   meta: LocalAgentTurnMeta;
   turn: LocalAgentTurn;
   /** Settles when the agent finishes (at once when it already had). */
-  finished: Promise<{ ok: true; stopReason: string } | { ok: false; error: string; balance?: Balance }>;
+  finished: Promise<{ ok: true; stopReason: string } | LocalAgentFailure>;
   /** The shell may forget it: the page has saved it. */
   ack(): void;
 }
@@ -940,17 +1018,25 @@ export async function recoverLocalAgentTurns(projectId: string): Promise<Recover
   try { held = await bridge.running(); } catch { return []; }
   const out: RecoveredLocalTurn[] = [];
   for (const r of held) {
-    const meta = r.meta;
+    const meta = r.stopping
+      ? { ...r.meta, turn: { ...(r.meta.turn as Turn), status: 'cancelled', cancelReason: 'user' } }
+      : r.meta;
     if (!meta?.turnId || meta.projectId !== projectId || recovered.has(meta.turnId) || turns.has(meta.turnId)) continue;
     recovered.add(meta.turnId);
-    const turn = new LocalAgentTurn(meta.turnId, r.agent, meta.turnNo ?? 0);
+    const saved = meta.recovery && chatTurns(projectId).find((entry) => entry.turn.id === meta.turnId);
+    const previous = saved ? readableTranscript(saved.items).slice(0, meta.recoveryItems ?? 0) : undefined;
+    const turn = new LocalAgentTurn(meta.turnId, r.agent, meta.turnNo ?? 0, previous);
+    if (meta.resumedWith) turn.notice('composer.resumedWith', meta.resumedWith);
     turns.set(meta.turnId, turn);
     for (const event of r.events) dispatch(turn, event);
+    if (r.stopping) turn.interrupt();
     const sessionKey = `${projectId}:${meta.sessionId}:${r.agent}`;
-    if (!sessions.has(sessionKey)) sessions.set(sessionKey, { key: r.key, agent: r.agent, cwd: r.cwd, projectId, conversation: meta.sessionId, info: { sessionId: '', agentInfo: null, authMethods: [], mcp: true, models: null, modes: null, configOptions: null } });
+    if (r.info && !sessions.has(sessionKey)) {
+      sessions.set(sessionKey, { key: r.key, agent: r.agent, cwd: r.cwd, projectId, conversation: meta.sessionId, info: r.info });
+    }
     let finished: RecoveredLocalTurn['finished'];
     if (r.done) {
-      turn.seal();
+      turn.seal(r.done.ok ? undefined : r.done.stall);
       finished = Promise.resolve(r.done);
     } else {
       turnByKey.set(r.key, turn);
@@ -963,8 +1049,8 @@ export async function recoverLocalAgentTurns(projectId: string): Promise<Recover
           if (done && doneWaiters.get(r.key) === resolve) { doneWaiters.delete(r.key); resolve(done); }
         }, () => {});
       }).then(async (result) => {
-        await drain(turn);
-        turn.seal();
+        if (!turn.interrupted) await drain(turn);
+        turn.seal(result.ok ? undefined : result.stall);
         turnByKey.delete(r.key);
         if (current === turn) current = null;
         return result as Awaited<RecoveredLocalTurn['finished']>;
@@ -988,13 +1074,30 @@ async function drain(turn: LocalAgentTurn, quietMs = 300, maxMs = 3000): Promise
 export async function cancelLocalAgentTurn(turnId: string): Promise<void> {
   const bridge = desktopBridge()?.localAgents;
   const turn = turns.get(turnId);
-  if (!bridge || !turn) return;
+  if (!turn) return;
+  turn.interrupt();
+  if (!bridge) return;
   for (const [key, t] of turnByKey) {
     if (t !== turn) continue;
     /* a turn the agent started by itself has no prompt of the page's to end it: it ends here, and the agent is told */
-    if (unprompted.get(key)?.turn === turn) endUnprompted(key, 'cancelled');
-    await bridge.cancel(key);
+    const background = unprompted.get(key)?.turn === turn;
+    if (background) endUnprompted(key, 'cancelled');
+    await bridge.cancel(key, background ? undefined : turnId);
   }
+}
+
+/** End the grace period early. Wait for the prompt to settle before offering retry. */
+export async function disconnectStalledSession(turnId: string): Promise<void> {
+  const bridge = desktopBridge()?.localAgents;
+  const turn = turns.get(turnId);
+  const stall = turn?.state.stall;
+  if (!turn || stall?.phase !== 'stopping' || stall.manualStopped) return;
+  let key: string | null = null;
+  for (const [k, t] of turnByKey) if (t === turn) key = k;
+  if (!key) return;
+  turn.patch({ stall: { ...stall, manualStopped: true } });
+  for (const [id, s] of sessions) if (s.key === key) sessions.delete(id);
+  if (bridge) await bridge.close(key).catch(() => {});
 }
 
 export async function answerLocalAgentPermission(turnId: string, optionId: string | null): Promise<void> {
@@ -1031,16 +1134,18 @@ export async function answerLocalAgentQuestion(turnId: string, answers: Record<s
   turn.answered(pending.callId, said || null);
 }
 
+/**
+ * Closes the question card without answering it: no answer goes to the shell, so the agent's question stays open
+ * until the person resumes the card or interrupts the turn.
+ */
+export function closeLocalAgentQuestion(turnId: string): void {
+  turns.get(turnId)?.closeQuestion();
+}
+
 /* ── The record ──
    These turns are not stored on the server, so their text and process are saved with the project
-   (lib/chat-store.ts: the project's .film/chat) and put back in the conversation when the project
+   (lib/chat-store.ts: the project's .openfilm/chat) and put back in the conversation when the project
    reopens. Only finished turns are saved. */
-
-type SavedLocalTurn = SavedTurn;
-
-function readSaved(projectId: string): SavedLocalTurn[] {
-  return chatTurns(projectId).filter((x): x is SavedLocalTurn => Boolean(x?.turn?.id && Array.isArray(x.items)));
-}
 
 export function saveLocalAgentTurn(projectId: string, turn: Turn, items: TranscriptItem[]): void {
   putChatTurn(projectId, { turn, items });
@@ -1048,7 +1153,7 @@ export function saveLocalAgentTurn(projectId: string, turn: Turn, items: Transcr
 
 /** A turn the person undid: kept (its log stays), out of the conversation from now on. */
 export function undoLocalAgentTurn(projectId: string, turnId: string): void {
-  const saved = readSaved(projectId).find((x) => x.turn.id === turnId);
+  const saved = chatTurns(projectId).find((x) => x.turn.id === turnId);
   if (saved) putChatTurn(projectId, { turn: { ...saved.turn, undone: true } as Turn, items: saved.items });
 }
 const undoneTurn = (turn: Turn) => (turn as Turn & { undone?: unknown }).undone === true;
@@ -1068,13 +1173,16 @@ const ACTIVE_STATUSES = new Set<Turn['status']>(['generating', 'failing', 'cance
  * and the next message goes on from there. One the agent started by itself and ended with nothing in it is left out,
  * and one the person undid.
  */
-export function loadLocalAgentTurns(projectId: string, sessionId: string | null): SavedLocalTurn[] {
+export function loadLocalAgentTurns(projectId: string, sessionId: string | null): SavedTurn[] {
   if (typeof window === 'undefined') return [];
-  return readSaved(projectId)
-    .filter((x) => (!sessionId || x.turn.sessionId === sessionId) && !isEmptyBackgroundTurn(x.turn, x.items) && !undoneTurn(x.turn))
-    .map((x) => (ACTIVE_STATUSES.has(x.turn.status) && !runningTurns.has(x.turn.id)
-      ? { ...x, turn: { ...x.turn, status: 'error' as const, error: INTERRUPTED } }
-      : x));
+  return chatTurns(projectId)
+    .filter(({ turn }) => (!sessionId || turn.sessionId === sessionId) && !undoneTurn(turn))
+    .map(({ turn, items }) => {
+      if (typeof turn.prompt !== 'string') turn = { ...turn, prompt: '' };
+      if (ACTIVE_STATUSES.has(turn.status) && !runningTurns.has(turn.id)) turn = { ...turn, status: 'error', error: INTERRUPTED };
+      return { turn, items: readableTranscript(items) };
+    })
+    .filter(({ turn, items }) => !isEmptyBackgroundTurn(turn, items));
 }
 
 /**
@@ -1092,15 +1200,25 @@ export async function recoverLoggedTurns(projectId: string): Promise<number> {
     const prompt = events.find((e) => e.kind === 'prompt') as { meta?: LocalAgentTurnMeta; agent?: LocalAgentId } | undefined;
     const meta = prompt?.meta;
     if (!meta?.turn || !meta.sessionId) continue;
-    const turn = new LocalAgentTurn(turnId, meta.agent ?? prompt?.agent ?? 'claude', meta.turnNo ?? 0);
-    for (const event of events) if (event.kind === 'update' || event.kind === 'question' || event.kind === 'permission') dispatch(turn, event);
+    let latest = meta;
+    let turn = new LocalAgentTurn(turnId, meta.agent ?? prompt?.agent ?? 'claude', meta.turnNo ?? 0);
+    for (const event of events) {
+      if (event.kind === 'resume') {
+        const resumed = event.meta as LocalAgentTurnMeta | undefined;
+        if (!resumed?.turn) continue;
+        turn.seal();
+        latest = resumed;
+        turn = new LocalAgentTurn(turnId, resumed.agent, resumed.turnNo, turn.items);
+        if (resumed.resumedWith) turn.notice('composer.resumedWith', resumed.resumedWith);
+      } else if (event.kind === 'update' || event.kind === 'question' || event.kind === 'permission') dispatch(turn, event);
+    }
     turn.seal();
-    const done = [...events].reverse().find((e) => e.kind === 'done') as { ok?: boolean; stopReason?: string; error?: string; t: number } | undefined;
-    const patch: Partial<Turn> = !done ? { status: 'error', error: INTERRUPTED }
-      : done.ok === false ? { status: 'error', error: String(done.error ?? INTERRUPTED) }
-        : done.stopReason === 'cancelled' ? { status: 'cancelled' } : { status: 'ready' };
+    const done = [...events].reverse().find((e) => e.kind === 'done') as ({ ok: true; stopReason?: string } | LocalAgentFailure) | undefined;
+    const patch = !done ? { status: 'error' as const, error: INTERRUPTED }
+      : done.ok === false ? { status: 'error' as const, error: String(done.error ?? INTERRUPTED), modelConnection: done.modelConnection }
+        : done.stopReason === 'cancelled' ? { status: 'cancelled' as const } : { status: 'ready' as const };
     const last = events.at(-1)?.t;
-    putChatTurn(projectId, { turn: { ...(meta.turn as Turn), ...patch, ...(last ? { updatedAt: new Date(last).toISOString() } : {}) }, items: turn.items });
+    putChatTurn(projectId, { turn: { ...(latest.turn as Turn), ...patch, ...(last ? { updatedAt: new Date(last).toISOString() } : {}) }, items: turn.items });
     made += 1;
   }
   return made;
@@ -1141,6 +1259,19 @@ export function finishRunningLocalTurn(id: string): RunningLocalTurn | null {
   return entry;
 }
 
+/** The transport and chat record settle before a new prompt can use the same conversation. */
+export function waitForRunningLocalTurn(id: string): Promise<void> {
+  if (!runningTurns.has(id)) return Promise.resolve();
+  return new Promise((resolve) => {
+    const check = () => {
+      if (runningTurns.has(id)) return;
+      runningListeners.delete(check);
+      resolve();
+    };
+    runningListeners.add(check);
+  });
+}
+
 export function runningLocalTurns(projectId?: string): RunningLocalTurn[] {
   return projectId ? runningSnapshot.filter((r) => r.projectId === projectId) : runningSnapshot;
 }
@@ -1151,6 +1282,24 @@ export function useRunningLocalTurns(): RunningLocalTurn[] {
     () => runningSnapshot,
     () => runningSnapshot,
   );
+}
+
+/**
+ * The conversations of these running turns that wait on the person: a permission or a question asked of them. Told
+ * again only when that changes (each turn's store also changes with every word streamed).
+ */
+export function useWaitingLocalTurns(list: readonly RunningLocalTurn[]): ReadonlySet<string> {
+  const read = React.useCallback(() => list
+    .filter((r) => { const state = localAgentTurn(r.id)?.state; return Boolean(state?.permission || state?.question); })
+    .map((r) => r.sessionId).sort().join('\n'), [list]);
+  const [key, setKey] = React.useState(read);
+  React.useEffect(() => {
+    const check = () => setKey(read());
+    check();
+    const stops = list.map((r) => localAgentTurn(r.id)?.store.subscribe(check));
+    return () => { for (const stop of stops) stop?.(); };
+  }, [list, read]);
+  return React.useMemo(() => new Set(key ? key.split('\n') : []), [key]);
 }
 
 /* A turn ended: subscribers can notify the person */

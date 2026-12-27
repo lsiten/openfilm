@@ -100,6 +100,8 @@ export function applicationMenuTemplate({ productName, packaged, language = 'en'
         { type: 'separator' },
         { label: say('closeTab'), accelerator: 'CmdOrCtrl+W', click: () => tabs.close() },
         { label: say('reopenClosedTab'), accelerator: 'CmdOrCtrl+Shift+T', click: () => tabs.reopen() },
+        /* Windows and Linux: quitting, as the app menu's Quit on a Mac (× may keep it running in the taskbar's corner) */
+        ...(!mac ? [{ type: 'separator' }, { role: 'quit', label: say('quit'), accelerator: 'Ctrl+Q' }] : []),
       ],
     },
     { label: say('edit'), submenu: editItems },
@@ -113,9 +115,10 @@ export function applicationMenuTemplate({ productName, packaged, language = 'en'
         { role: 'zoomOut', label: say('zoomOut') },
         { type: 'separator' },
         { role: 'togglefullscreen', label: say('toggleFullScreen') },
+        /* in every build: a page that shows nothing, or hangs, loaded again without quitting the app (#676) */
+        { type: 'separator' },
+        { label: say('reload'), accelerator: 'CmdOrCtrl+Shift+R', click: reload },
         ...(packaged ? [] : [
-          { type: 'separator' },
-          { label: say('reload'), accelerator: 'CmdOrCtrl+Shift+R', click: reload },
           { label: say('developerTools'), accelerator: 'Alt+CmdOrCtrl+I', click: () => devTools() },
         ]),
       ],
@@ -123,7 +126,8 @@ export function applicationMenuTemplate({ productName, packaged, language = 'en'
     {
       label: say('window'),
       submenu: [
-        { role: 'minimize', label: say('minimize') },
+        /* Studio's export reads Cmd+M in the editor. */
+        { role: 'minimize', label: say('minimize'), ...(mac ? { accelerator: 'Alt+Cmd+M' } : {}) },
         { role: 'zoom', label: say('zoom') },
         { type: 'separator' },
         { label: say('showNextTab'), accelerator: 'Control+Tab', click: () => tabs.step(1) },

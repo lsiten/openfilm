@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createRoster, keyAddress, probeRequest, readChoices } from './agent-roster.mjs';
+import { OWN_AGENT_IDS, createRoster, keyAddress, probeRequest, readChoices } from './agent-roster.mjs';
 import { LANGUAGES as STUDIO_LANGUAGES } from '../../../packages/openfilm/studio/ui/src/i18n/index.ts';
 import { ownModelError } from '../../../packages/openfilm/studio/ui/src/lib/agent-row.ts';
 
@@ -37,7 +37,7 @@ test('startup publishes each result before a slow background discovery ends; onl
   try {
     await new Promise((done) => setImmediate(done));
     assert.deepEqual(requested.statusIds, ['codex']);
-    assert.equal(requested.ids.length, 11, 'disabled agents are still discovered automatically');
+    assert.equal(requested.ids.length, OWN_AGENT_IDS.length, 'disabled agents are still discovered automatically');
     assert.equal(requested.ids[0], 'codex', 'enabled agents are scheduled first');
     assert.equal(r.list().find((a) => a.id === 'codex').status, 'ready');
     assert.equal(r.list().find((a) => a.id === 'cursor').status, 'checking');
@@ -242,11 +242,13 @@ test('an address that answers with a web page is said so, not shown as its HTML,
   assert.equal(readChoices(dir).byok, null, 'nothing kept');
 });
 
-test('a key goes over https://, or over http:// only to this computer; another http:// address is refused before any request', async () => {
-  for (const ok of ['https://api.example.com/v1', 'http://localhost:11434/v1', 'http://127.0.0.1:1234', 'http://[::1]:8080/v1', 'http://models.localhost/v1']) {
+test('a key goes over https://, or over http:// only on the person\'s own machines; another http:// address is refused before any request', async () => {
+  for (const ok of ['https://api.example.com/v1', 'http://localhost:11434/v1', 'http://127.0.0.1:1234', 'http://[::1]:8080/v1', 'http://models.localhost/v1',
+    'http://192.168.1.20:11434/v1', 'http://10.0.0.5:8000/v1', 'http://172.20.1.2/v1', 'http://gpu-box.local:8000/v1', 'http://[fd12:3456::1]:8000/v1']) {
     assert.equal(keyAddress(ok), true, ok);
   }
-  for (const no of ['http://example.com/v1', 'http://192.168.1.20:11434/v1', 'http://localhost.example.com', 'ftp://127.0.0.1', 'https://api.example.com/v 1', 'api.example.com']) {
+  for (const no of ['http://example.com/v1', 'http://8.8.8.8/v1', 'http://172.32.0.1/v1', 'http://192.169.1.1/v1', 'http://localhost.example.com', 'http://local/v1',
+    'ftp://127.0.0.1', 'https://api.example.com/v 1', 'api.example.com']) {
     assert.equal(keyAddress(no), false, no);
   }
   let asked = 0;
@@ -321,6 +323,33 @@ test('each model is its own service with its own key; a key left empty is the on
   ], 'the official address when none is given; known efforts, in order');
   assert.deepEqual(h.env, { OPENFILM_BYOK_KEY_1: 'sk-a', OPENFILM_BYOK_KEY_2: 'sk-d', OPENFILM_BYOK_KEY_3: 'sk-d' });
   assert.deepEqual(r.list().find((a) => a.id === 'byok').byok.models.map((m) => m.name), ['GPT', 'DeepSeek Flash', 'deepseek-reasoner']);
+});
+
+test('a model on the person\'s own machines needs no key: none is kept, the one of a version before is not taken, and the agent sends a stand-in (#674)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'of-roster-'));
+  writeFileSync(join(dir, 'byok.key'), 'sealed:sk-old');
+  const sent = [];
+  const r = roster(dir, async (url, init) => { sent.push({ url, auth: init.headers.authorization }); return new Response('{}', { status: 200 }); });
+  assert.equal(r.list().find((a) => a.id === 'byok').status, 'key', 'nothing set up yet');
+  const local = await r.saveOwnModel({ format: 'chat', baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen2.5vl:7b' });
+  assert.equal(local.ok, true, local.error);
+  const lan = await r.saveOwnModel({ format: 'chat', baseUrl: 'http://192.168.1.20:8000/v1/', model: 'Qwen/Qwen2.5-VL-7B-Instruct', key: 'vllm-key' });
+  assert.equal(lan.ok, true, lan.error);
+  assert.deepEqual(sent, [
+    { url: 'http://127.0.0.1:11434/v1/chat/completions', auth: 'Bearer none' },
+    { url: 'http://192.168.1.20:8000/v1/chat/completions', auth: 'Bearer vllm-key' },
+  ], 'a key given is sent, as anywhere');
+  const byok = r.list().find((a) => a.id === 'byok');
+  assert.equal(byok.status, 'ready');
+  assert.deepEqual(byok.byok.models.map((m) => m.last4), ['', '-key']);
+  const h = r.harness('byok');
+  assert.deepEqual(h.models.map((m) => m.baseUrl), ['http://127.0.0.1:11434/v1', 'http://192.168.1.20:8000/v1']);
+  assert.deepEqual(h.env, { OPENFILM_BYOK_KEY_1: 'none', OPENFILM_BYOK_KEY_2: 'vllm-key' });
+  /* another model on the same address with no key of its own: none, as the first */
+  const second = await r.saveOwnModel({ format: 'chat', baseUrl: 'http://127.0.0.1:11434/v1', model: 'gemma3:4b' });
+  assert.equal(r.harness('byok').env[`OPENFILM_BYOK_KEY_${r.harness('byok').models.findIndex((m) => m.id === second.id) + 1}`], 'none');
+  /* anywhere else, a key is still needed */
+  assert.equal((await r.saveOwnModel({ format: 'chat', baseUrl: 'https://api.example.com/v1', model: 'm' })).code, 'no-key');
 });
 
 test('a model changed keeps its place, its id and, given none, its key; one removed takes its key with it', async () => {
@@ -453,6 +482,23 @@ test('a kept path for something that is not one of the agents is dropped', () =>
   assert.deepEqual(readChoices(dir).paths, { codex: '/opt/codex' });
 });
 
+test('reconnecting a ready agent publishes a new revision even when both accounts use ChatGPT', async () => {
+  const codex = { id: 'codex', cli: { path: '/bin/codex' }, signedIn: true, account: { method: 'chatgpt' } };
+  let published;
+  const r = roster(mkdtempSync(join(tmpdir(), 'of-reconnect-')), undefined, {
+    localAgents: async () => [codex],
+    localAgent: async () => codex,
+    onChange: (list) => { published = list.find((a) => a.id === 'codex'); },
+  });
+  await r.refresh();
+  assert.equal(published.status, 'ready');
+  assert.deepEqual(await r.connect('codex'), { ok: true });
+  assert.equal(published.status, 'ready');
+  assert.equal(published.configurationRevision, 1);
+  await r.refresh();
+  assert.equal(published.configurationRevision, 1, 'a background scan does not invalidate the account again');
+});
+
 test('disconnecting only stops OpenFilm using an agent; connecting again uses the account signed in then', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'of-roster-'));
   let account = { method: 'claude.ai', email: 'a@b.test' };
@@ -504,6 +550,31 @@ test('switching account signs the agent out with no window, closes its sessions,
   const after = r.list().find((a) => a.id === 'claude');
   assert.equal(after.status, 'ready');
   assert.equal(after.account.email, 'new@example.test');
+});
+
+test('an agent that switches in a session of its own (CodeBuddy) closes its sessions and opens that session in Terminal, signing nothing out', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'of-roster-'));
+  writeFileSync(join(dir, 'agents.json'), JSON.stringify({ disconnected: [], shown: { codebuddy: true } }));
+  const codebuddy = { id: 'codebuddy', cli: { path: '/bin/codebuddy' }, signedIn: true, account: null, switchIn: '/logout', install: null, setupRequired: null };
+  const steps = [];
+  let opens = { ok: true };
+  const r = roster(dir, undefined, {
+    localAgents: async () => [codebuddy],
+    closeSessions: (id) => steps.push(`close ${id}`),
+    signOut: async (id) => { steps.push(`sign out ${id}`); return { ok: true }; },
+    openSignIn: async (id) => { steps.push(`open ${id}`); return opens; },
+  });
+  await r.refresh();
+  const row = r.list().find((a) => a.id === 'codebuddy');
+  assert.equal(row.status, 'ready');
+  assert.equal(row.switchIn, '/logout');
+  assert.equal(row.signOut, undefined);
+  assert.deepEqual(await r.switchAccount('codebuddy'), { ok: true });
+  assert.deepEqual(steps, ['close codebuddy', 'open codebuddy'], 'no session goes on with the old account; nothing signed out from here');
+  assert.equal(r.list().find((a) => a.id === 'codebuddy').status, 'ready', 'still signed in until the person signs out there');
+  opens = { ok: false, error: 'Terminal did not open.' };
+  assert.deepEqual(await r.switchAccount('codebuddy'), { ok: false, error: 'Terminal did not open.' });
+  assert.equal(r.list().find((a) => a.id === 'codebuddy').error, 'Terminal did not open.');
 });
 
 test('a sign-out that fails leaves the agent signed in as it was, with what it said; one that cannot switch here is refused', async () => {
@@ -625,6 +696,42 @@ test('Start again while a sign-in is waited for opens its sign-in again, and the
   assert.equal(status(), 'ready');
 });
 
+test('a managed Doubao login stays open through an unknown status, closes on cancel and checks again on CLI success', async (t) => {
+  const agent = (signedIn) => ({ id: 'doubao', cli: { path: '/bin/doubao' }, signedIn });
+  const checked = Promise.withResolvers();
+  let closed = 0, succeeded = false, finalProbe = false;
+  const r = roster(mkdtempSync(join(tmpdir(), 'of-roster-')), undefined, {
+    localAgents: async () => [agent(false)],
+    localAgent: async () => agent(finalProbe ? true : null),
+    openSignIn: async () => ({
+      ok: true, isOpen: async () => true, close: () => { closed++; },
+      completion: async () => {
+        checked.resolve();
+        if (!succeeded) return null;
+        finalProbe = true;
+        return { code: 0 };
+      },
+    }),
+    signInWait: { ms: 2000, pollMs: 5 },
+  });
+  const status = () => r.list().find((a) => a.id === 'doubao')?.status;
+  if (!status()) return t.skip('Doubao is not available on this platform');
+  t.after(() => r.cancelSignIn('doubao'));
+  await r.refresh();
+  await r.connect('doubao');
+  await checked.promise;
+  assert.equal(status(), 'waiting');
+  r.cancelSignIn('doubao');
+  await new Promise((done) => setImmediate(done));
+  assert.equal(closed, 1);
+  assert.equal(status(), 'sign-in');
+  succeeded = true;
+  await r.connect('doubao');
+  for (let i = 0; i < 100 && closed !== 2; i++) await new Promise((done) => setTimeout(done, 5));
+  assert.equal(status(), 'ready');
+  assert.equal(closed, 2);
+});
+
 test('closing the login terminal restores sign-in even while an authentication probe is stuck', async () => {
   const qwen = (signedIn) => ({ id: 'qwen', cli: { path: '/bin/qwen' }, signedIn });
   const pending = Promise.withResolvers();
@@ -739,4 +846,33 @@ test("an agent found only as its maker's app: the app said, and its installer ru
   await failed.refresh();
   assert.deepEqual(await failed.install('cursor'), { ok: false, error: 'Terminal did not open.' });
   assert.equal(failed.list().find((a) => a.id === 'cursor').error, 'Terminal did not open.');
+});
+
+test('Muse installation stops waiting on failure, closed terminal, missing CLI, timeout and manual stop', async () => {
+  const missing = { id: 'muse', cli: null, signedIn: null };
+  let completion, installed = false;
+  const r = roster(mkdtempSync(join(tmpdir(), 'of-muse-install-')), undefined, {
+    localAgents: async () => [missing],
+    localAgent: async () => installed ? { ...missing, cli: { path: '/bin/muse' } } : missing,
+    openInstaller: async () => ({ ok: true, completion: async () => completion }),
+    signInWait: { ms: 100, pollMs: 5 },
+  });
+  const muse = () => r.list().find(a => a.id === 'muse');
+  await r.refresh();
+  for (const [exit, issue] of [[{ code: 1 }, 'failed'], [{ code: null }, 'closed'], [{ code: 0 }, 'notFound'], [null, 'timeout']]) {
+    completion = exit;
+    await r.install('muse');
+    for (let n = 0; n < 80 && muse().installing; n++) await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(muse().installing, undefined);
+    assert.equal(muse().installIssue, issue);
+  }
+  await r.install('muse');
+  r.stopInstallCheck('muse');
+  assert.equal(muse().installing, undefined);
+  assert.equal(muse().installIssue, undefined);
+  installed = true;
+  await r.install('muse');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(muse().status, 'off');
+  assert.equal(muse().installIssue, undefined);
 });

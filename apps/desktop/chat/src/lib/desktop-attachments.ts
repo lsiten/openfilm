@@ -1,18 +1,18 @@
 /**
  * The files brought into a message (dragged in, pasted, picked with +): each a pill in the sentence, with its
- * thumbnail (a picture's own, a video's frame) and name (lib/attachment-pills). Any number, and folders too. A file or
- * folder from the disk stays where it is: the message names its path where its pill is, as an agent's own chat does,
- * and the agent copies into the project what the film uses. Only a pasted one, which has no path, is kept in the
- * project (.film/attachments/). Pictures are also sent to the agent beside the text, as one pasted in its own chat
- * is, to an agent that takes pictures (attachedPictures), in the order of their pills.
+ * thumbnail (a picture's own, a video's frame) and name (lib/attachment-pills). A drop keeps its original path.
+ * The + menu copies or links files and folders into the project. Pasted files without a path are kept in
+ * .openfilm/attachments/. Agents that take pictures receive them beside the text, in the order of their pills.
  */
 import React from 'react';
+import type { AddMode, HostProject } from 'openfilm/studio-ui/lib/host.ts';
+import { localMediaPaths } from 'openfilm/studio-ui/lib/resource-drag.ts';
 import type { TurnAttachment } from '@openfilm/shared';
 import { isImageAttachment, isVideoAttachment, makeAttachmentThumb, readFileDataUrl, videoFrameDataUrl } from '@/lib/composer-attachments';
 import { app } from '../app-bridge';
 import type { PromptImage } from '@/lib/desktop-bridge';
 import { attachedPicture } from '@/lib/ref-pictures';
-import { newAttachmentPillId } from '@/lib/attachment-pills';
+import { newAttachmentPillId, projectFilePath } from '@/lib/attachment-pills';
 
 export { formatFileSize } from '@/lib/attachment-pills';
 
@@ -43,8 +43,37 @@ export const PROMPT_PICTURES_MAX = 20;
 /** thumbnails made at once: a folder's worth of photos read all together would hold every one of them in memory */
 const THUMBS_AT_ONCE = 4;
 
-export function useDesktopAttachments(project: string) {
-  const [files, setFiles] = React.useState<DesktopAttachment[]>([]);
+export function useDesktopAttachments({ id, path: project }: HostProject, restored?: DesktopAttachment[]) {
+  /** Use the same import as the project's media pane. A Windows link can be virtual, so when linking,
+   * keep the original as the readable path in the message. Copies must point to the actual landed names. */
+  const describe = React.useCallback(async (paths: string[], mode?: AddMode) => {
+    if (!paths.length || !mode) return app.chat.describePaths(paths);
+    const response = await fetch(`/api/projects/${encodeURIComponent(id)}/files/bring`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ paths, mode, into: 'assets' }),
+    });
+    const result = await response.json() as { landed?: string[]; error?: string };
+    if (!response.ok || !result.landed || result.landed.length !== paths.length) throw new Error(result.error ?? response.statusText);
+    return app.chat.describePaths(mode === 'link' ? paths : localMediaPaths(project, result.landed, false));
+  }, [id, project]);
+  const [files, setFiles] = React.useState<DesktopAttachment[]>(restored ?? []);
+  // A path can disappear or change while the app is closed. Keep the pill visible but
+  // block sending it until the original file or folder has been checked.
+  React.useEffect(() => {
+    const pending = restored?.filter(f => f.state === 'pending' && f.path);
+    if (!pending?.length) return;
+    let cancelled = false;
+    const paths = pending.map(f => projectFilePath(f.path!) ? project + '/' + f.path : f.path!);
+    void app.chat.describePaths(paths).catch(() => []).then(found => {
+      if (cancelled) return;
+      const checked = new Map(pending.map((f, i) => {
+        const info = found[i];
+        return [f.id, info && !('error' in info) && info.path === paths[i] && info.folder === Boolean(f.folder)
+          && (info.folder || info.size === f.size)];
+      }));
+      setFiles(list => list.map(f => checked.has(f.id) ? { ...f, state: checked.get(f.id) ? 'ready' : 'failed' } : f));
+    });
+    return () => { cancelled = true; };
+  }, [project, restored]);
   const patch = (id: string, next: Partial<DesktopAttachment>) => setFiles((list) => list.map((f) => (f.id === id ? { ...f, ...next } : f)));
 
   const thumbs = React.useRef<{ running: number; waiting: Array<() => Promise<void>> }>({ running: 0, waiting: [] });
@@ -62,7 +91,7 @@ export function useDesktopAttachments(project: string) {
   }, []);
 
   /** Takes the files in; their records come back at once, for their pills to go into the sentence. */
-  const add = React.useCallback((incoming: File[]): DesktopAttachment[] => {
+  const add = React.useCallback((incoming: File[], mode?: AddMode): DesktopAttachment[] => {
     const bridge = (window as unknown as { openfilmDesktop?: { pathForFile?: (f: File) => string } }).openfilmDesktop;
     const items = incoming.map((file) => {
       const image = isImageAttachment(file);
@@ -87,10 +116,10 @@ export function useDesktopAttachments(project: string) {
         thumbnail(() => videoFrameDataUrl(file).then(makeAttachmentThumb).then((thumb) => { if (thumb) patch(item.id, { thumb }); }));
       }
     }
-    /* from the disk: its path, once the app has said whether it is a file or a folder (nothing is copied) */
+    /* Keep the pill pending until the project has accepted every import. */
     const onDisk = items.filter(({ path }) => path);
     if (onDisk.length) {
-      void app.chat.describePaths(onDisk.map(({ path }) => path))
+      void describe(onDisk.map(({ path }) => path), mode)
         .then((found) => onDisk.forEach(({ item }, i) => {
           const one = found[i];
           if (!one || 'error' in one) { patch(item.id, { state: 'failed', error: one?.error ?? 'That is not a file.' }); return; }
@@ -110,7 +139,22 @@ export function useDesktopAttachments(project: string) {
         .catch((error: unknown) => patch(item.id, { state: 'failed', error: error instanceof Error ? error.message : String(error) }));
     }
     return items.map(({ item }) => item);
-  }, [project, thumbnail]);
+  }, [describe, project, thumbnail]);
+
+  /** Things of this computer by their paths (a folder picked): pills at once, ready once the app says what each is. */
+  const addPaths = React.useCallback((paths: string[], foldersOnly?: { error: string }, mode?: AddMode): DesktopAttachment[] => {
+    const items = paths.map((path): DesktopAttachment => ({ id: newAttachmentPillId(), name: path.split(/[\\/]/).filter(Boolean).at(-1) ?? path, kind: 'document', mediaType: '', size: 0, state: 'pending', ...(foldersOnly ? { folder: true } : {}) }));
+    setFiles((list) => [...list, ...items]);
+    void describe(paths, mode)
+      .then((found) => items.forEach((item, i) => {
+        const one = found[i];
+        if (foldersOnly && (!one || 'error' in one || !one.folder)) patch(item.id, { state: 'failed', error: foldersOnly.error });
+        else if (!one || 'error' in one) patch(item.id, { state: 'failed', error: one?.error ?? 'That is not there.' });
+        else patch(item.id, { state: 'ready', path: one.path, ...(one.folder ? { folder: true } : { size: one.size ?? 0 }) });
+      }))
+      .catch((error: unknown) => items.forEach((item) => patch(item.id, { state: 'failed', error: error instanceof Error ? error.message : String(error) })));
+    return items;
+  }, [describe]);
 
   /**
    * Hand over the files whose pills are sent, in that order; the composer is empty of files after, those whose pill
@@ -118,17 +162,18 @@ export function useDesktopAttachments(project: string) {
    */
   const current = React.useRef(files);
   current.current = files;
-  const take = React.useCallback((ids: readonly string[]): DesktopAttachment[] => {
+  const take = React.useCallback((ids: readonly string[], keepOtherDrafts: ReadonlySet<string>): DesktopAttachment[] => {
     const byId = new Map(current.current.map((f) => [f.id, f]));
     const taken = ids.flatMap((id) => byId.get(id) ?? []);
     /* sent: the message keeps their thumbnails, the agent their paths */
-    for (const f of current.current) if (f.previewUrl) URL.revokeObjectURL(f.previewUrl);
-    current.current = [];
-    setFiles([]);
+    const kept = current.current.filter((f) => keepOtherDrafts.has(f.id) && !ids.includes(f.id));
+    for (const f of current.current) if (!kept.includes(f) && f.previewUrl) URL.revokeObjectURL(f.previewUrl);
+    current.current = kept;
+    setFiles(kept);
     return taken;
   }, []);
 
-  return { files, add, take };
+  return { files, add, addPaths, take };
 }
 
 /** What still keeps the message from going: a file still on its way, or one that could not be attached. */
@@ -145,16 +190,21 @@ export function attachmentBlocker(files: readonly DesktopAttachment[], t: (path:
  * rest go by their path only). Read now, as the message goes: a folder's worth of photos would not all be sent anyway.
  */
 export async function attachedPictures(files: readonly DesktopAttachment[], room: number): Promise<PromptImage[]> {
-  const wanted = files.filter((f) => f.kind === 'image' && f.file).slice(0, Math.max(0, room));
-  const made = await Promise.all(wanted.map((f) => attachedPicture(f.file!)));
+  const wanted = files.filter((f) => f.kind === 'image' && (f.file || f.thumb)).slice(0, Math.max(0, room));
+  const made = await Promise.all(wanted.map((f) => {
+    if (f.file) return attachedPicture(f.file);
+    // A message stopped before sending and reopened after a restart still has its thumbnail and the original file's path.
+    const parts = /^data:(image\/(?:jpeg|png|webp));base64,([\w+/=]+)$/.exec(f.thumb ?? '');
+    return parts ? { mimeType: parts[1]!, data: parts[2]! } : null;
+  }));
   return made.filter((picture): picture is PromptImage => picture !== null);
 }
 
-/** What the message keeps of them, to show in its bubble (a folder's name ends in "/", and its path opens it). */
+/** A folder keeps its original name and the path that opens it in the file manager. */
 export function turnAttachments(files: readonly DesktopAttachment[]): TurnAttachment[] {
   return files.map((f) => ({
     kind: f.kind,
-    name: f.folder ? `${f.name}/` : f.name,
+    name: f.name,
     ...(f.thumb ? { thumb: f.thumb } : {}),
     ...(f.folder && f.path ? { path: f.path } : {}),
   }));

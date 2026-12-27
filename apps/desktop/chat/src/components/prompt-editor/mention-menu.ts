@@ -1,5 +1,6 @@
 /**
- * The `@` menu: when typing counts as an `@`, which items show, and in what order.
+ * The `@` and `/` menus: when typing counts as one, which items show, and in what order. `@` points at things (this
+ * moment, the project's files), `/` names a skill: each provider says which character opens it.
  *
  * Pure logic; the Lexical half is in MentionMenuPlugin. Kept apart so these rules can be
  * tested on plain strings: an email address opening the menu, or the best match ranked
@@ -18,7 +19,10 @@ export interface MentionItem {
   id: string;
   /** The kind of reference it yields; the menu draws the same icon as the pill. */
   kind: PromptReferenceKind;
+  icon?: 'folder' | 'audio' | 'image';
   label: string;
+  /** Its own picture, in the icon's place: a role's face. */
+  image?: string;
   /** The small text after the label: a file size, a timecode. */
   detail?: string;
   /** Other words that find it besides the label: English aliases, the full path. */
@@ -29,6 +33,10 @@ export interface MentionItem {
   disabledHint?: string;
   /** The detail is a description (a skill's): the label keeps its width, the detail is cut. */
   describes?: boolean;
+  /** A short word after the label: where it comes from (this project's, the agent's own). */
+  badge?: string;
+  /** Something to do rather than to name (Manage skills): picked, the typed `/…` goes and `select` does it. */
+  action?: boolean;
   /**
    * Picks it: records what it needs and returns how it appears in the sentence, possibly
    * several references (the current selection is every selected thing). Null or empty
@@ -50,8 +58,20 @@ export interface MentionProvider {
   groupLabel: string;
   /** The most rows it shows (MENTION_MENU_LIMIT); Infinity for a group a person scrolls through whole. */
   limit?: number;
+  /** Show only a few suggestions until someone types, without limiting the searchable set. */
+  emptyLimit?: number;
+  /** The character typed to open it: `@` (the default) or `/`. */
+  trigger?: MentionTriggerChar;
   items: MentionItem[];
+  /** What the menu says at its top in place of the group's title, while the query is empty: that typing finds one. */
+  search?: string;
+  /** Its rows are a name over a line about it (a skill's): the name and its badge, then the detail under them. */
+  detailed?: boolean;
+  /** A last row of the group, after what matches, shown while something matches: a thing to do (Manage skills). */
+  footer?: { id: string; label: string; run: () => void };
 }
+
+export type MentionTriggerChar = '@' | '/';
 
 /** One menu row: the item, its group, and whether the group title goes above it. */
 export interface MentionEntry {
@@ -59,6 +79,10 @@ export interface MentionEntry {
   providerId: string;
   groupLabel: string;
   firstOfGroup: boolean;
+  /** The group's rows are a name over a line (MentionProvider `detailed`). */
+  detailed?: boolean;
+  /** The group's last row, a thing to do (MentionProvider `footer`): drawn at the menu's foot. */
+  footer?: boolean;
 }
 
 /** The longest query after `@`; anything longer is an ordinary @ in the text. */
@@ -71,6 +95,8 @@ const MAX_QUERY_CHARS = 32;
 const EMAIL_LOCAL_CHAR = /[A-Za-z0-9._%+-]/;
 
 export interface MentionTrigger {
+  /** Which character opened it. */
+  char: MentionTriggerChar;
   /** The index of `@` in the text; the popup anchors there and replacement starts there. */
   leadOffset: number;
   /** What has been typed after `@`, used to filter. */
@@ -79,21 +105,29 @@ export interface MentionTrigger {
   replaceableString: string;
 }
 
+/* After an ASCII letter, digit or one of these, `/` is part of a path, a URL or a fraction (a/b, http://, 1/2), not
+   the skills' menu. After a space, the start, or a CJK character it opens the menu. */
+const PATH_CHAR = /[A-Za-z0-9._%+\-/:~]/;
+
 /**
- * Whether the text before the caret ends in an `@` being typed.
+ * Whether the text before the caret ends in an `@` (or `/`) being typed: of the two, the one nearer the caret.
  *
- * Only the last `@` counts: earlier ones are already pills or ordinary characters.
+ * Only the last one counts: earlier ones are already pills or ordinary characters.
  */
-export function matchMentionTrigger(textBeforeCursor: string): MentionTrigger | null {
-  const at = textBeforeCursor.lastIndexOf('@');
-  if (at < 0) return null;
+export function matchMentionTrigger(textBeforeCursor: string, chars: readonly MentionTriggerChar[] = ['@']): MentionTrigger | null {
+  const found = chars
+    .map((char) => ({ char, at: textBeforeCursor.lastIndexOf(char) }))
+    .filter(({ at }) => at >= 0)
+    .sort((a, b) => b.at - a.at)[0];
+  if (!found) return null;
+  const { char, at } = found;
   const before = at > 0 ? textBeforeCursor[at - 1]! : '';
-  if (before && EMAIL_LOCAL_CHAR.test(before)) return null;
+  if (before && (char === '@' ? EMAIL_LOCAL_CHAR : PATH_CHAR).test(before)) return null;
   const query = textBeforeCursor.slice(at + 1);
   /* Whitespace ends the mention: file names can have spaces, but what follows a space is
      usually the next word, and a lingering menu would cover it. */
   if (query.length > MAX_QUERY_CHARS || /\s/.test(query)) return null;
-  return { leadOffset: at, query, replaceableString: textBeforeCursor.slice(at) };
+  return { char, leadOffset: at, query, replaceableString: textBeforeCursor.slice(at) };
 }
 
 /* Ranking: prefix < word start < substring < subsequence (other characters in between).
@@ -144,9 +178,11 @@ function subsequenceStart(haystack: string, needle: string): number | null {
 
 /** Tries the label and every keyword and keeps the best score. */
 export function scoreMentionItem(item: MentionItem, query: string): number | null {
+  if (!query) return 0;
   let best: number | null = null;
   for (const text of [item.label, ...(item.keywords ?? [])]) {
     const score = scoreMentionText(text, query);
+    if (score === 0) return 0;
     if (score != null && (best == null || score < best)) best = score;
   }
   return best;
@@ -158,13 +194,16 @@ export const MENTION_MENU_LIMIT = 20;
 /**
  * Flattens the providers into the menu's rows.
  *
- * Groups stay together, each one kind of thing; sorting happens only within a group. Each
+ * Groups stay together, each one kind of thing. Each
  * group is cut on its own, so a long one (files) never pushes a later one out of the menu.
  */
-export function buildMentionMenu(providers: MentionProvider[], query: string): MentionEntry[] {
-  const entries: MentionEntry[] = [];
-  for (const provider of providers) {
-    provider.items
+export function buildMentionMenu(providers: MentionProvider[], query: string, char: MentionTriggerChar = '@'): MentionEntry[] {
+  const groups: Array<{ rank: number; entries: MentionEntry[] }> = [];
+  for (const provider of providers.filter((p) => (p.trigger ?? '@') === char)) {
+    const limit = (!query ? provider.emptyLimit : undefined) ?? provider.limit ?? MENTION_MENU_LIMIT;
+    if (!limit) continue;
+    const entries: MentionEntry[] = [];
+    const rows = provider.items
       .map((item, order) => ({ item, order, score: scoreMentionItem(item, query) }))
       .filter((row): row is { item: MentionItem; order: number; score: number } => row.score != null)
       .sort((a, b) => {
@@ -175,15 +214,31 @@ export function buildMentionMenu(providers: MentionProvider[], query: string): M
         // Ties keep the provider's order (files come newest first).
         return a.order - b.order;
       })
-      .slice(0, provider.limit ?? MENTION_MENU_LIMIT)
-      .forEach((row, index) => {
-        entries.push({
-          item: row.item,
-          providerId: provider.id,
-          groupLabel: provider.groupLabel,
-          firstOfGroup: index === 0,
-        });
+      .slice(0, limit);
+    if (!rows.length) continue;
+    rows.forEach((row, index) => {
+      entries.push({
+        item: row.item,
+        providerId: provider.id,
+        groupLabel: provider.groupLabel,
+        firstOfGroup: index === 0,
+        ...(provider.detailed ? { detailed: true } : {}),
       });
+    });
+    /* its action, after what matched; with nothing matched, no menu (an open one takes the arrow keys) */
+    const { footer } = provider;
+    if (footer) {
+      entries.push({
+        item: { id: footer.id, kind: 'skill', label: footer.label, action: true, select: () => { footer.run(); return null; } },
+        providerId: provider.id, groupLabel: provider.groupLabel, firstOfGroup: false, footer: true,
+      });
+    }
+    // At @, a matching name wins over a parent folder, tag or other keyword in another group.
+    const first = rows[0]!;
+    const rank = first.item.disabled ? Infinity : first.item.label.toLowerCase() === query.toLowerCase() ? -1
+      : scoreMentionText(first.item.label, query) ?? TIER_STEP * 4 + first.score;
+    groups.push({ rank, entries });
   }
-  return entries;
+  if (query && char === '@') groups.sort((a, b) => a.rank - b.rank);
+  return groups.flatMap(group => group.entries);
 }

@@ -8,11 +8,11 @@
 import React from 'react';
 import type { StudioRef } from './host';
 import { libraryUrl } from './library.ts';
-import type { OwnProvider, ProvidersState } from './providers';
+import { useProviders, type OwnProvider, type ProvidersState } from './providers.ts';
 
 export interface LibraryVoice {
   provider: string;
-  /** its id at its service, as `openfilm get tts --voice` takes it */
+  /** its id at its service, as `openfilm media get tts --voice` takes it */
   id: string;
   name: string;
   description: string | null;
@@ -28,12 +28,27 @@ export interface LibraryVoice {
   featured?: boolean;
   /** how much it is used, where its service says (characters spoken in a year) */
   uses?: number | null;
+  /** two voices that speak a dialogue together (its id is theirs, "a+b"): each line of the words is one turn */
+  pair?: boolean;
+  /** false: its service's dialogue model does not speak it, so it makes no pair (Doubao's podcast model refuses a few) */
+  dialogue?: false;
+  /** spoken by a model a newer one took the place of (Doubao TTS 2.0): in no list of voices, only in `LibraryVoices.legacy` */
+  legacy?: true;
+  members?: { id: string; name: string; gender: 'm' | 'f' | null }[];
 }
 
-export interface VoiceService { id: string; name: string; models: { id: string; name: string }[] }
-export interface LibraryVoices { version: number; providers: VoiceService[]; voices: LibraryVoice[] }
+/** A pair of two of a service's voices, made by the person (VoicesPane's "Choose two voices"). */
+export const voicePair = (a: LibraryVoice, b: LibraryVoice): LibraryVoice => ({
+  provider: a.provider, id: `${a.id}+${b.id}`, name: `${a.name} & ${b.name}`, description: null, gender: null, age: null,
+  language: a.language, accent: null, tags: [], sample: null, pair: true,
+  members: [{ id: a.id, name: a.name, gender: a.gender === 'f' || a.gender === 'm' ? a.gender : null }, { id: b.id, name: b.name, gender: b.gender === 'f' || b.gender === 'm' ? b.gender : null }],
+});
 
-/** How the person reaches a service now: `via` the provider `openfilm get` runs (its own, or OpenFilm), with these models. */
+export interface VoiceService { id: string; name: string; models: { id: string; name: string }[] }
+/** `legacy`: the voices no list offers any more; a dialogue still speaks them, and one starred or on a board stays there. */
+export interface LibraryVoices { version: number; providers: VoiceService[]; voices: LibraryVoice[]; legacy?: LibraryVoice[] }
+
+/** How the person reaches a service now: `via` the provider `openfilm media get` runs (its own, or OpenFilm), with these models. */
 export interface VoiceAccess { via: string; models: string[] }
 
 let voices: LibraryVoices | null = null;
@@ -62,14 +77,20 @@ export function useLibraryVoices(): LibraryVoices | null {
 /** A voice's id among the library's starred things (the server's voiceKey). */
 export const voiceKey = (v: Pick<LibraryVoice, 'provider' | 'id'>): string => `voice:${v.provider}/${v.id}`;
 
-export const sampleUrl = (v: LibraryVoice): string | null => (v.sample ? libraryUrl(v.sample) : null);
+export const sampleUrl = (v: LibraryVoice): string | null => ('previewUrl' in v && typeof v.previewUrl === 'string' ? v.previewUrl : v.sample ? libraryUrl(v.sample) : null);
+
+/** A generated file can be auditioned before an explicit timeline insertion. */
+export interface VoiceSpeech { src: string; url: string; add: () => Promise<string | null> }
+/** Words made into sound; `atMs`: where on the film it goes (none: the playhead, as it is then). */
+export type SpeakVoice = (voice: LibraryVoice, access: VoiceAccess, text: string, atMs?: number) => Promise<VoiceSpeech | string | null>;
 
 /** A language tag's first part, the one the drawer sorts by: `en-US` → `en`. */
 export const languageOf = (v: LibraryVoice): string | null => v.language?.split(/[-_]/)[0]?.toLowerCase() || null;
 
 /**
- * How each of `services` is reached with what Settings › Services has: through OpenFilm first, signed in and offering
- * its models (`<service>/<model>`), else its own key; absent: not at all.
+ * How each of `services` is reached with what Settings › Services has: with the person's own key for it first (as every
+ * model is, lib/models), else through OpenFilm, signed in and offering its models (`<service>/<model>`); absent: not
+ * at all.
  */
 export function voiceAccess(services: readonly VoiceService[], state: Pick<ProvidersState, 'providers'> | null): Record<string, VoiceAccess> {
   const out: Record<string, VoiceAccess> = {};
@@ -77,26 +98,18 @@ export function voiceAccess(services: readonly VoiceService[], state: Pick<Provi
   const own = (id: string): OwnProvider | undefined => state.providers.find((p) => p.id === id && p.source);
   const openfilm = own('openfilm');
   for (const service of services) {
-    const through = openfilm?.models.tts?.map((m) => m.id).filter((id) => id.startsWith(`${service.id}/`)) ?? [];
-    if (through.length) { out[service.id] = { via: 'openfilm', models: through }; continue; }
     const direct = own(service.id);
     const offered = direct?.models.tts?.map((m) => m.id).filter((id) => service.models.some((m) => m.id === id)) ?? [];
-    if (direct && offered.length) out[service.id] = { via: service.id, models: offered };
+    if (direct && offered.length) { out[service.id] = { via: service.id, models: offered }; continue; }
+    const through = openfilm?.models.tts?.map((m) => m.id).filter((id) => id.startsWith(`${service.id}/`)) ?? [];
+    if (through.length) out[service.id] = { via: 'openfilm', models: through };
   }
   return out;
 }
 
 /** What Settings › Services has (lib/providers), read once while the voices are shown. */
 export function useServices(): Pick<ProvidersState, 'providers'> | null {
-  const [state, setState] = React.useState<Pick<ProvidersState, 'providers'> | null>(null);
-  React.useEffect(() => {
-    let live = true;
-    void fetch('/api/providers', { cache: 'no-store' })
-      .then((r) => (r.ok ? r.json() : null), () => null)
-      .then((body: ProvidersState | null) => { if (live && body && Array.isArray(body.providers)) setState(body); });
-    return () => { live = false; };
-  }, []);
-  return state;
+  return useProviders().state;
 }
 
 /** The chat's reference to a voice: who it is, at which service, and how the agent speaks in it now. */
@@ -120,23 +133,29 @@ function seeded(text: string, n: number): number {
 const HUES: Record<'f' | 'm' | 'n', [number, number]> = { f: [300, 70], m: [180, 70], n: [85, 70] };
 const TONE: Record<'young' | 'middle' | 'old', { s: number; l: number }> = { young: { s: 78, l: 66 }, middle: { s: 62, l: 56 }, old: { s: 42, l: 44 } };
 
-/**
- * A voice's picture, drawn from what kind of voice it is and its id, the same each time: a soft orb of three colored
- * light spots on a ground of its color, as CSS backgrounds.
- */
-export function voiceLook(v: Pick<LibraryVoice, 'provider' | 'id' | 'gender' | 'age'>): { background: string } {
+/** The colors and light spots shared by a voice's avatar and its preview. */
+export function voicePalette(v: Pick<LibraryVoice, 'provider' | 'id' | 'gender' | 'age'>) {
   const key = `${v.provider}/${v.id}`;
   const [from, span] = HUES[v.gender === 'f' || v.gender === 'm' ? v.gender : 'n'];
   const tone = TONE[v.age ?? 'middle'];
   const hue = (n: number) => Math.round((from + seeded(key, n) * span) % 360);
-  const spots = [0, 1, 2, 3].map((i) => {
+  const spot = (i: number) => {
     const x = Math.round(10 + seeded(key, 10 + i) * 80);
     const y = Math.round(10 + seeded(key, 20 + i) * 80);
-    const r = Math.round(26 + seeded(key, 30 + i) * 30);
+    const radius = Math.round(26 + seeded(key, 30 + i) * 30);
     /* the last spot is the light catching it: paler and brighter */
     const l = i === 3 ? Math.min(tone.l + 22, 90) : tone.l + Math.round((seeded(key, 40 + i) - 0.5) * 34);
     const sat = i === 3 ? Math.round(tone.s * 0.5) : tone.s;
-    return `radial-gradient(circle at ${x}% ${y}%, hsl(${hue(i + 1)} ${sat}% ${l}%) 0%, transparent ${r}%)`;
-  });
-  return { background: `${spots.join(', ')}, hsl(${hue(0)} ${Math.round(tone.s * 0.6)}% ${tone.l - 26}%)` };
+    return { x, y, radius, color: `hsl(${hue(i + 1)} ${sat}% ${l}%)` };
+  };
+  return { base: `hsl(${hue(0)} ${Math.round(tone.s * 0.6)}% ${tone.l - 26}%)`, spots: [spot(0), spot(1), spot(2), spot(3)] as const };
+}
+
+/** A voice's avatar, drawn from its stable palette. */
+export function voiceLook(v: Parameters<typeof voicePalette>[0]): { background: string } {
+  return voicePaletteLook(voicePalette(v));
+}
+
+export function voicePaletteLook({ base, spots }: ReturnType<typeof voicePalette>): { background: string } {
+  return { background: `${spots.map(({ x, y, radius, color }) => `radial-gradient(circle at ${x}% ${y}%, ${color} 0%, transparent ${radius}%)`).join(', ')}, ${base}` };
 }

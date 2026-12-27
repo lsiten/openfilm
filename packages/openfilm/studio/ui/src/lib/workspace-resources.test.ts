@@ -1,6 +1,31 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { formatClipDuration, mediaListingOf, mediaNameMatches, renameChangesKind, renamedPath, safeName } from './workspace-resources.ts';
+import { formatClipDuration, mediaListingOf, mediaNameMatches, renameChangesKind, renamedPath, safeName, srcHitsAsset, usesStudioPoster, warmProjectMedia, type MediaSources } from './workspace-resources.ts';
+
+test('skipping preview defers waveform warm-up, including the next file of a running scan', async (t) => {
+  const files = ['assets/a.wav', 'assets/b.wav'].map((path) => ({ path, kind: 'audio', size: 1, mtime: 1 }));
+  const listing = mediaListingOf({ files, folders: [], pages: [] });
+  const sources: MediaSources = { file: (f) => f.path, wave: (f) => f.path };
+  const requested: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    requested.push(url);
+    return Response.json({ peaks: [0.2] });
+  });
+  let paused = true;
+  const warm = () => warmProjectMedia('recovering', listing, sources, () => paused);
+  warm();
+  await new Promise(setImmediate);
+  assert.deepEqual(requested, []);
+  paused = false;
+  warm();
+  paused = true;
+  await new Promise(setImmediate);
+  assert.deepEqual(requested, ['assets/a.wav']);
+  paused = false;
+  warm();
+  await new Promise(setImmediate);
+  assert.deepEqual(requested, ['assets/a.wav', 'assets/b.wav']);
+});
 
 test('names keep spaces and every script; only what file systems refuse goes (the server’s rule, files.mjs)', () => {
   assert.equal(safeName('镜头 01.mp4'), '镜头 01.mp4');
@@ -72,5 +97,43 @@ test('links to media kept elsewhere ride on their files and folders', () => {
     links: { 'assets/nas': { to: '/Volumes/NAS/shoot' }, 'assets/off.png': { to: '/Volumes/NAS/off.png', missing: true } },
   });
   assert.deepEqual(listing.linkedDirs, { nas: { to: '/Volumes/NAS/shoot' } });
-  assert.deepEqual(listing.files.map((f) => f.link ?? null), [null, { to: '/Volumes/NAS/off.png', missing: true }]);
+  assert.deepEqual(listing.files.map((f) => f.link ?? null), [{ to: '/Volumes/NAS/shoot/take.mp4' }, { to: '/Volumes/NAS/off.png', missing: true }]);
+});
+
+test('last-seen descendants inherit the disconnected directory status and original location', () => {
+  const listing = mediaListingOf({
+    files: [{ path: 'saved/Camera/Day 1/frame.png', kind: 'image', size: 90, mtime: 1 }],
+    folders: ['saved/Camera', 'saved/Camera/Day 1'], pages: [],
+    links: { 'saved/Camera': { to: '/Volumes/Footage/Camera', missing: true } },
+  }, undefined, undefined, 'saved');
+  assert.deepEqual(listing.files[0]?.link, { to: '/Volumes/Footage/Camera/Day 1/frame.png', missing: true });
+});
+
+test('a clip with a fragment in its src still hits its file', () => {
+  assert.equal(srcHitsAsset('scenes/intro.html#t=0,3', 'assets/scenes/intro.html'), true);
+  assert.equal(srcHitsAsset('scenes/intro.html', 'assets/scenes/intro.html'), true);
+  assert.equal(srcHitsAsset('scenes/other.html#t=0,3', 'assets/scenes/intro.html'), false);
+});
+
+test('a timeline lists its project\'s media and other files from its project\'s folders', () => {
+  const raw = {
+    assets: '../../assets',
+    files: [{ path: '../../assets/data/a.mp4', kind: 'video', size: 1, mtime: 1 }],
+    folders: ['../../assets/data'],
+    pages: [],
+    others: [{ path: '../../README.md', kind: 'other', size: 2, mtime: 2 }, { path: '../../output/x.png', kind: 'image', size: 3, mtime: 3 }],
+    otherFolders: ['../../output'],
+  };
+  const listing = mediaListingOf(raw, undefined, undefined, raw.assets);
+  assert.deepEqual(listing.dirs, ['data']);
+  assert.deepEqual(listing.files.map((f) => [f.path, f.dir]), [['../../assets/data/a.mp4', 'data']]);
+  assert.deepEqual(listing.others?.map((f) => [f.path, f.name, f.dir, f.kind]), [['../../README.md', 'README.md', '', 'other'], ['../../output/x.png', 'x.png', 'output', 'image']]);
+  assert.deepEqual(listing.otherDirs, ['output']);
+});
+
+test('a video and a Mac HEIC photo take the Studio poster; another picture shows itself', () => {
+  const file = (kind, path) => ({ path, name: path, dir: '', size: 9, kind, mtimeMs: 1 });
+  assert.equal(usesStudioPoster(file('video', 'assets/a.mp4')), true);
+  assert.equal(usesStudioPoster(file('image', 'assets/a.png')), false);
+  assert.equal(usesStudioPoster(file('image', 'assets/IMG_0001.HEIC')), process.platform === 'darwin');
 });

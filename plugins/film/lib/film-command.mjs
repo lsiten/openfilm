@@ -1,0 +1,101 @@
+// @ts-check
+/**
+ * Film look and render commands work in the current project or the one containing the target.
+ * In a terminal, a new project opens in Studio first. The command reports the person's edits once at the end.
+ * ffmpeg is needed; the browser films are drawn in is fetched on the first run on a machine; a render runs below the
+ * person's own apps. The answer is `{ ok, lines, usage? }`, as an action's is.
+ */
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { setPriority } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { createRequire } from 'node:module';
+import { nodeProgram } from 'openfilm/node-program';
+import { outerProject } from 'openfilm/kernel/project-folder';
+import { UsageError } from './shared.mjs';
+
+const FFMPEG_HELP = 'macOS: brew install ffmpeg · Debian/Ubuntu: sudo apt install ffmpeg · Windows: winget install ffmpeg';
+const noFfmpeg = () => ['ffmpeg', 'ffprobe'].some((bin) => spawnSync(bin, ['-version'], { stdio: 'ignore', windowsHide: true }).error);
+
+/** The first run on a machine has no browser yet: Playwright's Chromium fetched once. @param {(line: string) => void} say @param {string} run */
+function installChromium(say, run) {
+  const cli = join(dirname(createRequire(import.meta.url).resolve('playwright-core/package.json')), 'cli.js');
+  say(`${run}: first run on this machine, downloading the browser films are drawn in (about 100 MB, once)`);
+  /* on OpenFilm's Node (openfilm/node-program): in the desktop app Studio runs on Electron, which never runs as Node there */
+  const node = nodeProgram();
+  const r = spawnSync(node.command, [node.file(cli), 'install', 'chromium-headless-shell'], { stdio: ['ignore', 'inherit', 'inherit'], windowsHide: true, env: node.env });
+  if (r.status !== 0) throw new Error('could not download the browser; run `npx playwright-core install chromium-headless-shell` and try again');
+}
+
+/**
+ * Run the film's `look` or `render` with a command's words and options, as `openfilm film look` and `openfilm film render` do.
+ * @param {'look' | 'render'} cmd @param {string[]} args its words (what, times, a range)
+ * @param {Record<string, unknown>} opts its options (count, full, loudness; out, fps, 4k, scale, blur, samples, shutter, alpha, workers, subtitles)
+ * @param {{ run?: string, say?: (line: string) => void, cwd?: string }} [options]
+ * @returns {Promise<{ ok?: boolean, lines: string[], usage?: boolean, data?: unknown }>} (no `ok`: done, as an action's answer reads)
+ */
+export async function runFilmCommand(cmd, args, opts, options = {}) {
+  const answer = await filmResult(cmd, args, opts, options);
+  if (!opts.json) return answer;
+  const data = { ok: answer.ok !== false, lines: answer.lines, receipt: 'receipt' in answer ? answer.receipt : undefined };
+  return { ok: data.ok, usage: answer.usage, data, lines: [JSON.stringify(data)] };
+}
+
+/** @param {'look' | 'render'} cmd @param {string[]} args @param {Record<string, unknown>} opts
+ * @param {{ run?: string, say?: (line: string) => void, cwd?: string }} options */
+async function filmResult(cmd, args, opts, { run = 'openfilm', say = (line) => console.error(line), cwd = process.cwd() } = {}) {
+  /* a project is made by `open`: look and render work in one (the one around here, or around what they look at) */
+  const { lookProject } = await import('./plugin-look.mjs');
+  const project = lookProject(args, cwd);
+  if (!project) return { ok: false, usage: true, lines: [`${run} film ${cmd}: ${resolve(cwd)} is not in a project; \`${run} open\` makes one and shows it in Studio`] };
+  /* A desktop conversation already has its project open. Its agent may preview or render temporary films.
+     Opening them here would switch the user's view and leave a missing project after cleanup. A terminal
+     still shows a new film with the project it is part of, including timelines/<name>/. */
+  const whole = outerProject(project);
+  if (!opts.json && !process.env.OPENFILM_AGENT?.startsWith('app:') && !existsSync(join(whole, '.openfilm', 'opened'))) {
+    try {
+      const { openInStudio } = await import('openfilm/plugin-command');
+      const fallback = process.env.OPENFILM_NO_BROWSER ? 0 : 15;
+      const shown = await openInStudio(whole, { fallback, now: false, say });
+      if (shown.project) { mkdirSync(join(shown.project.path, '.openfilm'), { recursive: true }); writeFileSync(join(shown.project.path, '.openfilm', 'opened'), ''); }
+      say(`Studio   ${shown.url}`);
+    } catch (e) { say(`${run} film ${cmd}: carrying on without Studio (${/** @type {Error} */ (e).message})`); }
+  }
+  const answer = await answerOf(cmd, args, opts, { run, say });
+  if (opts.json) return answer;
+  /* what the person changed in Studio while the agent worked (and what Studio wrote by itself), said once as the
+     answer's last line: an agent that cuts a command's output to its end (tail) still has it. The desktop app's own
+     agent has it in the result of its step instead (studio/client.mjs keptNote: none here) */
+  const note = await (await import('openfilm/plugin-command')).keptNote(project).catch(() => null);
+  if (!note) return answer;
+  await note.said();
+  return { ...answer, lines: [...answer.lines, note.line] };
+}
+
+/**
+ * The answer of `look` or `render` in a project (runFilmCommand).
+ * @param {'look' | 'render'} cmd @param {string[]} args @param {Record<string, unknown>} opts
+ * @param {{ run: string, say: (line: string) => void }} o @returns {Promise<{ ok?: boolean, lines: string[], usage?: boolean }>}
+ */
+async function answerOf(cmd, args, opts, { run, say }) {
+  if (noFfmpeg()) return { ok: false, usage: true, lines: [`${run} film ${cmd}: needs ffmpeg and ffprobe on the PATH (${FFMPEG_HELP})`] };
+  const once = async () => {
+    if (cmd === 'look') return (await import('./look.mjs')).look(args, opts);
+    /* below the person's own apps, with every browser and encoder it starts: a render takes the computer whole only
+       while nothing else wants it */
+    try { setPriority(10); } catch { /* not allowed here: as it is */ }
+    const { memoryBack, render } = await import('./render.mjs');
+    const { keepRendering } = await import('./render-retry.mjs');
+    return keepRendering((start, onKept, onWorkerLimit) => render(args, { ...opts, ...start, onKept, onWorkerLimit }), { room: memoryBack,
+      onRetry: ({ memory, kept, error }) => say(`${run}: ${error.message.split('\n')[0]}: ${memory ? 'waiting for memory, then ' : ''}${kept ? `going on from the ${kept} frames finished` : 'drawn again'}`) });
+  };
+  try {
+    try { return await once(); } catch (e) {
+      if (opts.json || !/Executable doesn't exist/.test(/** @type {Error} */ (e).message)) throw e;
+      installChromium(say, run);
+      return await once();
+    }
+  } catch (e) {
+    return { ok: false, usage: e instanceof UsageError, lines: [`${run} film ${cmd}: ${/** @type {Error} */ (e).message}`] };
+  }
+}

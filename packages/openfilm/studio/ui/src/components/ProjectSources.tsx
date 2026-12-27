@@ -5,7 +5,7 @@
  */
 import React from 'react';
 import { createPortal } from 'react-dom';
-import { ArrowUp, ChevronDown, ChevronRight, Clapperboard, Clock3, Folder, FolderOpen, Github, Loader2, X } from 'lucide-react';
+import { ArrowUp, ChevronDown, ChevronRight, Clapperboard, Clock3, Folder, FolderOpen, Github, Loader2, Minus, X } from 'lucide-react';
 import { useT } from '@/i18n';
 import {
   SourceError, createSpeedMeter, fetchErrorKey, fetchPhaseKey, followFetch, formatBytes, formatSeconds, looksLikeRepoUrl, pathCrumbs,
@@ -44,11 +44,11 @@ function SourceDialog({
       role="dialog"
       aria-modal
       aria-label={label}
-      className="fixed inset-0 z-[10100] flex items-center justify-center bg-black/35 p-4 backdrop-blur-[2px]"
+      className="fixed inset-0 z-[10100] flex items-center justify-center bg-[var(--dialog-shade)] p-4"
       onMouseDown={(event) => { if (closeOnOutside && event.target === event.currentTarget) onClose(); }}
     >
       <div
-        className="flex max-h-[calc(100vh-48px)] w-full flex-col overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--bg-raised)] shadow-[var(--shadow-lg)]"
+        className="flex max-h-[calc(100vh-48px)] w-full flex-col overflow-hidden rounded-2xl border border-[var(--dialog-line)] bg-[var(--dialog-bg)] shadow-[var(--dialog-shadow)]"
         style={{ maxWidth: width, animation: 'openfilm-pop 0.16s ease-out both' }}
       >
         {children}
@@ -58,7 +58,8 @@ function SourceDialog({
   );
 }
 
-function DialogHead({ title, subtitle, onClose }: { title: string; subtitle?: string; onClose: () => void }) {
+/** `onMinimize`: a Minimize button left of the close (a download put away to the sidebar's bottom; null: not yet). */
+function DialogHead({ title, subtitle, onClose, onMinimize }: { title: string; subtitle?: string; onClose: () => void; onMinimize?: (() => void) | null }) {
   const t = useT();
   return (
     <div className="flex items-start gap-3 px-5 pb-3 pt-5">
@@ -66,6 +67,19 @@ function DialogHead({ title, subtitle, onClose }: { title: string; subtitle?: st
         <p className="text-[15px] font-semibold text-[var(--text)]">{title}</p>
         {subtitle ? <p className="mt-0.5 truncate text-[12.5px] text-[var(--text-muted)]">{subtitle}</p> : null}
       </div>
+      {onMinimize !== undefined ? (
+        <button
+          type="button"
+          onClick={onMinimize ?? undefined}
+          disabled={!onMinimize}
+          aria-label={t('projects.fetch.minimize')}
+          title={t('projects.fetch.minimizeTip')}
+          data-fetch-minimize=""
+          className="-mr-2 -mt-1 flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text)] disabled:opacity-35 disabled:hover:bg-transparent"
+        >
+          <Minus size={15} />
+        </button>
+      ) : null}
       <button
         type="button"
         onClick={onClose}
@@ -143,9 +157,9 @@ export function FolderBrowserDialog({
   const crumbs = listing ? pathCrumbs(listing.path, listing.root, t('projects.browse.place.home')) : [];
   const action = mode === 'locate'
     /* a typed path the browser cannot show (outside the home folder) is still used: the server checks it */
-    ? { label: t('projects.browse.useFolder'), disabled: here ? !here.film : !typed.trim(), start: false }
-    : here && !here.film ? { label: t('projects.browse.startHere'), disabled: atHome, start: true } : { label: t('projects.browse.open'), disabled: !typed.trim() || atHome, start: false };
-  const status = !here || atHome ? null : here.film ? t('projects.browse.hasFilm') : mode === 'locate' ? t('projects.browse.locateNoFilm') : t('projects.browse.noFilm');
+    ? { label: t('projects.browse.useFolder'), disabled: here ? !here.project : !typed.trim(), start: false }
+    : here && !here.project ? { label: t('projects.browse.startHere'), disabled: atHome, start: true } : { label: t('projects.browse.open'), disabled: !typed.trim() || atHome, start: false };
+  const status = !here || atHome ? null : here.project ? t('projects.browse.isProject') : mode === 'locate' ? t('projects.browse.locateNotProject') : t('projects.browse.notProject');
   const place = (id: string) => t(`projects.browse.place.${id}`);
   const lastName = (path: string) => path.split(/[\\/]/).filter(Boolean).pop() ?? path;
   const side = (active: boolean) => `flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] transition ${
@@ -229,13 +243,13 @@ export function FolderBrowserDialog({
               listing.folders.map((folder) => (
                 <div key={folder.path} className="group flex items-center gap-2 rounded-lg pr-1.5 transition hover:bg-[var(--bg-hover)]">
                   <button type="button" onClick={() => void go(folder.path)} className="flex min-w-0 flex-1 items-center gap-2.5 px-2.5 py-1.5 text-left">
-                    {folder.film ? <Clapperboard size={15} className="shrink-0 text-[var(--accent)]" /> : <Folder size={15} className="shrink-0 text-[var(--text-faint)]" />}
+                    {folder.project ? <Clapperboard size={15} className="shrink-0 text-[var(--accent)]" /> : <Folder size={15} className="shrink-0 text-[var(--text-faint)]" />}
                     <span className="truncate text-[13px] text-[var(--text)]">{folder.name}</span>
-                    {folder.film ? (
-                      <span className="shrink-0 rounded-full border border-[var(--border)] px-1.5 text-[10.5px] font-medium text-[var(--text-muted)]">{t('projects.browse.film')}</span>
+                    {folder.project ? (
+                      <span className="shrink-0 rounded-full border border-[var(--border)] px-1.5 text-[10.5px] font-medium text-[var(--text-muted)]">{t('projects.browse.project')}</span>
                     ) : null}
                   </button>
-                  {folder.film ? (
+                  {folder.project ? (
                     <CardButton weight="secondary" disabled={busy} onClick={() => void pick(folder.path, false)} className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100">
                       {mode === 'locate' ? t('projects.browse.useFolder') : t('projects.browse.open')}
                     </CardButton>
@@ -311,20 +325,27 @@ function FetchProgress({ job }: { job: FetchJob | null }) {
  * "Get from GitHub": an address pasted (a repository, or a folder in one), fetched into the library by Studio, then
  * opened. An example (`url` and `start`) skips the address: it is a download, with its progress and Cancel only.
  * Cancel stops it and leaves nothing (an example's dialog closes); a failure is said in plain words, with Try again.
+ * With `onMinimize`, an example's download is minimized once it runs: the dialog closes, Studio's job goes on, handed
+ * to whoever minimized it (the sidebar's card, components/RemixingNotice); `resume` shows such a job again here.
  */
 export function GitHubDialog({
   url: initialUrl = '',
   start = false,
   title,
+  resume,
   onDone,
   onClose,
+  onMinimize,
 }: {
   url?: string;
   start?: boolean;
   /** what is being got, when it is known (an example's title) */
   title?: string;
+  /** a job begun already (minimized, shown again): followed, not started */
+  resume?: FetchJob;
   onDone: (projectId: string) => void;
   onClose: () => void;
+  onMinimize?: (job: FetchJob) => void;
 }) {
   const t = useT();
   const example = start && !!initialUrl;
@@ -338,19 +359,22 @@ export function GitHubDialog({
   const run = React.useRef(0);
   const running = starting || job?.state === 'running';
 
+  const [offerVideo, setOfferVideo] = React.useState(false);
   const say = React.useCallback((code: string | null | undefined, message: string) => {
     const key = fetchErrorKey(code);
-    setError(key ? t(key) : message);
+    setOfferVideo(code === 'remix-video');
+    setError(key ? t(key).replace('{file}', () => message) : message);
   }, [t]);
 
-  const get = React.useCallback(async (address: string) => {
+  /* `begin`: a fetch started, or one begun already followed */
+  const watch = React.useCallback(async (begin: () => Promise<FetchJob>) => {
     const mine = ++run.current;
     const current = () => run.current === mine;
     setError(null);
     setJob(null);
     setStarting(true);
     try {
-      const first = await sourcesApi.startFetch(address);
+      const first = await begin();
       /* cancelled before Studio answered: stopped now */
       if (!current()) { void sourcesApi.cancelFetch(first.id).catch(() => {}); return; }
       follow.current = followFetch(first, (next) => { if (current()) setJob(next); });
@@ -368,24 +392,36 @@ export function GitHubDialog({
       if (current()) setStarting(false);
     }
   }, [onDone, say]);
+  const fromVideo = React.useRef(resume?.videoOnly ?? false);
+  const get = React.useCallback((address: string, videoOnly = false) => {
+    fromVideo.current = videoOnly;
+    return watch(() => sourcesApi.startFetch(address, videoOnly));
+  }, [watch]);
 
   /* closed or gone while it runs: it is stopped (a half-fetched copy is never left) */
   const latest = React.useRef<FetchJob | null>(null);
   latest.current = job;
+  /* minimized: its job is someone else's now, never stopped from here */
+  const handedOver = React.useRef(false);
   const stop = React.useCallback(() => {
     run.current += 1;
     follow.current?.stop();
     const current = latest.current;
-    if (current?.state === 'running') void sourcesApi.cancelFetch(current.id).catch(() => {});
+    if (current?.state === 'running' && !handedOver.current) void sourcesApi.cancelFetch(current.id).catch(() => {});
     latest.current = null;
   }, []);
   React.useEffect(() => stop, [stop]);
-  /* an example starts at once (`get` read from a ref: a new onDone each render does not start it again) */
+  /* an example starts at once, or follows the job it was minimized with (read from refs: a new onDone each render
+     does not start it again) */
   const getLatest = React.useRef(get);
   getLatest.current = get;
+  const watchLatest = React.useRef(watch);
+  watchLatest.current = watch;
+  const resumed = React.useRef(resume);
   React.useEffect(() => {
     if (!example) return undefined;
-    void getLatest.current(initialUrl);
+    const begun = resumed.current;
+    void (begun ? watchLatest.current(async () => begun) : getLatest.current(initialUrl));
     return stop;
   }, [example, initialUrl, stop]);
   const cancel = () => {
@@ -395,12 +431,20 @@ export function GitHubDialog({
     if (example) onClose();
   };
   const close = () => { stop(); onClose(); };
+  /* minimized: no longer followed here, and not stopped (Studio goes on with it) */
+  const minimize = onMinimize && example && job?.state === 'running' && !error ? () => {
+    handedOver.current = true;
+    run.current += 1;
+    follow.current?.stop();
+    onMinimize(job);
+  } : null;
 
   const ready = looksLikeRepoUrl(url) && !running;
   const failed = error ? <p role="alert" className="text-[12.5px] leading-snug text-[var(--err)]">{error}</p> : null;
   return (
-    <SourceDialog label={title ?? t('projects.fetch.title')} width={520} onClose={close} closeOnOutside={!running}>
-      <DialogHead title={title ?? t('projects.fetch.title')} onClose={close} />
+    /* Escape minimizes a download that can be (a stray key does not throw it away); its × still cancels it */
+    <SourceDialog label={title ?? t('projects.fetch.title')} width={520} onClose={minimize ?? close} closeOnOutside={!running}>
+      <DialogHead title={title ?? t('projects.fetch.title')} onClose={close} {...(onMinimize && example && !error ? { onMinimize: minimize } : {})} />
       {example ? (
         <div className="px-5 pb-5">
           {error ? failed : <FetchProgress job={job} />}
@@ -408,7 +452,8 @@ export function GitHubDialog({
             {error ? (
               <>
                 <CardButton key="close" weight="quiet" onClick={close}>{t('projects.fetch.close')}</CardButton>
-                <CardButton key="retry" weight="primary" onClick={() => void get(initialUrl)}>{t('projects.fetch.retry')}</CardButton>
+                <CardButton key="retry" weight={offerVideo ? 'secondary' : 'primary'} onClick={() => void get(initialUrl, fromVideo.current)}>{t('projects.fetch.retry')}</CardButton>
+                {offerVideo ? <CardButton weight="primary" onClick={() => void get(initialUrl, true)}>{t('projects.fetch.fromVideo')}</CardButton> : null}
               </>
             ) : (
               <CardButton key="cancel" weight="secondary" onClick={cancel}>{t('projects.fetch.cancel')}</CardButton>

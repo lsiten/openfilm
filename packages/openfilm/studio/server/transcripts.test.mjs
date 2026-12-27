@@ -23,7 +23,7 @@ function folders() {
 test('a transcript is read and written only inside the project, never at a `../` source', async () => {
   const { root, away } = folders();
   assert.equal((await readTranscript(root, 'assets/vo.mp3'))?.lines[0].text, 'Hello there.');
-  for (const src of ['../away/vo.mp3', '../../x.mp3', '.film/vo.mp3']) {
+  for (const src of ['../away/vo.mp3', '../../x.mp3', '.openfilm/vo.mp3']) {
     assert.equal(await readTranscript(root, src), null, src);
     assert.equal(await readTranscript(root, src, 'fr'), null, src);
     assert.equal(await transcriptIsCurrent(root, src), false, src);
@@ -48,6 +48,22 @@ test('a link in the project to a folder out of it is not followed for transcript
   symlinkSync(join(away, 'vo.vtt'), join(root, 'assets', 'theirs.vtt'));
   writeFileSync(join(away, 'vo.vtt'), vttOf([{ text: 'Private words.', startMs: 0, endMs: 1000 }]));
   assert.equal(await projectSpeech(root), 'Hello there.');
+});
+
+test('a transcript of one word a cue is joined as its language is written', async () => {
+  const { root } = folders();
+  for (const [words, line] of /** @type {[string[], string][]} */ ([
+    [['안녕하세요', '여러분', '반갑습니다.'], '안녕하세요 여러분 반갑습니다.'],
+    [['할', '수', '있다.'], '할 수 있다.'],
+    [['안녕하세요', ',', '여러분', '!'], '안녕하세요, 여러분!'],
+    [['A', 'B', 'C'], 'ABC'],
+    [['今日', 'は', 'いい', '天気', 'です。'], '今日はいい天気です。'],
+    [['今天', '天气', '很', '好。'], '今天天气很好。'],
+    [['Good', 'weather', 'today.'], 'Good weather today.'],
+  ])) {
+    writeFileSync(join(root, 'assets', 'vo.vtt'), vttOf(words.map((text, i) => ({ text, startMs: i * 400, endMs: i * 400 + 350 }))));
+    assert.deepEqual((await readTranscript(root, 'assets/vo.mp3'))?.lines.map((l) => l.text), [line]);
+  }
 });
 
 test('Chinese and Japanese transcripts lose the spaces a service put beside full-width marks and between characters', () => {

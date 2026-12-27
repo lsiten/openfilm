@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { createServer } from 'vite';
@@ -6,8 +6,12 @@ import { mkdtempSync, mkdirSync, writeFileSync, truncateSync, symlinkSync, rmSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium } from 'playwright-core';
-import { startStudio } from 'openfilm/studio';
+import { startStudio } from 'openfilm/server';
 import shellConfig from '../shell/vite.config.ts';
+
+// This entry needs a different optimization pass than the parallel chat fixtures.
+const cacheDir = mkdtempSync(new URL('../node_modules/.vite-chat-audio-', import.meta.url));
+after(() => rmSync(cacheDir, { recursive: true, force: true, maxRetries: 4 }));
 
 function wav(size) {
   const bytes = Buffer.alloc(44, 0);
@@ -49,6 +53,7 @@ test('chat audio uses Studio file URLs: playback, ranges, large files and projec
     assert.ok(folder && new URL(folder).pathname.startsWith('/p/'));
     server = await createServer({
       ...shellConfig, configFile: false, root: fileURLToPath(new URL('..', import.meta.url)),
+      cacheDir,
       server: { host: '127.0.0.1', port: 0, proxy: { '/api': { target: studio.origin, changeOrigin: true, headers: { 'x-studio-key': studio.key } } } },
       logLevel: 'error',
       plugins: [...shellConfig.plugins, {
@@ -73,7 +78,7 @@ test('chat audio uses Studio file URLs: playback, ranges, large files and projec
     const errors = [], mediaRequests = [];
     page.on('popup', () => { popups++; }); page.on('pageerror', error => errors.push(error.message));
     page.on('request', req => { if (new URL(req.url()).pathname.endsWith('.wav')) mediaRequests.push(req.url()); });
-    await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/markdown-audio`);
+    await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/markdown-audio`, { timeout: 30_000 });
     await page.waitForFunction(() => window.audioFolder);
     assert.equal(await page.evaluate(() => window.audioFolder), folder, 'the real project API supplies the folder');
     await page.getByRole('button', { name: 'Voice A', exact: true }).click();
@@ -124,6 +129,6 @@ test('chat audio uses Studio file URLs: playback, ranges, large files and projec
   } finally {
     await browser?.close(); await server?.close(); await studio?.close();
     for (const [name, value] of env) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });
